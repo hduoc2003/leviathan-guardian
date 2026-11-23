@@ -5239,8 +5239,8 @@ dependencies = [
 
 [[package]]
 name = "miden-ace-codegen"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-constraint-compiler",
  "miden-core",
@@ -5252,7 +5252,7 @@ dependencies = [
 [[package]]
 name = "miden-agglayer"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "alloy-sol-types",
  "fs-err",
@@ -5273,8 +5273,8 @@ dependencies = [
 
 [[package]]
 name = "miden-air"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-ace-codegen",
  "miden-core",
@@ -5290,8 +5290,8 @@ dependencies = [
 
 [[package]]
 name = "miden-assembly"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "env_logger",
  "log",
@@ -5307,8 +5307,8 @@ dependencies = [
 
 [[package]]
 name = "miden-assembly-syntax"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "env_logger",
  "log",
@@ -5329,8 +5329,8 @@ dependencies = [
 
 [[package]]
 name = "miden-assembly-syntax-cst"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-debug-types",
  "miden-rowan",
@@ -5340,7 +5340,7 @@ dependencies = [
 [[package]]
 name = "miden-block-prover"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "miden-assembly",
  "miden-core",
@@ -5354,8 +5354,8 @@ dependencies = [
 
 [[package]]
 name = "miden-client"
-version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/miden-client?rev=6853167651d63269f166411c4a4dd0b0aca9f9c5#6853167651d63269f166411c4a4dd0b0aca9f9c5"
+version = "0.18.2"
+source = "git+https://git.softly.com/leviathan/miden-client?rev=09ed19d766407daf38800791b3846d2f877b2572#09ed19d766407daf38800791b3846d2f877b2572"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5395,8 +5395,8 @@ dependencies = [
 
 [[package]]
 name = "miden-client-proto"
-version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/miden-client?rev=6853167651d63269f166411c4a4dd0b0aca9f9c5#6853167651d63269f166411c4a4dd0b0aca9f9c5"
+version = "0.18.2"
+source = "git+https://git.softly.com/leviathan/miden-client?rev=09ed19d766407daf38800791b3846d2f877b2572#09ed19d766407daf38800791b3846d2f877b2572"
 dependencies = [
  "miden-client",
  "miden-objects",
@@ -5409,8 +5409,8 @@ dependencies = [
 
 [[package]]
 name = "miden-client-sqlite-store"
-version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/miden-client?rev=6853167651d63269f166411c4a4dd0b0aca9f9c5#6853167651d63269f166411c4a4dd0b0aca9f9c5"
+version = "0.18.2"
+source = "git+https://git.softly.com/leviathan/miden-client?rev=09ed19d766407daf38800791b3846d2f877b2572#09ed19d766407daf38800791b3846d2f877b2572"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5451,8 +5451,8 @@ dependencies = [
 
 [[package]]
 name = "miden-constraint-compiler"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-core",
  "miden-crypto",
@@ -5460,8 +5460,8 @@ dependencies = [
 
 [[package]]
 name = "miden-core"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "derive_more",
  "log",
@@ -5478,8 +5478,8 @@ dependencies = [
 
 [[package]]
 name = "miden-core-lib"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "env_logger",
  "fs-err",
@@ -5498,8 +5498,8 @@ dependencies = [
 
 [[package]]
 name = "miden-core-lib-codegen"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-core",
  "miden-precompiles",
@@ -5508,8 +5508,8 @@ dependencies = [
 
 [[package]]
 name = "miden-crypto"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/crypto?rev=20eba626a26a9f112c71ebb538488704433eb1aa#20eba626a26a9f112c71ebb538488704433eb1aa"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "blake3",
  "cc",
@@ -5551,8 +5551,8 @@ dependencies = [
 
 [[package]]
 name = "miden-crypto-derive"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/crypto?rev=20eba626a26a9f112c71ebb538488704433eb1aa#20eba626a26a9f112c71ebb538488704433eb1aa"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -5560,8 +5560,8 @@ dependencies = [
 
 [[package]]
 name = "miden-debug-types"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "memchr",
  "miden-crypto",
@@ -5579,8 +5579,8 @@ dependencies = [
 
 [[package]]
 name = "miden-field"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/crypto?rev=20eba626a26a9f112c71ebb538488704433eb1aa#20eba626a26a9f112c71ebb538488704433eb1aa"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-serde-utils",
  "num-bigint 0.5.1",
@@ -5620,8 +5620,8 @@ dependencies = [
 
 [[package]]
 name = "miden-lifted-air"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/crypto?rev=20eba626a26a9f112c71ebb538488704433eb1aa#20eba626a26a9f112c71ebb538488704433eb1aa"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "p3-air",
  "p3-challenger",
@@ -5633,8 +5633,8 @@ dependencies = [
 
 [[package]]
 name = "miden-lifted-stark"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/crypto?rev=20eba626a26a9f112c71ebb538488704433eb1aa#20eba626a26a9f112c71ebb538488704433eb1aa"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-lifted-air",
  "miden-stark-transcript",
@@ -5655,8 +5655,8 @@ dependencies = [
 
 [[package]]
 name = "miden-mast-package"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "hashbrown 0.17.1",
  "miden-assembly-syntax",
@@ -5736,8 +5736,8 @@ dependencies = [
 
 [[package]]
 name = "miden-node-proto-build"
-version = "0.18.1"
-source = "git+https://git.softly.com/leviathan/node?rev=b3be4d67645312df7554b85e8ef3f542cd7af66a#b3be4d67645312df7554b85e8ef3f542cd7af66a"
+version = "0.18.3"
+source = "git+https://git.softly.com/leviathan/node?rev=8c7c8898cc072c54af344825f124c8cef401875c#8c7c8898cc072c54af344825f124c8cef401875c"
 dependencies = [
  "build-rs",
  "codegen",
@@ -5751,7 +5751,7 @@ dependencies = [
 [[package]]
 name = "miden-objects"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "miden-protobuf",
  "miden-protocol",
@@ -5764,8 +5764,8 @@ dependencies = [
 
 [[package]]
 name = "miden-package-registry"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-assembly-syntax",
  "miden-core",
@@ -5779,8 +5779,8 @@ dependencies = [
 
 [[package]]
 name = "miden-precompiles"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-core",
  "miden-crypto",
@@ -5789,8 +5789,8 @@ dependencies = [
 
 [[package]]
 name = "miden-precompiles-air"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-air",
  "miden-core",
@@ -5804,8 +5804,8 @@ dependencies = [
 
 [[package]]
 name = "miden-precompiles-prover"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-air",
  "miden-core",
@@ -5823,8 +5823,8 @@ dependencies = [
 
 [[package]]
 name = "miden-precompiles-verifier"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-ace-codegen",
  "miden-core",
@@ -5841,8 +5841,8 @@ dependencies = [
 
 [[package]]
 name = "miden-processor"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "hashbrown 0.17.1",
  "itertools 0.15.0",
@@ -5861,8 +5861,8 @@ dependencies = [
 
 [[package]]
 name = "miden-project"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-assembly-syntax",
  "miden-core",
@@ -5879,7 +5879,7 @@ dependencies = [
 [[package]]
 name = "miden-protobuf"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "miden-protobuf-derive",
  "proc-macro-crate",
@@ -5891,7 +5891,7 @@ dependencies = [
 [[package]]
 name = "miden-protobuf-derive"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -5903,7 +5903,7 @@ dependencies = [
 [[package]]
 name = "miden-protocol"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "bech32",
  "fs-err",
@@ -5934,7 +5934,7 @@ dependencies = [
 [[package]]
 name = "miden-protocol-build-utils"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "fs-err",
  "miden-assembly",
@@ -5948,8 +5948,8 @@ dependencies = [
 
 [[package]]
 name = "miden-prover"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-air",
  "miden-core",
@@ -5992,8 +5992,8 @@ dependencies = [
 
 [[package]]
 name = "miden-serde-utils"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/crypto?rev=20eba626a26a9f112c71ebb538488704433eb1aa#20eba626a26a9f112c71ebb538488704433eb1aa"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "p3-field",
  "p3-goldilocks",
@@ -6004,7 +6004,7 @@ dependencies = [
 [[package]]
 name = "miden-standards"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "bon",
  "miden-assembly",
@@ -6019,8 +6019,8 @@ dependencies = [
 
 [[package]]
 name = "miden-stark-transcript"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/crypto?rev=20eba626a26a9f112c71ebb538488704433eb1aa#20eba626a26a9f112c71ebb538488704433eb1aa"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "p3-challenger",
  "p3-field",
@@ -6030,8 +6030,8 @@ dependencies = [
 
 [[package]]
 name = "miden-stateful-hasher"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/crypto?rev=20eba626a26a9f112c71ebb538488704433eb1aa#20eba626a26a9f112c71ebb538488704433eb1aa"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "p3-field",
  "p3-symmetric",
@@ -6040,7 +6040,7 @@ dependencies = [
 [[package]]
 name = "miden-testing"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "anyhow",
  "itertools 0.15.0",
@@ -6060,7 +6060,7 @@ dependencies = [
 [[package]]
 name = "miden-tx"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "bon",
  "miden-agglayer",
@@ -6074,7 +6074,7 @@ dependencies = [
 [[package]]
 name = "miden-tx-batch"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=8ed6822e40d752742e0768794245b4fa7992d6cd#8ed6822e40d752742e0768794245b4fa7992d6cd"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d43c728e24353078b84f1134988bc4d7a0b855f6#d43c728e24353078b84f1134988bc4d7a0b855f6"
 dependencies = [
  "miden-processor",
  "miden-protocol",
@@ -6103,8 +6103,8 @@ dependencies = [
 
 [[package]]
 name = "miden-utils-core-derive"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6113,8 +6113,8 @@ dependencies = [
 
 [[package]]
 name = "miden-utils-diagnostics"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-debug-types",
  "miden-miette",
@@ -6123,8 +6123,8 @@ dependencies = [
 
 [[package]]
 name = "miden-utils-indexing"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-serde-utils",
  "proptest",
@@ -6133,8 +6133,8 @@ dependencies = [
 
 [[package]]
 name = "miden-utils-sync"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "lock_api",
  "loom",
@@ -6144,8 +6144,8 @@ dependencies = [
 
 [[package]]
 name = "miden-verifier"
-version = "0.36.2"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+version = "0.36.5"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-air",
  "miden-core",
@@ -6161,7 +6161,7 @@ dependencies = [
 [[package]]
 name = "midenc-hir-type"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=d8fbe308792822bc6bded19374312df3fbb51e18#d8fbe308792822bc6bded19374312df3fbb51e18"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=188fc40e35ba59d3cc0135bd9dd659caa0901dbe#188fc40e35ba59d3cc0135bd9dd659caa0901dbe"
 dependencies = [
  "miden-formatting",
  "miden-serde-utils",
