@@ -1,3 +1,6 @@
+// diesel_derives 2.2 QueryableByName emits `field: field`; drop when diesel moves to 2.3.
+#![allow(clippy::redundant_field_names)]
+
 use crate::metadata::{
     AccountListCursor, AccountMetadata, Auth, ClearTransition, LEGACY_ACCOUNT_AUTH_FLOOR,
     MetadataStore, NetworkConfig, ReleaseTransition,

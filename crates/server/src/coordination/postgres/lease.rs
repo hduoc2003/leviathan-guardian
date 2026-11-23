@@ -1,3 +1,6 @@
+// diesel_derives 2.2 QueryableByName emits `field: field`; drop when diesel moves to 2.3.
+#![allow(clippy::redundant_field_names)]
+
 use std::time::Duration;
 
 use async_trait::async_trait;

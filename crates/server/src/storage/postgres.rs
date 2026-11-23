@@ -1,3 +1,6 @@
+// diesel_derives 2.2 QueryableByName emits `field: field`; drop when diesel moves to 2.3.
+#![allow(clippy::redundant_field_names)]
+
 use crate::delta_object::{DeltaObject, DeltaStatus};
 use crate::metadata::MetadataStore;
 use crate::schema::{account_metadata, delta_proposals, deltas, states, storage_encryption_marker};

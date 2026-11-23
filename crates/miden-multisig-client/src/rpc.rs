@@ -180,6 +180,7 @@ fn note_transport_link_evidence(cause: &(dyn Error + 'static)) -> StructuredEvid
                 StructuredEvidence::Transient
             }
         }
+        #[allow(deprecated)]
         Some(
             NoteTransportError::Disabled
             | NoteTransportError::Deserialization(_)
@@ -1080,6 +1081,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn note_transport_errors_classify_by_variant_and_text() {
         assert!(is_transient_note_transport_error(&note_fetch_timeout()));
         assert!(is_transient_note_transport_error(
