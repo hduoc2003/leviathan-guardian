@@ -1,13 +1,19 @@
 use crate::proto::guardian_server::{Guardian, GuardianServer};
 use crate::proto::{
-    AbandonDeltaCandidateRequest, AbandonDeltaCandidateResponse, AccountState, ConfigureRequest,
-    ConfigureResponse, DeltaObject as ProtoDeltaObject, GetAccountByKeyCommitmentRequest,
-    GetAccountByKeyCommitmentResponse, GetCanonicalNonceRequest, GetCanonicalNonceResponse,
-    GetDeltaHistoryRequest, GetDeltaHistoryResponse, GetDeltaProposalRequest,
-    GetDeltaProposalResponse, GetDeltaProposalsRequest, GetDeltaProposalsResponse, GetDeltaRequest,
-    GetDeltaResponse, GetDeltaSinceRequest, GetDeltaSinceResponse, GetPubkeyRequest,
-    GetStateRequest, GetStateResponse, PushDeltaProposalRequest, PushDeltaProposalResponse,
-    PushDeltaRequest, PushDeltaResponse, SignDeltaProposalRequest, SignDeltaProposalResponse,
+    AbandonDeltaCandidateRequest, AbandonDeltaCandidateResponse, AccountState,
+    CheckDeltaProposalRequest, CheckDeltaProposalResponse, ConfigureRequest, ConfigureResponse,
+    CreateSessionRequest, CreateSessionResponse, DeltaObject as ProtoDeltaObject,
+    ExecuteDeltaProposalRequest, ExecuteDeltaProposalResponse, ExecutionEnvelope,
+    GetAccountByKeyCommitmentRequest, GetAccountByKeyCommitmentResponse, GetCanonicalNonceRequest,
+    GetCanonicalNonceResponse, GetCurrentExecutionRequest, GetCurrentExecutionResponse,
+    GetDeltaHistoryRequest, GetDeltaHistoryResponse, GetDeltaProposalExecutionRequest,
+    GetDeltaProposalExecutionResponse, GetDeltaProposalRequest, GetDeltaProposalResponse,
+    GetDeltaProposalsRequest, GetDeltaProposalsResponse, GetDeltaRequest, GetDeltaResponse,
+    GetDeltaSinceRequest, GetDeltaSinceResponse, GetPoliciesRequest, GetPoliciesResponse,
+    GetPubkeyRequest, GetStateRequest, GetStateResponse, GetStateTailRequest, GetStateTailResponse,
+    PolicyEntry, PushDeltaProposalRequest, PushDeltaProposalResponse, PushDeltaRequest,
+    PushDeltaResponse, RevokeAllSessionsRequest, RevokeAllSessionsResponse, RevokeSessionRequest,
+    RevokeSessionResponse, SignDeltaProposalRequest, SignDeltaProposalResponse,
 };
 use guardian_shared::FromJson;
 use miden_protocol::account::Account;
@@ -15,6 +21,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
+
+/// `(request, x-pubkey, x-signature, x-timestamp)` of a RevokeAllSessions call.
+pub type RevokeAllSessionsCall = (RevokeAllSessionsRequest, String, String, i64);
 
 /// Post-start control surface for a [`MockGuardianService`]: the service is
 /// moved into `start_mock_server`, so tests clone a handle first to observe
@@ -31,6 +40,13 @@ pub struct MockGuardianHandle {
     calls: Arc<StdMutex<Vec<String>>>,
     /// Every `push_delta_proposal` request body, in arrival order.
     push_delta_proposal_requests: Arc<StdMutex<Vec<PushDeltaProposalRequest>>>,
+    /// Every `check_delta_proposal` request body, in arrival order.
+    check_delta_proposal_requests: Arc<StdMutex<Vec<CheckDeltaProposalRequest>>>,
+    /// Every `abandon_delta_candidate` request body, in arrival order.
+    abandon_requests: Arc<StdMutex<Vec<AbandonDeltaCandidateRequest>>>,
+    /// Every `execute_delta_proposal` request with the auth metadata it carried, in arrival
+    /// order.
+    execute_requests: Arc<StdMutex<Vec<SignedExecuteRequest>>>,
     /// The `scheme` field of every `get_pubkey` request, in arrival order.
     get_pubkey_schemes: Arc<StdMutex<Vec<Option<String>>>>,
     persistent_get_pubkey: Arc<StdMutex<Option<String>>>,
@@ -49,6 +65,21 @@ impl MockGuardianHandle {
     /// Every `push_delta_proposal` request received so far.
     pub fn pushed_proposals(&self) -> Vec<PushDeltaProposalRequest> {
         self.push_delta_proposal_requests.lock().unwrap().clone()
+    }
+
+    /// Every `check_delta_proposal` request received so far.
+    pub fn checked_proposals(&self) -> Vec<CheckDeltaProposalRequest> {
+        self.check_delta_proposal_requests.lock().unwrap().clone()
+    }
+
+    /// Every `abandon_delta_candidate` request received so far.
+    pub fn abandon_requests(&self) -> Vec<AbandonDeltaCandidateRequest> {
+        self.abandon_requests.lock().unwrap().clone()
+    }
+
+    /// Every `execute_delta_proposal` request received so far.
+    pub fn execute_requests(&self) -> Vec<SignedExecuteRequest> {
+        self.execute_requests.lock().unwrap().clone()
     }
 
     /// The signature scheme each `get_pubkey` call asked for, in arrival
@@ -87,6 +118,16 @@ impl MockGuardianHandle {
     }
 }
 
+/// An `execute_delta_proposal` request as the mock received it.
+#[derive(Clone, Debug)]
+pub struct SignedExecuteRequest {
+    pub request: ExecuteDeltaProposalRequest,
+    pub signature_hex: String,
+    pub timestamp: i64,
+}
+
+type CurrentExecutionResult = Result<Option<ExecutionEnvelope>, Status>;
+
 #[derive(Default)]
 pub struct MockGuardianService {
     handle: MockGuardianHandle,
@@ -98,19 +139,77 @@ pub struct MockGuardianService {
     sign_delta_proposal_response: Arc<StdMutex<Option<Result<SignDeltaProposalResponse, Status>>>>,
     push_delta_response: Arc<StdMutex<Option<Result<PushDeltaResponse, Status>>>>,
     get_delta_response: Arc<StdMutex<Option<Result<GetDeltaResponse, Status>>>>,
+    get_delta_requests: Arc<StdMutex<Vec<GetDeltaRequest>>>,
     get_delta_since_response: Arc<StdMutex<Option<Result<GetDeltaSinceResponse, Status>>>>,
     get_delta_history_response: Arc<StdMutex<Option<Result<GetDeltaHistoryResponse, Status>>>>,
     get_delta_history_requests: Arc<StdMutex<Vec<(GetDeltaHistoryRequest, i64, String)>>>,
     get_state_responses: Arc<StdMutex<Vec<Result<GetStateResponse, Status>>>>,
+    get_state_tail_response: Arc<StdMutex<Option<Result<GetStateTailResponse, Status>>>>,
+    /// x-auth-format and x-pubkey of each GetStateTail call.
+    get_state_tail_auth_formats: Arc<StdMutex<Vec<(String, String)>>>,
     get_state_auth_headers: Arc<StdMutex<Vec<(i64, String)>>>,
     get_canonical_nonce_responses: Arc<StdMutex<Vec<Result<GetCanonicalNonceResponse, Status>>>>,
     get_account_by_key_commitment_response:
         Arc<StdMutex<Option<Result<GetAccountByKeyCommitmentResponse, Status>>>>,
     abandon_delta_candidate_response:
         Arc<StdMutex<Option<Result<AbandonDeltaCandidateResponse, Status>>>>,
+    execution_responses: Arc<StdMutex<Vec<Result<ExecutionEnvelope, Status>>>>,
+    current_execution_response: Arc<StdMutex<Option<CurrentExecutionResult>>>,
+    create_session_requests: Arc<StdMutex<Vec<CreateSessionRequest>>>,
+    /// Session request version the CreateSession response reports; `None`
+    /// reports 2, the version this client signs.
+    session_request_auth_version: Option<u32>,
+    /// (x-pubkey, x-signature, x-timestamp) of each RevokeSession call.
+    revoke_session_auth: Arc<StdMutex<Vec<(String, String, i64)>>>,
+    /// Each RevokeAllSessions call.
+    revoke_all_sessions_calls: Arc<StdMutex<Vec<RevokeAllSessionsCall>>>,
+    /// x-auth-format of each PushDelta, AbandonDeltaCandidate and
+    /// ExecuteDeltaProposal call.
+    push_and_abandon_auth_formats: Arc<StdMutex<Vec<(String, String)>>>,
+    /// x-auth-format and x-pubkey of each GetState call.
+    get_state_auth_formats: Arc<StdMutex<Vec<(String, String)>>>,
+    /// x-auth-format of each Configure call.
+    configure_auth_formats: Arc<StdMutex<Vec<String>>>,
+    /// Each Configure request, as the server received it.
+    configure_requests: Arc<StdMutex<Vec<ConfigureRequest>>>,
 }
 
 impl MockGuardianService {
+    pub fn create_session_requests_handle(&self) -> Arc<StdMutex<Vec<CreateSessionRequest>>> {
+        self.create_session_requests.clone()
+    }
+
+    pub fn revoke_session_auth_handle(&self) -> Arc<StdMutex<Vec<(String, String, i64)>>> {
+        self.revoke_session_auth.clone()
+    }
+
+    pub fn revoke_all_sessions_calls_handle(&self) -> Arc<StdMutex<Vec<RevokeAllSessionsCall>>> {
+        self.revoke_all_sessions_calls.clone()
+    }
+
+    /// `(rpc, x-auth-format)` of each PushDelta, AbandonDeltaCandidate and
+    /// ExecuteDeltaProposal call.
+    pub fn push_and_abandon_auth_formats_handle(&self) -> Arc<StdMutex<Vec<(String, String)>>> {
+        self.push_and_abandon_auth_formats.clone()
+    }
+
+    pub fn get_state_auth_formats_handle(&self) -> Arc<StdMutex<Vec<(String, String)>>> {
+        self.get_state_auth_formats.clone()
+    }
+
+    pub fn configure_auth_formats_handle(&self) -> Arc<StdMutex<Vec<String>>> {
+        self.configure_auth_formats.clone()
+    }
+
+    pub fn configure_requests_handle(&self) -> Arc<StdMutex<Vec<ConfigureRequest>>> {
+        self.configure_requests.clone()
+    }
+
+    pub fn with_session_request_auth_version(mut self, version: u32) -> Self {
+        self.session_request_auth_version = Some(version);
+        self
+    }
+
     pub fn with_get_pubkey(self, response: Result<String, Status>) -> Self {
         *self.get_pubkey_response.lock().unwrap() = Some(response);
         self
@@ -168,6 +267,12 @@ impl MockGuardianService {
         self
     }
 
+    /// Requests seen by `get_delta`, in arrival order, so tests can assert
+    /// which nonce was asked for.
+    pub fn get_delta_requests_handle(&self) -> Arc<StdMutex<Vec<GetDeltaRequest>>> {
+        self.get_delta_requests.clone()
+    }
+
     pub fn with_get_delta_since(self, response: Result<GetDeltaSinceResponse, Status>) -> Self {
         *self.get_delta_since_response.lock().unwrap() = Some(response);
         self
@@ -179,6 +284,18 @@ impl MockGuardianService {
     pub fn with_get_state(self, response: Result<GetStateResponse, Status>) -> Self {
         self.get_state_responses.lock().unwrap().push(response);
         self
+    }
+
+    /// Serve `response` from `get_state_tail`; without one it answers
+    /// `UNIMPLEMENTED`, as a server before 0.19.0 does.
+    pub fn with_get_state_tail(self, response: Result<GetStateTailResponse, Status>) -> Self {
+        *self.get_state_tail_response.lock().unwrap() = Some(response);
+        self
+    }
+
+    /// x-auth-format and x-pubkey of each `get_state_tail` call.
+    pub fn get_state_tail_auth_formats_handle(&self) -> Arc<StdMutex<Vec<(String, String)>>> {
+        self.get_state_tail_auth_formats.clone()
     }
 
     /// Queue a `get_canonical_nonce` response. Responses are served FIFO;
@@ -226,6 +343,30 @@ impl MockGuardianService {
     ) -> Self {
         *self.abandon_delta_candidate_response.lock().unwrap() = Some(response);
         self
+    }
+
+    /// Queue the envelopes `ExecuteDeltaProposal` and `GetDeltaProposalExecution` answer with,
+    /// in order.
+    pub fn with_execution(self, response: Result<ExecutionEnvelope, Status>) -> Self {
+        self.execution_responses.lock().unwrap().push(response);
+        self
+    }
+
+    pub fn with_current_execution(
+        self,
+        response: Result<Option<ExecutionEnvelope>, Status>,
+    ) -> Self {
+        *self.current_execution_response.lock().unwrap() = Some(response);
+        self
+    }
+
+    fn next_execution(&self, method: &str) -> Result<Response<ExecutionEnvelope>, Status> {
+        self.record_call(method);
+        let mut responses = self.execution_responses.lock().unwrap();
+        if responses.is_empty() {
+            return Err(Status::not_found("no scripted execution"));
+        }
+        responses.remove(0).map(Response::new)
     }
 
     /// Clone the post-start control surface before moving the service into
@@ -280,8 +421,22 @@ impl Guardian for MockGuardianService {
 
     async fn configure(
         &self,
-        _request: Request<ConfigureRequest>,
+        request: Request<ConfigureRequest>,
     ) -> Result<Response<ConfigureResponse>, Status> {
+        let auth_format = request
+            .metadata()
+            .get("x-auth-format")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        self.configure_auth_formats
+            .lock()
+            .unwrap()
+            .push(auth_format);
+        self.configure_requests
+            .lock()
+            .unwrap()
+            .push(request.get_ref().clone());
         self.record_call("configure");
         let response = self
             .configure_response
@@ -379,6 +534,7 @@ impl Guardian for MockGuardianService {
         &self,
         _request: Request<SignDeltaProposalRequest>,
     ) -> Result<Response<SignDeltaProposalResponse>, Status> {
+        self.record_call("sign_delta_proposal");
         let response = self
             .sign_delta_proposal_response
             .lock()
@@ -395,11 +551,75 @@ impl Guardian for MockGuardianService {
         response.map(Response::new)
     }
 
+    async fn execute_delta_proposal(
+        &self,
+        request: Request<ExecuteDeltaProposalRequest>,
+    ) -> Result<Response<ExecuteDeltaProposalResponse>, Status> {
+        let metadata = |key: &str| {
+            request
+                .metadata()
+                .get(key)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let signed = SignedExecuteRequest {
+            signature_hex: metadata("x-signature"),
+            timestamp: metadata("x-timestamp").parse().unwrap_or_default(),
+            request: request.get_ref().clone(),
+        };
+        self.handle.execute_requests.lock().unwrap().push(signed);
+        self.push_and_abandon_auth_formats.lock().unwrap().push((
+            "execute_delta_proposal".to_string(),
+            metadata("x-auth-format"),
+        ));
+        self.next_execution("execute_delta_proposal")
+            .map(|envelope| {
+                Response::new(ExecuteDeltaProposalResponse {
+                    execution: Some(envelope.into_inner()),
+                })
+            })
+    }
+
+    async fn get_delta_proposal_execution(
+        &self,
+        _request: Request<GetDeltaProposalExecutionRequest>,
+    ) -> Result<Response<GetDeltaProposalExecutionResponse>, Status> {
+        self.next_execution("get_delta_proposal_execution")
+            .map(|envelope| {
+                Response::new(GetDeltaProposalExecutionResponse {
+                    execution: Some(envelope.into_inner()),
+                })
+            })
+    }
+
+    async fn get_current_execution(
+        &self,
+        _request: Request<GetCurrentExecutionRequest>,
+    ) -> Result<Response<GetCurrentExecutionResponse>, Status> {
+        self.record_call("get_current_execution");
+        self.current_execution_response
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(Ok(None))
+            .map(|execution| Response::new(GetCurrentExecutionResponse { execution }))
+    }
+
     async fn abandon_delta_candidate(
         &self,
         request: Request<AbandonDeltaCandidateRequest>,
     ) -> Result<Response<AbandonDeltaCandidateResponse>, Status> {
+        self.push_and_abandon_auth_formats.lock().unwrap().push((
+            "abandon_delta_candidate".to_string(),
+            metadata_str(&request, "x-auth-format"),
+        ));
         let data = request.into_inner();
+        self.handle
+            .abandon_requests
+            .lock()
+            .unwrap()
+            .push(data.clone());
         let response = self
             .abandon_delta_candidate_response
             .lock()
@@ -414,6 +634,7 @@ impl Guardian for MockGuardianService {
                     state: "pending".to_string(),
                     abandon_requested_at: "2026-07-14T12:00:00Z".to_string(),
                     error_code: String::new(),
+                    commitment: String::new(),
                 })
             });
 
@@ -422,9 +643,13 @@ impl Guardian for MockGuardianService {
 
     async fn push_delta(
         &self,
-        _request: Request<PushDeltaRequest>,
+        request: Request<PushDeltaRequest>,
     ) -> Result<Response<PushDeltaResponse>, Status> {
         self.record_call("push_delta");
+        self.push_and_abandon_auth_formats.lock().unwrap().push((
+            "push_delta".to_string(),
+            metadata_str(&request, "x-auth-format"),
+        ));
         let response = self
             .push_delta_response
             .lock()
@@ -444,8 +669,12 @@ impl Guardian for MockGuardianService {
 
     async fn get_delta(
         &self,
-        _request: Request<GetDeltaRequest>,
+        request: Request<GetDeltaRequest>,
     ) -> Result<Response<GetDeltaResponse>, Status> {
+        self.get_delta_requests
+            .lock()
+            .unwrap()
+            .push(request.into_inner());
         let response = self
             .get_delta_response
             .lock()
@@ -521,6 +750,78 @@ impl Guardian for MockGuardianService {
         response.map(Response::new)
     }
 
+    async fn check_delta_proposal(
+        &self,
+        request: Request<CheckDeltaProposalRequest>,
+    ) -> Result<Response<CheckDeltaProposalResponse>, Status> {
+        self.record_call("check_delta_proposal");
+        self.handle
+            .check_delta_proposal_requests
+            .lock()
+            .unwrap()
+            .push(request.get_ref().clone());
+        if request.get_ref().nonce == 0 {
+            return Err(Status::with_details(
+                tonic::Code::PermissionDenied,
+                "refused",
+                serde_json::json!({
+                    "code": "GUARDIAN_MODULE_DENIED",
+                    "message": "This Guardian's policy doesn't allow this request.",
+                    "meta": { "retryable": false, "reason_code": "policy_denied" }
+                })
+                .to_string()
+                .into_bytes()
+                .into(),
+            ));
+        }
+        Ok(Response::new(CheckDeltaProposalResponse {
+            success: true,
+            message: String::new(),
+            allowed: true,
+            complete: false,
+            error_code: String::new(),
+        }))
+    }
+
+    async fn get_policies(
+        &self,
+        request: Request<GetPoliciesRequest>,
+    ) -> Result<Response<GetPoliciesResponse>, Status> {
+        self.record_call("get_policies");
+        Ok(Response::new(GetPoliciesResponse {
+            success: true,
+            message: String::new(),
+            account_id: request.into_inner().account_id,
+            policies: vec![PolicyEntry {
+                module_id: "caps".into(),
+                hooks: vec!["before_transaction_approved".into()],
+                description: "At most 5 per transaction".into(),
+                params: Some(
+                    r#"{"max_per_transaction":{"0x0000000000000000000000000000aa":"5"}}"#.into(),
+                ),
+                account_layer: None,
+            }],
+            error_code: String::new(),
+        }))
+    }
+
+    async fn get_state_tail(
+        &self,
+        request: Request<GetStateTailRequest>,
+    ) -> Result<Response<GetStateTailResponse>, Status> {
+        self.get_state_tail_auth_formats.lock().unwrap().push((
+            metadata_str(&request, "x-auth-format"),
+            metadata_str(&request, "x-pubkey"),
+        ));
+        self.record_call("get_state_tail");
+        self.get_state_tail_response
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Err(Status::unimplemented("GetStateTail")))
+            .map(Response::new)
+    }
+
     async fn get_canonical_nonce(
         &self,
         _request: Request<GetCanonicalNonceRequest>,
@@ -567,6 +868,10 @@ impl Guardian for MockGuardianService {
             .lock()
             .unwrap()
             .push((timestamp, signature));
+        self.get_state_auth_formats.lock().unwrap().push((
+            metadata_str(&request, "x-auth-format"),
+            metadata_str(&request, "x-pubkey"),
+        ));
 
         self.record_call("get_state");
         let mut responses = self.get_state_responses.lock().unwrap();
@@ -598,6 +903,62 @@ impl Guardian for MockGuardianService {
 
         response.map(Response::new)
     }
+
+    async fn create_session(
+        &self,
+        request: Request<CreateSessionRequest>,
+    ) -> Result<Response<CreateSessionResponse>, Status> {
+        let request = request.into_inner();
+        let signer_commitment = request
+            .grant
+            .as_ref()
+            .map(|grant| grant.signer_commitment.clone())
+            .unwrap_or_default();
+        self.create_session_requests.lock().unwrap().push(request);
+        Ok(Response::new(CreateSessionResponse {
+            signer_commitment,
+            expires_at: String::new(),
+            request_auth_version: self.session_request_auth_version.unwrap_or(2),
+        }))
+    }
+
+    async fn revoke_session(
+        &self,
+        request: Request<RevokeSessionRequest>,
+    ) -> Result<Response<RevokeSessionResponse>, Status> {
+        self.revoke_session_auth.lock().unwrap().push((
+            metadata_str(&request, "x-pubkey"),
+            metadata_str(&request, "x-signature"),
+            metadata_str(&request, "x-timestamp")
+                .parse()
+                .unwrap_or_default(),
+        ));
+        Ok(Response::new(RevokeSessionResponse { revoked: true }))
+    }
+
+    async fn revoke_all_sessions(
+        &self,
+        request: Request<RevokeAllSessionsRequest>,
+    ) -> Result<Response<RevokeAllSessionsResponse>, Status> {
+        self.revoke_all_sessions_calls.lock().unwrap().push((
+            request.get_ref().clone(),
+            metadata_str(&request, "x-pubkey"),
+            metadata_str(&request, "x-signature"),
+            metadata_str(&request, "x-timestamp")
+                .parse()
+                .unwrap_or_default(),
+        ));
+        Ok(Response::new(RevokeAllSessionsResponse { revoked: 2 }))
+    }
+}
+
+fn metadata_str<T>(request: &Request<T>, name: &str) -> String {
+    request
+        .metadata()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
 }
 
 pub async fn start_mock_server(

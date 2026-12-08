@@ -1,79 +1,23 @@
 pub use guardian_shared::{FromJson, ToJson};
 
-use server::ack::AckRegistry;
-use server::builder::{ServerBuilder, storage::StorageMetadataBuilder};
-use server::canonicalization::CanonicalizationConfig;
-use server::config::stage::Stage;
-use server::logging::LoggingConfig;
-use server::middleware::{BodyLimitConfig, CorsConfig, RateLimitConfig};
-use server::network::{NetworkType, RpcSettings};
-use std::env;
-use std::path::PathBuf;
+use server::builder::ServerBuilder;
 
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
-    // Storage and ack construction below both log, including the warning that a
-    // new ACK identity was minted; a subscriber installed in `build()` misses them.
-    LoggingConfig::default().init();
+    server::builder::env::init_logging()
+        .unwrap_or_else(|error| panic!("Failed to configure logging: {error}"));
 
-    let keystore_path: PathBuf = env::var("GUARDIAN_KEYSTORE_PATH")
-        .unwrap_or_else(|_| "/var/guardian/keystore".to_string())
-        .into();
-
-    let (storage_backend, metadata, auditor, coordination) = StorageMetadataBuilder::from_env()
+    let started = ServerBuilder::from_env()
+        .await
+        .unwrap_or_else(|error| panic!("Failed to configure server: {error}"))
         .build()
         .await
-        .expect("Failed to initialize storage backends");
-
-    // Initialize acknowledger registry (supports both Falcon and ECDSA)
-    let ack = AckRegistry::new(keystore_path)
-        .await
-        .expect("Failed to initialize ack registry");
-
-    let cors_layer = CorsConfig::from_env()
-        .expect("Failed to initialize CORS config")
-        .layer();
-
-    let network_type =
-        NetworkType::from_env("GUARDIAN_NETWORK_TYPE").expect("Failed to resolve network type");
-    server::account_address::init_log_network(network_type);
-
-    let stage = Stage::from_env().expect("Invalid GUARDIAN_ENV");
-
-    ServerBuilder::new()
-        .network(network_type)
-        .with_rpc(RpcSettings::from_env(network_type).expect("Invalid RPC configuration"))
-        .with_canonicalization(Some(
-            CanonicalizationConfig::new(10, 48)
-                .with_stage_defaults(stage)
-                .with_submission_grace_period_seconds(600)
-                .with_fast_promotion_enabled_from_env()
-                .expect("Invalid fast promotion configuration")
-                .with_max_concurrent_accounts_from_env()
-                .expect("Invalid canonicalization concurrency configuration")
-                .with_retained_ttl_seconds_from_env()
-                .expect("Invalid retained TTL configuration")
-                .with_reconcile_interval_seconds_from_env()
-                .expect("Invalid reconcile interval configuration"),
-        ))
-        .with_release_sweep(Some(
-            server::release_sweep::ReleaseSweepConfig::from_env()
-                .expect("Invalid release sweep configuration"),
-        ))
-        .with_rate_limit(RateLimitConfig::from_env())
-        .with_body_limit(BodyLimitConfig::from_env())
-        .storage(storage_backend)
-        .metadata(metadata)
-        .auditor(auditor)
-        .coordination(coordination)
-        .ack(ack)
-        .http(true, 3000)
-        .grpc(true, 50051)
-        .cors(cors_layer)
-        .build()
-        .await
-        .expect("Failed to build server")
-        .run()
+        .unwrap_or_else(|error| panic!("Failed to build server: {error}"))
+        .start()
         .await;
+    if let Err(error) = started {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
 }

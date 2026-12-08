@@ -42,9 +42,9 @@ pub struct DashboardGlobalDeltaEntry {
     pub new_commitment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_count: Option<u32>,
-    /// Why the row left the active candidate path: `retry_exhausted` or
-    /// `diverged` on `retained` rows, `client_abandoned` on `discarded`
-    /// rows; absent elsewhere.
+    /// Why the row left the active candidate path: `retry_exhausted`,
+    /// `diverged`, or `orphaned` on `retained` rows, `client_abandoned`
+    /// on `discarded` rows; absent elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_reason: Option<&'static str>,
 
@@ -119,7 +119,7 @@ fn entry_from(delta: &DeltaObject, account_id: &str) -> Option<DashboardGlobalDe
         counterparty: None,
         note_counts: None,
     };
-    if let Some(meta) = delta.metadata.as_ref() {
+    if let Some(meta) = delta.plain_metadata() {
         entry.category = Some(meta.category);
         entry.proposal_type = meta.proposal.as_ref().map(|p| p.proposal_type.clone());
         entry.assets = meta.assets.clone();
@@ -249,12 +249,16 @@ mod tests {
         let ack = AckRegistry::new(keystore_dir).await.expect("ack");
 
         AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(storage),
             metadata: Arc::new(metadata),
             network_client: Arc::new(MockNetworkClient::new()),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(MockClock::default()),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),
@@ -354,12 +358,16 @@ mod tests {
         std::fs::create_dir_all(&keystore_dir).expect("keystore dir");
         let ack = AckRegistry::new(keystore_dir).await.expect("ack");
         let state = AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(storage),
             metadata: Arc::new(metadata),
             network_client: Arc::new(MockNetworkClient::new()),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(MockClock::default()),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),
@@ -390,7 +398,7 @@ mod tests {
             status: DeltaStatus::Canonical {
                 timestamp: format!("2026-05-25T08:0{nonce}:00Z"),
             },
-            metadata,
+            metadata: metadata.map(Into::into),
         }
     }
 
@@ -406,6 +414,7 @@ mod tests {
                 output: 1,
             },
             proposal: None,
+            modules: None,
         });
         let d = canonical_with_metadata("0xacc1", 1, metadata);
         let entry = entry_from(&d, "0xacc1").expect("canonical delta maps");

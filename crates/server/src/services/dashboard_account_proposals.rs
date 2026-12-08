@@ -85,8 +85,8 @@ impl DashboardProposalEntry {
 
 /// Derive the `signatures_required` count for a proposal per FR-019.
 ///
-/// - `MidenFalconRpo` / `MidenEcdsa` → number of declared
-///   `cosigner_commitments`.
+/// - `MidenFalconRpo` / `MidenEcdsa` / `Miden` → number of declared
+///   cosigners.
 /// - `EvmEcdsa` → never reached on this endpoint; EVM accounts
 ///   short-circuit to an empty page in [`list_account_proposals`].
 ///   Returning `0` here is defensive.
@@ -98,6 +98,7 @@ pub(crate) fn signatures_required(auth: &Auth) -> u32 {
         | Auth::MidenEcdsa {
             cosigner_commitments,
         } => cosigner_commitments.len() as u32,
+        Auth::Miden { cosigners, .. } => cosigners.len() as u32,
         Auth::EvmEcdsa { .. } => 0,
     }
 }
@@ -318,12 +319,16 @@ mod tests {
         let ack = AckRegistry::new(keystore_dir).await.expect("ack");
 
         AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(storage),
             metadata: Arc::new(metadata_store),
             network_client: Arc::new(MockNetworkClient::new()),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(MockClock::default()),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),
@@ -449,12 +454,16 @@ mod tests {
         std::fs::create_dir_all(&keystore_dir).expect("keystore dir");
         let ack = AckRegistry::new(keystore_dir).await.expect("ack");
         let state = AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(storage),
             metadata: Arc::new(metadata),
             network_client: Arc::new(MockNetworkClient::new()),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(MockClock::default()),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),

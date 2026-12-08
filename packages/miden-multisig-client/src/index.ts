@@ -31,8 +31,8 @@
  *   },
  * });
  *
- * // Get GUARDIAN pubkey for config
- * const guardianCommitment = await client.guardianClient.getPubkey();
+ * // Get GUARDIAN's ACK commitment for the account's signature scheme
+ * const { commitment: guardianCommitment } = await client.guardianClient.getPubkey(signer.scheme);
  *
  * // Create multisig account
  * const config = { threshold: 2, signerCommitments: [signer.commitment, ...], guardianCommitment };
@@ -58,25 +58,45 @@ export type { RpcConfig, RpcRetryPolicy } from './rpc/config.js';
 export { lookupAuthDigest } from './lookupAuth.js';
 export { networkIdFromPrefix, parseAccountAddress, toAccountAddress } from './address.js';
 export {
+  SESSION_GRANT_SCOPE,
+  describeSessionGrant,
+  sessionGrantDigest,
+  sessionLogoutDigest,
+  sessionRevokeAllDigest,
+} from './session/grant.js';
+export {
+  GuardianSession,
+  IndexedDbSessionKeyStore,
+  type GuardianSessionOptions,
+  WebCryptoSessionKey,
+  type SessionKeyStore,
+  type StoredSessionKey,
+} from './session/key.js';
+export {
+  GuardianSessionsUnsupportedError,
+  SessionGrantDeclinedError,
+  endGuardianSession,
+  resumeGuardianSession,
+  revokeAllGuardianSessions,
+  startGuardianSession,
+  type StartSessionOptions,
+} from './session/manager.js';
+export {
   Multisig,
   type AccountState,
   type SyncStateResult,
   type CreateProposalOptions,
   type CreateSignerProposalOptions,
   type CreateP2idProposalOptions,
+  type CheckableTransaction,
 } from './multisig.js';
 export { AccountInspector, type DetectedMultisigConfig, type VaultBalance } from './inspector.js';
 export {
   ChainBehindBoundBlockError,
-  chainAnchorFromBase64,
-  chainAnchorToBase64,
-  chainAnchorBlockNum,
-  executeForSummary,
-  executeForSummaryAt,
   executeForSummaryAtTip,
   summaryApprovalExpirationBlockNum,
+  summaryBoundBlockNum,
   summarySalt,
-  SummaryAnchorMismatchError,
   buildUpdateSignersTransactionRequest,
   buildUpdateProcedureThresholdTransactionRequest,
   buildUpdateGuardianTransactionRequest,
@@ -102,7 +122,7 @@ export type {
 } from './transaction/options.js';
 
 export { GuardianHttpClient, GuardianHttpError } from '@openzeppelin/guardian-client';
-export type { GuardianErrorMeta } from '@openzeppelin/guardian-client';
+export type { CheckProposalResult, GuardianErrorMeta, ModuleRefusal, Policy } from '@openzeppelin/guardian-client';
 // Typed error-code vocabulary (issue #318): branch on GuardianErrorCode,
 // never on message text; unknown wire codes surface via rawCode.
 export {
@@ -111,6 +131,40 @@ export {
   normalizeGuardianErrorCode,
 } from '@openzeppelin/guardian-client';
 export type { GuardianErrorCode } from '@openzeppelin/guardian-client';
+export {
+  EXECUTION_FAILURE_CODES,
+  EXECUTION_STATES,
+  EXPIRATION_BOUNDS,
+  FOREIGN_ACCOUNT_UNAVAILABLE_REASONS,
+  REQUEST_INVALID_REASONS,
+  isTerminalExecutionState,
+} from '@openzeppelin/guardian-client';
+export {
+  DEFAULT_EXECUTION_WAIT_OPTIONS,
+  GuardianExecutionRefusedError,
+  GuardianExecutionWaitTimeoutError,
+  LocalExecutionRequiredError,
+  ProposalNotHeldLocallyError,
+  describeLocalExecutionReason,
+  localExecutionReason,
+  type ExecutionWaitOptions,
+  type LocalExecutionReason,
+} from './multisig/guardianExecution.js';
+export type {
+  ExecutionFailure,
+  ExecutionFailureCode,
+  ExecutionState,
+  ExpirationBound,
+  ForeignAccountUnavailableReason,
+  ProposalExecution,
+  RequestInvalidReason,
+  TransactionRequestEnvelope,
+} from '@openzeppelin/guardian-client';
+export {
+  GUARDIAN_EXECUTABLE_APPROVAL_EXPIRATION_DELTA,
+  GUARDIAN_EXECUTABLE_TX_EXPIRATION_DELTA,
+} from './transaction/expiration.js';
+export type { ProposalExecutionMode } from './transaction/expiration.js';
 export type {
   HistoryDecodeSection,
   HistoryDecodeWarning,
@@ -167,6 +221,12 @@ export {
   buildGuardianStorageSlots,
   storageLayoutBuilder,
   StorageLayoutBuilder,
+  resolveSignerSpecs,
+  SignerSchemeMismatchError,
+  KeySchemeMismatchError,
+  GuardianMixedSchemesUnsupportedError,
+  type SignerSchemeChange,
+  type SignerSchemeErrorCode,
 } from './account/index.js';
 
 export {
@@ -197,9 +257,11 @@ export {
 
 export {
   type AuthArgErrorCode,
+  BoundBlockMismatchError,
   BoundBlockNotDeclaredError,
   MultisigAuthArgsMissingError,
   ProposalSaltMalformedError,
+  TransactionSummaryLayoutError,
 } from './multisig/authArgErrors.js';
 
 export {
@@ -221,6 +283,8 @@ export type {
   MultisigConfig,
   CreateAccountResult,
   ProcedureThreshold,
+  SignerSpec,
+  SignerInput,
 
   // Proposal types
   Proposal,

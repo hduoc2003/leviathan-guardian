@@ -1,4 +1,4 @@
-import { register, verifyCommitment } from './actions/account.js';
+import { register, verifyCommitment, createProposal, assertExecutionUnavailable } from './actions/account.js';
 import * as live from './actions/live.js';
 import { assertIdentity } from './actions/identity.js';
 import {
@@ -9,6 +9,10 @@ import {
   assertSession,
 } from './actions/operator.js';
 import { assertHttpEnvelope } from './actions/errorEnvelope.js';
+import {
+  assertRefusal as assertModuleRefusal,
+  assertRegistrationRefusal as assertModuleRegistrationRefusal,
+} from './actions/modules.js';
 import { isEnvironmental } from './environment.js';
 import { buildResult } from './report.js';
 import type { Classification, Runtime, Scenario, ScenarioResult } from './types.js';
@@ -19,6 +23,11 @@ export interface LiveContext {
   readonly midenRpcEndpoint: string;
   /** A second GUARDIAN deployment, required only by the migration scenario. */
   readonly migrationEndpoint?: string;
+  /**
+   * A GUARDIAN with candidate queueing switched on (issue #17), required only
+   * by the candidate-queue scenarios.
+   */
+  readonly queueEndpoint?: string;
 }
 
 export interface ActionContext {
@@ -32,7 +41,17 @@ export type ActionOutcome =
   | { kind: 'passed' }
   | { kind: 'failed'; classification: Classification; reason: string }
   | { kind: 'skipped'; reason: string }
-  | { kind: 'environment_blocked'; reason: string };
+  | { kind: 'environment_blocked'; reason: string }
+  /**
+   * GUARDIAN reported, as the outcome of an execution it ran, that the execution failed. The node
+   * and prover it reached are part of the product under test, so link wording in the cause is
+   * GUARDIAN's verdict and is never reclassified. Mirrors `ActionOutcome::ExecutionFailed` in the
+   * Rust driver.
+   */
+  | { kind: 'execution_failed'; reason: string };
+
+/** An outcome as the report carries it, once `reportAs` has classified it. */
+export type ReportedOutcome = Exclude<ActionOutcome, { kind: 'execution_failed' }>;
 
 export type ActionHandler = (context: ActionContext) => Promise<ActionOutcome>;
 
@@ -40,13 +59,29 @@ export const HANDLERS: Readonly<Record<string, ActionHandler>> = {
   'status-identity': assertIdentity,
   'error-envelope': assertHttpEnvelope,
   'account-register': register,
+  'proposal-create': createProposal,
+  'guardian-execution-unavailable': assertExecutionUnavailable,
   'commitment-verify': verifyCommitment,
   'operator-session': assertSession,
   'operator-accounts': assertAccounts,
   'operator-denial': assertDenial,
   'operator-logout': assertLogout,
   'operator-allowlist-reload': assertAllowlistReload,
+  'module-refusal': assertModuleRefusal,
+  'module-registration-refusal': assertModuleRegistrationRefusal,
 };
+
+/**
+ * A scenario that hands its proposal to GUARDIAN, through the SDK or the base client alone,
+ * creates it Guardian-executable; every other scenario keeps the default. Mirrors
+ * `execution_mode_for` in the Rust driver.
+ */
+function executionModeFor(scenario: Scenario): 'guardian_executable' | 'self_executed' {
+  return scenario.actions.includes('guardian-execute') ||
+    scenario.actions.includes('guardian-execute-base-client')
+    ? 'guardian_executable'
+    : 'self_executed';
+}
 
 async function runLiveAction(
   action: string,
@@ -60,7 +95,28 @@ async function runLiveAction(
         scenario.id,
         scenario.shape,
         scenario.scheme as 'falcon' | 'ecdsa',
+        executionModeFor(scenario),
       );
+    case 'guardian-execute':
+      return live.guardianExecute(context, scenario.id);
+    case 'chain-advance-past-bound':
+      return live.advancePastBound(context, scenario.id);
+    case 'guardian-execute-base-client':
+      return live.guardianExecuteBaseClient(context, scenario.id);
+    case 'queue-account-create':
+      return live.createQueuedAccount(
+        context,
+        scenario.id,
+        scenario.shape,
+        scenario.scheme as 'falcon' | 'ecdsa',
+        executionModeFor(scenario),
+      );
+    case 'queue-transfers-chained':
+      return live.sendChainedTransfers(context, scenario.id);
+    case 'queue-head-blocks-proposal':
+      return live.assertStrandedHeadBlocksProposal(context, scenario.id);
+    case 'queue-head-abandon-recover':
+      return live.abandonStrandedHeadAndRecover(context, scenario.id);
     case 'account-register':
       return live.registerAccount(context, scenario.id);
     case 'commitment-verify':
@@ -69,6 +125,10 @@ async function runLiveAction(
       return live.createProposal(context, scenario.id);
     case 'proposal-sign':
       return live.signProposal(context, scenario.id);
+    case 'session-start':
+      return live.startSessions(context, scenario.id);
+    case 'session-assert':
+      return live.assertSessionsActive(context, scenario.id);
     case 'proposal-execute':
       return live.executeProposal(context, scenario.id);
     case 'proposal-reject-below-threshold':
@@ -109,6 +169,10 @@ async function runLiveAction(
       return live.switchGuardianOnline(context, scenario.id);
     case 'guardian-switch-assert':
       return live.assertGuardianSwitched(context, scenario.id);
+    case 'guardian-switch-back':
+      return live.switchGuardianBack(context, scenario.id);
+    case 'guardian-switch-back-assert':
+      return live.assertGuardianSwitchedBack(context, scenario.id);
     case 'guardian-migrate':
       return live.assertGuardianMigration(context, scenario.id);
     case 'handoff-ts-to-rust':
@@ -127,10 +191,28 @@ async function runLiveAction(
       return live.sendAsset(context, scenario.id);
     case 'asset-send-assert':
       return live.assertAssetSent(context, scenario.id);
+    case 'private-p2id-send':
+      return live.sendPrivateP2id(context, scenario.id);
+    case 'private-note-deliver':
+      return live.deliverPrivateNote(context, scenario.id);
     case 'procedure-threshold-set':
       return live.setProcedureThreshold(context, scenario.id);
+    case 'procedure-threshold-lower':
+      return live.lowerProcedureThreshold(context, scenario.id);
     case 'procedure-threshold-assert':
       return live.assertProcedureThreshold(context, scenario.id);
+    case 'module-cap-assign':
+      return live.assignModuleCap(context, scenario.id);
+    case 'module-cap-refuses':
+      return live.assertModuleCapRefuses(context, scenario.id);
+    case 'module-cap-lower':
+      return live.lowerModuleCap(context, scenario.id);
+    case 'module-ack-refused':
+      return live.assertModuleAckRefused(context, scenario.id);
+    case 'module-recipient-assign':
+      return live.assignModuleRecipientDenylist(context, scenario.id);
+    case 'module-recipient-refuses':
+      return live.assertModuleRecipientRefuses(context, scenario.id);
     default:
       return null;
   }
@@ -153,9 +235,13 @@ async function runLiveAction(
  * The deterministic profile is deliberately exempt: it gates pull requests
  * against a stack the suite brings up itself, so a failure there is the
  * product's whatever its wording, and softening it would cost the one gate that
- * has to stay hard. Mirrors `report_as` in the Rust driver.
+ * has to stay hard. An `execution_failed` outcome is a product failure on either profile.
+ * Mirrors `report_as` in the Rust driver.
  */
-export function reportAs(outcome: ActionOutcome, isLive: boolean): ActionOutcome {
+export function reportAs(outcome: ActionOutcome, isLive: boolean): ReportedOutcome {
+  if (outcome.kind === 'execution_failed') {
+    return { kind: 'failed', classification: 'product', reason: outcome.reason };
+  }
   if (outcome.kind === 'failed' && isLive && isEnvironmental(outcome.reason)) {
     return { ...outcome, classification: 'environment' };
   }
@@ -201,8 +287,8 @@ export async function runScenario(
   }
 
   const durationMs = Date.now() - startedAt;
-  outcome = reportAs(outcome, isLive);
-  switch (outcome.kind) {
+  const reported = reportAs(outcome, isLive);
+  switch (reported.kind) {
     case 'passed':
       return buildResult({ scenarioId: scenario.id, runtime, outcome: 'passed', durationMs });
     case 'failed':
@@ -210,8 +296,8 @@ export async function runScenario(
         scenarioId: scenario.id,
         runtime,
         outcome: 'failed',
-        reason: outcome.reason,
-        classification: outcome.classification,
+        reason: reported.reason,
+        classification: reported.classification,
         durationMs,
       });
     case 'skipped':
@@ -219,7 +305,7 @@ export async function runScenario(
         scenarioId: scenario.id,
         runtime,
         outcome: 'skipped',
-        reason: outcome.reason,
+        reason: reported.reason,
         durationMs,
       });
     case 'environment_blocked':
@@ -227,7 +313,7 @@ export async function runScenario(
         scenarioId: scenario.id,
         runtime,
         outcome: 'environment_blocked',
-        reason: outcome.reason,
+        reason: reported.reason,
         durationMs,
       });
   }

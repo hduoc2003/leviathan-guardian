@@ -24,7 +24,7 @@ use crate::client::MultisigClient;
 use crate::execution::build_final_transaction_request;
 use crate::keystore::{EcdsaGuardianKeyStore, GuardianKeyStore, KeyManager};
 use crate::proposal::TransactionType;
-use crate::transaction::{execute_for_summary, generate_salt, word_to_hex};
+use crate::transaction::{execute_for_summary_at_tip, generate_salt, word_to_hex};
 
 /// The commitment the switch target serves, and the one the proposal names,
 /// so the check passes for either scheme: what these tests observe is which
@@ -100,7 +100,7 @@ async fn offline_creation_queries(scheme: SignatureScheme, seed: u8) -> Vec<Opti
     handle.get_pubkey_schemes()
 }
 
-/// Online creation (`ProposalBuilder::build_switch_guardian`), against a mock
+/// Online creation (`ProposalBuilder::draft_switch_guardian`), against a mock
 /// current GUARDIAN. The build is allowed to fail past the endpoint check:
 /// the mock's canned push response carries no matching commitment, and the
 /// call under test has already happened by then.
@@ -147,16 +147,16 @@ async fn finalization_queries(scheme: SignatureScheme, seed: u8) -> Vec<Option<S
     let tx_request = build_final_transaction_request(
         &client.miden_client,
         &tx_type,
-        &account,
+        &MultisigAccount::new(account.clone()),
         &auth_args,
         Vec::new(),
         None,
         Some(&[]),
-        scheme,
+        None,
     )
     .await
     .expect("switch request builds");
-    execute_for_summary(&mut client.miden_client, account.id(), tx_request.clone())
+    execute_for_summary_at_tip(&mut client.miden_client, account.id(), tx_request.clone())
         .await
         .expect("switch request executes for a summary");
 

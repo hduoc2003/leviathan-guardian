@@ -33,14 +33,36 @@ resource "aws_ecs_task_definition" "server" {
   family                   = local.server_task_family
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
-  cpu                      = var.server_cpu
-  memory                   = var.server_memory
+  cpu                      = local.effective_server_cpu
+  memory                   = local.effective_server_memory
   execution_role_arn       = aws_iam_role.ecs_task_execution.arn
   task_role_arn            = aws_iam_role.ecs_task.arn
 
   runtime_platform {
     cpu_architecture        = var.cpu_architecture
     operating_system_family = "LINUX"
+  }
+
+  lifecycle {
+    precondition {
+      condition     = local.server_task_size_supported
+      error_message = "server_cpu = ${local.effective_server_cpu} with server_memory = ${local.effective_server_memory} MiB is not a Fargate task size. Set both together (for example 512 / 1024, 1024 / 2048, 2048 / 4096, 4096 / 8192); leaving server_cpu unset uses the stage default (2048 in prod, 512 otherwise) and server_memory defaults to twice the CPU units."
+    }
+
+    precondition {
+      condition     = var.guardian_execution_enabled != true || local.tx_prover_configured
+      error_message = "guardian_execution_enabled = true needs a prover: set GUARDIAN_TX_PROVER_URL (guardian_tx_prover_url) or GUARDIAN_TX_PROVER_URL_SECRET_ARN (guardian_tx_prover_url_secret_arn)."
+    }
+
+    precondition {
+      condition     = var.guardian_execution_enabled != false || !local.tx_prover_configured
+      error_message = "guardian_execution_enabled = false contradicts the configured prover: unset guardian_tx_prover_url and guardian_tx_prover_url_secret_arn, or drop guardian_execution_enabled = false."
+    }
+
+    precondition {
+      condition     = var.guardian_execution_enabled != null || local.tx_prover_configured || !local.managed_tx_prover_url_secret_exists
+      error_message = "This plan would delete the stack's managed prover URL secret and turn Guardian execution off, usually because GUARDIAN_TX_PROVER_URL is missing from this shell. Pass the prover URL again, or set guardian_execution_enabled = false to turn execution off on purpose."
+    }
   }
 
   dynamic "volume" {
@@ -181,6 +203,14 @@ resource "aws_ecs_task_definition" "server" {
             value = tostring(var.guardian_release_sweep_enabled)
           },
           {
+            name  = "GUARDIAN_STARTUP_ACCOUNT_RECOVERY"
+            value = var.guardian_startup_account_recovery
+          },
+          {
+            name  = "GUARDIAN_BLOCK_WATCH_TRANSPORT"
+            value = var.guardian_block_watch_transport
+          },
+          {
             name  = "GUARDIAN_OPERATOR_PUBLIC_KEYS_SECRET_ID"
             value = local.operator_public_keys_secret_arn
           },
@@ -208,6 +238,18 @@ resource "aws_ecs_task_definition" "server" {
             {
               name  = "GUARDIAN_METRICS_PATH"
               value = local.metrics_path
+            }
+          ] : [],
+          var.guardian_max_pending_candidates_per_account != null ? [
+            {
+              name  = "GUARDIAN_MAX_PENDING_CANDIDATES_PER_ACCOUNT"
+              value = tostring(var.guardian_max_pending_candidates_per_account)
+            }
+          ] : [],
+          var.guardian_block_watch_enabled != null ? [
+            {
+              name  = "GUARDIAN_BLOCK_WATCH_ENABLED"
+              value = tostring(var.guardian_block_watch_enabled)
             }
           ] : [],
           var.guardian_release_sweep_rotation_seconds != null ? [
@@ -255,6 +297,84 @@ resource "aws_ecs_task_definition" "server" {
               name  = "GUARDIAN_STORAGE_ENCRYPTION_KEY_SECRET_ID"
               value = local.storage_encryption_secret_name
             }
+          ] : [],
+          var.guardian_proving_enabled != null ? [
+            {
+              name  = "GUARDIAN_PROVING_ENABLED"
+              value = tostring(var.guardian_proving_enabled)
+            }
+          ] : [],
+          var.guardian_tx_prover_timeout_secs != null ? [
+            {
+              name  = "GUARDIAN_TX_PROVER_TIMEOUT_SECS"
+              value = tostring(var.guardian_tx_prover_timeout_secs)
+            }
+          ] : [],
+          var.guardian_execution_lease_secs != null ? [
+            {
+              name  = "GUARDIAN_EXECUTION_LEASE_SECS"
+              value = tostring(var.guardian_execution_lease_secs)
+            }
+          ] : [],
+          var.guardian_modules_config != "" ? [
+            {
+              name  = "GUARDIAN_MODULES_CONFIG"
+              value = var.guardian_modules_config
+            }
+          ] : [],
+          var.guardian_modules_disabled ? [
+            {
+              name  = "GUARDIAN_MODULES_DISABLED"
+              value = "true"
+            }
+          ] : [],
+          length(var.guardian_module_secret_names) > 0 ? [
+            {
+              name  = "GUARDIAN_MODULE_SECRET_PROVIDER"
+              value = "aws"
+            }
+          ] : [],
+          var.guardian_execution_reconcile_interval_secs != null ? [
+            {
+              name  = "GUARDIAN_EXECUTION_RECONCILE_INTERVAL_SECS"
+              value = tostring(var.guardian_execution_reconcile_interval_secs)
+            }
+          ] : [],
+          var.guardian_execution_expiration_horizon_blocks != null ? [
+            {
+              name  = "GUARDIAN_EXECUTION_EXPIRATION_HORIZON_BLOCKS"
+              value = tostring(var.guardian_execution_expiration_horizon_blocks)
+            }
+          ] : [],
+          var.guardian_execution_max_concurrent != null ? [
+            {
+              name  = "GUARDIAN_EXECUTION_MAX_CONCURRENT"
+              value = tostring(var.guardian_execution_max_concurrent)
+            }
+          ] : [],
+          var.guardian_execution_record_retention_days != null ? [
+            {
+              name  = "GUARDIAN_EXECUTION_RECORD_RETENTION_DAYS"
+              value = tostring(var.guardian_execution_record_retention_days)
+            }
+          ] : [],
+          var.guardian_tx_prover_max_concurrent != null ? [
+            {
+              name  = "GUARDIAN_TX_PROVER_MAX_CONCURRENT"
+              value = tostring(var.guardian_tx_prover_max_concurrent)
+            }
+          ] : [],
+          var.guardian_execution_max_txs_per_batch != null ? [
+            {
+              name  = "GUARDIAN_EXECUTION_MAX_TXS_PER_BATCH"
+              value = tostring(var.guardian_execution_max_txs_per_batch)
+            }
+          ] : [],
+          var.guardian_execution_batch_window_ms != null ? [
+            {
+              name  = "GUARDIAN_EXECUTION_BATCH_WINDOW_MS"
+              value = tostring(var.guardian_execution_batch_window_ms)
+            }
           ] : []
         )
 
@@ -274,6 +394,15 @@ resource "aws_ecs_task_definition" "server" {
             {
               name      = "GUARDIAN_EVM_RPC_URLS"
               valueFrom = local.evm_rpc_urls_secret_arn
+            }
+          ] : [],
+          # The managed prover URL secret is pinned to its version, so a new URL changes the
+          # task definition and rolls the service; an operator-supplied one is read at
+          # AWSCURRENT and needs a forced deployment after rotation.
+          local.tx_prover_url_secret_arn != "" ? [
+            {
+              name      = "GUARDIAN_TX_PROVER_URL"
+              valueFrom = local.tx_prover_url_secret_value_from
             }
           ] : [],
           local.is_prod ? [
@@ -326,8 +455,8 @@ resource "aws_ecs_task_definition" "server" {
           command     = ["CMD", "/healthcheck"]
           interval    = 30
           timeout     = 5
-          retries     = 3
-          startPeriod = 10
+          retries     = local.server_health_check_retries
+          startPeriod = local.server_health_check_start_period_seconds
         }
 
         logConfiguration = {
@@ -365,7 +494,7 @@ resource "aws_ecs_service" "server" {
     }
   }
 
-  health_check_grace_period_seconds = 30
+  health_check_grace_period_seconds = local.server_health_check_grace_period_seconds
 
   network_configuration {
     subnets          = local.subnet_ids
@@ -396,6 +525,7 @@ resource "aws_ecs_service" "server" {
     aws_secretsmanager_secret_version.database_url,
     aws_secretsmanager_secret_version.evm_allowed_chain_ids,
     aws_secretsmanager_secret_version.evm_rpc_urls,
+    aws_secretsmanager_secret_version.tx_prover_url,
     aws_secretsmanager_secret_version.operator_public_keys
   ]
 }

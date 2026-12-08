@@ -19,6 +19,7 @@ use crate::metadata::auth::lookup::{
 use crate::metadata::auth::{Credentials, MAX_TIMESTAMP_SKEW_MS, RequestAuthFormat};
 use crate::state::AppState;
 use guardian_shared::hex::FromHex;
+use guardian_shared::lookup_auth_message::LookupAuthMessage;
 use miden_protocol::Word;
 
 /// Length of a Miden public-key commitment in hex characters (32 bytes ×
@@ -63,8 +64,8 @@ pub async fn lookup_account(
     // Replays within the skew window are accepted by design.
     let request_timestamp = params.credentials.timestamp();
     let server_now_ms = state.clock.now().timestamp_millis();
-    let time_diff_ms = (server_now_ms - request_timestamp).abs();
-    if time_diff_ms > MAX_TIMESTAMP_SKEW_MS {
+    let time_diff_ms = server_now_ms.abs_diff(request_timestamp);
+    if time_diff_ms > MAX_TIMESTAMP_SKEW_MS as u64 {
         tracing::warn!(
             request_timestamp = %request_timestamp,
             server_now_ms = %server_now_ms,
@@ -72,9 +73,10 @@ pub async fn lookup_account(
             max_skew_ms = %MAX_TIMESTAMP_SKEW_MS,
             "Lookup request timestamp outside allowed skew window"
         );
-        return Err(GuardianError::AuthenticationFailed(format!(
-            "Request timestamp outside allowed window: {time_diff_ms}ms drift (max {MAX_TIMESTAMP_SKEW_MS}ms)"
-        )));
+        return Err(GuardianError::TimestampOutOfWindow {
+            drift_ms: time_diff_ms,
+            window_ms: MAX_TIMESTAMP_SKEW_MS as u64,
+        });
     }
 
     let (pubkey_hex, signature_hex, _) = params.credentials.as_signature().ok_or_else(|| {
@@ -95,6 +97,13 @@ pub async fn lookup_account(
             request_timestamp,
             key_commitment_word,
         ),
+        RequestAuthFormat::LegacySession => return Err(GuardianError::UnsupportedAuthVersion),
+        RequestAuthFormat::Session => {
+            let message = LookupAuthMessage::new(request_timestamp, key_commitment_word).to_word();
+            return Err(
+                super::reject_session_credentials(state, &params.credentials, message).await,
+            );
+        }
     }
     .map_err(GuardianError::AuthenticationFailed)?;
 
@@ -121,10 +130,37 @@ pub async fn lookup_account(
                 "Failed to look up accounts by cosigner commitment: {e}"
             ))
         })?;
+    let accounts = configured_accounts(state, accounts).await?;
     tracing::Span::current().record("match_count", accounts.len());
     tracing::debug!("Lookup completed");
 
     Ok(LookupAccountResult { accounts })
+}
+
+/// Drops accounts whose metadata exists without a stored state: a first
+/// configuration that claimed the account and failed before writing its
+/// state. Listing one would hand the caller an account whose state reads
+/// 404, which fails recovery of every account behind the key.
+async fn configured_accounts(state: &AppState, accounts: Vec<String>) -> Result<Vec<String>> {
+    let mut configured = Vec::with_capacity(accounts.len());
+    for account_id in accounts {
+        match state.storage.pull_state_commitment(&account_id).await {
+            Ok(_) => configured.push(account_id),
+            Err(e) if crate::storage::is_storage_not_found(&e) => {
+                tracing::debug!(
+                    account_id = %crate::account_address::display(&account_id),
+                    "Lookup skipped an account whose first configuration has not finished"
+                );
+            }
+            Err(e) => {
+                tracing::error!(account_id = %crate::account_address::display(&account_id), error = %e, "Failed to read the stored state during lookup");
+                return Err(GuardianError::StorageError(format!(
+                    "Failed to read the stored state of {account_id}: {e}"
+                )));
+            }
+        }
+    }
+    Ok(configured)
 }
 
 /// Normalize a `0x`-prefixed (or unprefixed) hex commitment to the canonical

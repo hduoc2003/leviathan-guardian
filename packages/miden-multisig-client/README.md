@@ -17,7 +17,7 @@ Miden multisig accounts store their authentication logic on-chain, but **their s
 ## Installation
 
 ```bash
-npm install @openzeppelin/miden-multisig-client@0.18.0 @miden-sdk/miden-sdk@0.17.0
+npm install @openzeppelin/miden-multisig-client@0.20.0 @miden-sdk/miden-sdk@0.17.8
 ```
 
 Miden 0.17 requires a new client database: a store created under 0.16 does not
@@ -37,7 +37,8 @@ matches your Miden node:
 
 | This package | Miden protocol |
 |---|---|
-| 0.18.x | 0.17.x (pre-release) |
+| 0.19.x (pre-release) | 0.17.x |
+| 0.18.x | 0.17.x |
 | 0.17.x | 0.16.x |
 | 0.16.x | 0.15.x |
 | 0.15.x | 0.15.x |
@@ -94,6 +95,59 @@ symptoms and recovery are in
 [TROUBLESHOOTING.md](https://github.com/OpenZeppelin/guardian/blob/main/docs/TROUBLESHOOTING.md#account-data-wasnt-found-or-incomplete-storage-map-in-a-browser).
 Node.js has no worker and is unaffected.
 
+### Cedar
+
+`@miden-sdk/miden-sdk` 0.19.0 has no Cedar preset and no `'cedar'` shorthand,
+so a Cedar client names its endpoints explicitly:
+
+```typescript
+const midenClient = await MidenClient.create({
+  rpcUrl: 'https://rpc.cedar.miden.io',
+  proverUrl: 'https://tx-prover.cedar.miden.io',
+  noteTransportUrl: 'https://transport.cedar.miden.io',
+  autoSync: true,
+  useWorker: false,
+});
+
+const client = new MultisigClient(midenClient, {
+  guardianEndpoint: 'https://your-guardian-host',
+  midenRpcEndpoint: 'https://rpc.cedar.miden.io',
+});
+```
+
+Cedar addresses use the `mm` prefix, today the same as mainnet's. In Rust,
+`MidenCedar::endpoint()` selects the Cedar prover and note transport automatically.
+
+### Mainnet
+
+`@miden-sdk/miden-sdk` 0.19.0 has a `createMainnet()` preset and a `'mainnet'`
+shorthand for `rpcUrl`, `proverUrl`, and `noteTransportUrl`. A client that names
+its endpoints, as for Cedar, works the same way:
+
+```typescript
+const midenClient = await MidenClient.create({
+  rpcUrl: 'https://rpc.mainnet.miden.io',
+  proverUrl: 'https://tx-prover.mainnet.miden.io',
+  noteTransportUrl: 'https://transport.mainnet.miden.io',
+  autoSync: true,
+  useWorker: false,
+});
+
+const client = new MultisigClient(midenClient, {
+  guardianEndpoint: 'https://your-guardian-host',
+  midenRpcEndpoint: 'https://rpc.mainnet.miden.io',
+  prover: {
+    retry: { maxAttempts: 4 },
+  },
+});
+```
+
+`createTestnet` and `createDevnet` set exactly these three endpoints plus
+`autoSync`, so the explicit Cedar and mainnet forms are equivalent. Without
+`noteTransportUrl`, private notes cannot be relayed between cosigners. Leave
+`prover.url` unset so the SDK keeps the Cedar or mainnet prover injected into
+the `MidenClient`; a `url` there overrides it.
+
 For an ECDSA cosigner using an EIP-1193 wallet (including Ledger), call
 `Eip712Signer.connect(provider)` once to select the Ethereum address and
 recover its secp256k1 public key from a dedicated key-discovery signature.
@@ -129,6 +183,30 @@ The proposal ID is the transaction-summary commitment. The wallet signs an
 EIP-712 digest derived from that commitment, so the digest displayed by the
 wallet need not equal the proposal ID. The approval signature and the
 Guardian request-authentication signature are separate.
+
+For a Miden Wallet, use `MidenWalletSigner`. Some Miden wallets expose only a
+32-byte key commitment, which does not reveal the signature scheme: the older
+Miden Wallet extension signs with Falcon and the Bread wallet with ECDSA.
+`PublicKeyFormat.parse` returns `scheme: null` for such an input, so the
+application must choose the scheme, for example by letting the user select
+it. Pass that scheme to the signer and omit `publicKey`:
+
+```typescript
+import { MidenWalletSigner, PublicKeyFormat } from '@openzeppelin/miden-multisig-client';
+
+const { scheme, publicKeyHex, commitment } = PublicKeyFormat.parse(walletPublicKey);
+const signer = scheme
+  ? new MidenWalletSigner(wallet, commitment!, scheme, undefined, publicKeyHex)
+  : new MidenWalletSigner(wallet, commitment!, selectedScheme);
+```
+
+Do not pass the commitment as `publicKey`: it is not a public key, and an
+ECDSA signer rejects it. Without a `publicKey`, an ECDSA signer recovers the
+key from the wallet's first signature. If the wallet signs with the other
+scheme, the signer throws before contacting Guardian, naming the scheme to
+select (for example `select falcon`). Through 0.18.3, `PublicKeyFormat.parse`
+labelled every 32-byte input `falcon`; callers that read its `scheme` must now
+handle `null`.
 
 The nested `prover` configuration is optional. Without it, the injected Miden
 client's prover is preserved. By default, cloneable remote provers get two total
@@ -184,11 +262,19 @@ The full cross-SDK reference, including the Rust equivalents, is
 
 ### Get GUARDIAN Public Key
 
-Before creating a multisig, get the GUARDIAN server's public key commitment:
+Before creating a multisig, get the GUARDIAN server's ACK commitment for the
+account's signature scheme:
 
 ```typescript
-const guardianCommitment = await client.guardianClient.getPubkey();
+const { commitment: guardianCommitment } = await client.guardianClient.getPubkey(signer.scheme);
 ```
+
+`getPubkey` returns `{ commitment, pubkey }` for one signature scheme and
+defaults to Falcon when no scheme is passed, including on a Guardian that only
+admits ECDSA accounts (`GUARDIAN_ALLOWED_ACCOUNT_SCHEMES=ecdsa`): both ACK keys
+stay loaded for existing accounts. Always pass the scheme of the account you
+are creating, usually `signer.scheme`. A Falcon commitment in an ECDSA account
+is refused at registration with an authorization error, not a scheme mismatch.
 
 ### Create a Multisig Account
 
@@ -206,6 +292,75 @@ const multisig = await client.create(config, signer);
 console.log('Account ID:', multisig.accountId);
 ```
 
+### Mixed Signature Schemes Per Approver
+
+Each approver of the guarded multisig carries its own signature scheme on
+chain (`approver_schemes` in `miden-standards`), so an ECDSA wallet or
+hardware signer and a locally held Falcon key can share one account. Give an
+approver its scheme with a `SignerSpec`; a bare commitment keeps using
+`signatureScheme` (default `'falcon'`), which also remains the GUARDIAN's
+scheme:
+
+```typescript
+import { createMultisigAccount, type MultisigConfig } from '@openzeppelin/miden-multisig-client';
+
+const config: MultisigConfig = {
+  threshold: 2,
+  signerCommitments: [
+    { commitment: walletSigner.commitment, scheme: 'ecdsa' },
+    { commitment: falconSigner.commitment, scheme: 'falcon' },
+  ],
+  guardianCommitment,
+  signatureScheme: 'ecdsa', // GUARDIAN's scheme and the default for bare commitments
+};
+
+const { account } = await createMultisigAccount(midenClient, config);
+```
+
+`buildUpdateSignersTransactionRequest` and the `updateSigners` transaction type
+accept the same `string | SignerSpec` entries, and
+`AccountInspector.fromAccount` returns each approver's stored scheme in
+`signers` (and the guardian's in `guardianScheme`) next to the unchanged
+`signerCommitments`. `Multisig.signers` holds the same list.
+
+Such an account is registered and operated through GUARDIAN like any other
+(issue #576; it needs a GUARDIAN with per-signer schemes, 0.19.0 or
+later):
+
+- `registerOnGuardian()` registers the schemes the account stores: the
+  single-scheme auth when every approver uses the GUARDIAN's scheme
+  (`Multisig.guardianScheme`), the per-signer `Miden` auth otherwise. A GUARDIAN
+  up to 0.18.3 refuses the per-signer auth, reported as
+  `GuardianMixedSchemesUnsupportedError` (`code: 'mixed_schemes_unsupported'`).
+  Note that `signatureScheme` sets the GUARDIAN's scheme: all-ECDSA `SignerSpec`s
+  with it omitted get a Falcon GUARDIAN, registered per signer.
+- Signer updates keep every approver's stored scheme. `createAddSignerProposal`
+  adds a bare commitment under your scheme, and a `SignerSpec` under its own.
+  The proposal carries `signerSchemes` (`targetSignerSchemes` on
+  `UpdateSignersProposalMetadata`) unless every target signer uses the
+  proposer's scheme and the scheme of the approvers it keeps, and every cosigner
+  rebuilds it from them. The Rust SDK applies the same rule (#549).
+- A proposal that would write a kept approver under another scheme, such as
+  one from an SDK before per-signer schemes on a mixed account (it wrote its
+  own scheme for every approver), fails verification with
+  `SignerSchemeMismatchError` (`code: 'signer_scheme_mismatch'`, `changes`), and
+  signing and executing refuse it before an approval or a delta reaches
+  GUARDIAN.
+- An approval made under another scheme than the account stores for its signer
+  is left out when the proposal executes, as on chain and in GUARDIAN's push
+  gate (GUARDIAN refuses to store one), and a client whose key the account
+  stores under another scheme refuses to propose or sign
+  (`KeySchemeMismatchError`, `code: 'key_scheme_mismatch'`).
+- A GUARDIAN switch keeps the account's GUARDIAN scheme: the new endpoint is
+  asked for its key of that scheme, whatever your key's scheme is.
+
+A GUARDIAN up to 0.18.3 verifies an account under one scheme. A single-scheme
+account on it can still add a signer of the other scheme on chain, but the new
+signer cannot authenticate to that GUARDIAN; and switching a mixed-scheme
+account to it executes on chain but fails to register there (the error's
+`cause` is a `GuardianMixedSchemesUnsupportedError`), so switch again with
+`createSwitchGuardianProposalOffline`, to a GUARDIAN with per-signer schemes.
+
 ### Register on GUARDIAN
 
 After creating the account, register it on the GUARDIAN server:
@@ -213,6 +368,83 @@ After creating the account, register it on the GUARDIAN server:
 ```typescript
 await multisig.registerOnGuardian();
 ```
+
+### Sign Requests With a Session
+
+Every Guardian request is otherwise signed by the wallet, which on a hardware
+wallet means a prompt per request. When the Guardian supports sessions, the
+wallet signs one grant and a non-extractable WebCrypto P-256 key, the delegated
+signer, signs reads and proposal requests until the session ends:
+
+```typescript
+import {
+  IndexedDbSessionKeyStore,
+  describeSessionGrant,
+} from '@openzeppelin/miden-multisig-client';
+
+const store = new IndexedDbSessionKeyStore(); // optional: survive reloads
+// 'expired', 'revoked' or 'rejected': requests are wallet-signed again, so
+// offer a new session. 'logout': the app ended it itself.
+const onEnded = (reason) => console.info('Guardian session ended:', reason);
+const session =
+  (await client.resumeSession(signer, store, { onEnded })) ??
+  (await client.startSession(signer, {
+    store,
+    onEnded,
+    // Required for raw wallets, which only show a hash.
+    confirm: (grant) => showToUser(describeSessionGrant(grant)),
+  }));
+
+// ...sync, list proposals and create proposals without wallet prompts.
+// Approving a proposal still asks the wallet to sign the transaction.
+
+await client.endSession(store); // this session only
+await client.revokeAllSessions(signer, store); // every session of the signer, wallet-signed
+```
+
+The grant covers every account the signer cosigns on this Guardian, now or
+later, until it expires. It names the website that asked for it
+(`location.origin` by default). The page writes that field, so it is
+unverified: the trustworthy signal is the wallet's own indicator of the
+requesting site, and Guardian does not check it against requests. Ledger and
+other EIP-712 wallets sign the grant as readable typed data (`GuardianSession`:
+signer, session key, website, issued/expires, scope, Guardian key, network).
+Without registered display metadata, Ledger devices need "Verbose EIP-712"
+enabled. Raw (Falcon, raw ECDSA) wallets show only a hash, so `startSession`
+requires `confirm` for them; that shows the fields on an honest page but is
+no protection against a phishing page, which shows what it wants.
+Delta pushes are signed by the session too. Transaction approvals, account
+registration, candidate abandons and account lookup still use the wallet; the server rejects session
+credentials there with `wallet_signature_required`.
+
+The session ends when it expires, when it is logged out or revoked, or when
+Guardian no longer accepts it (for example after a Guardian restart without
+persistent sessions, or a Guardian key rotation). Requests then go back to the
+wallet, the stored key is forgotten, and `onEnded` is called once with the
+reason. Removing the signer from an account ends its delegated access to that
+account (`authorization_failed`, the session keeps working for the others);
+adding it back restores any unexpired grant.
+
+Page logout is not revocation: a script that stole the key keeps it, so use
+`revokeAllSessions` when in doubt, and run it again 10 minutes later.
+Revoke-all ends the sessions already registered with Guardian, and a page that
+got a grant signed can register it for up to about 10 minutes afterwards.
+
+Sessions sign the version 2 request format (`x-auth-format: session-v2`),
+which binds each request to its transport and route. Upgrade the Guardian
+and this SDK together: `startSession` and `resumeSession` throw
+`UnsupportedAuthVersionError` (from `@openzeppelin/guardian-client`) when the
+Guardian does not report `requestAuthVersion: 2`, and a Guardian of this
+version answers session requests from older SDKs with
+`unsupported_auth_version`. Neither falls back to the wallet. Stored session
+keys and grants from earlier releases keep working, with no new wallet
+prompt. Session reads must be within 60 s of server time and session writes
+within 5 minutes; a request outside its window fails with
+`timestamp_out_of_window` and the session is kept. A custom
+`SessionRequestSigner` must implement the new `signRequest(operation, ...)`,
+`nextTimestamp` and `writeSequencer` members (see the
+`@openzeppelin/guardian-client` README). See
+[`docs/MIDEN_COMPATIBILITY.md`](https://github.com/OpenZeppelin/guardian/blob/main/docs/MIDEN_COMPATIBILITY.md).
 
 ### Load an Existing Multisig
 
@@ -300,6 +532,13 @@ regardless. The pre-check needs a GUARDIAN server that serves `GET /state/nonce`
 (issue #191); against an older server `syncState()` fails rather than falling back
 to the full fetch, so deploy the server first.
 
+`multisig.threshold` and `multisig.signerCommitments` are a cache of the local
+store. Every call that decides from them (creating, signing, importing, listing,
+submitting and executing proposals, registration) re-reads the store first, after its own
+chain sync when it makes one, since an execution or a chain sync that undoes a
+dropped transaction can change the signer set under the cache. A store record
+whose config cannot be read in full makes the call throw instead.
+
 ### Creating Proposals
 
 Every `create*Proposal` method takes its required arguments followed by a
@@ -309,7 +548,7 @@ optional parameters:
 ```typescript
 createP2idProposal(recipientId, faucetId, amount, { nonce, noteType, reclaimHeight, timelockHeight }?)
 createConsumeNotesProposal(noteIds, { nonce }?)
-createAddSignerProposal(commitment, { nonce, newThreshold }?)
+createAddSignerProposal(commitmentOrSignerSpec, { nonce, newThreshold }?)
 createRemoveSignerProposal(commitment, { nonce, newThreshold }?)
 createChangeThresholdProposal(threshold, { nonce }?)
 createUpdateProcedureThresholdProposal(procedure, threshold, { nonce }?)
@@ -317,8 +556,21 @@ createSwitchGuardianProposal(endpoint, pubkey, { nonce }?)
 createCustomProposal(requestBytes, label, { nonce }?)
 ```
 
-All methods accept `nonce` (identifies the proposal; defaults to
-`Date.now()`). `newThreshold` defaults to the current threshold on add and to
+All methods accept `nonce` (identifies the proposal; defaults to the store
+account's nonce plus one, the nonce the executed transaction will have, as the
+Rust SDK labels proposals; through 0.18.0 the default was `Date.now()`).
+GUARDIAN from 0.19.0 records a proposal only at the account's next nonce and
+refuses any other label: with `conflict_pending_delta` when it is at or below
+a queued candidate's nonce (wait for the queue to drain), otherwise with
+`invalid_delta`. So leave `nonce` unset unless you track the account's nonce
+yourself. Each method also sends the commitment
+of the store account it built the summary on (`baseCommitment`, issue #517),
+which GUARDIAN 0.19.0 and later check is the candidate queue's tail; the raw
+`createProposal(nonce, summary, metadata)` sends none. The SDK does not build
+on another device's queued candidates (`getStateTail` in
+`@openzeppelin/guardian-client` serves them): while one is queued, a proposal
+built here is refused with `conflict_pending_delta` until the queue drains.
+`newThreshold` defaults to the current threshold on add and to
 the min of the current threshold and the remaining signer count on remove.
 The option shapes are exported as `CreateProposalOptions`,
 `CreateSignerProposalOptions`, and `CreateP2idProposalOptions`.
@@ -328,11 +580,74 @@ the block the proposal binds by which the transaction must be included. Past
 that block the approvers' signatures no longer authorize it, the SDK refuses to
 execute it, and the node rejects it as expired. The summary binds the value, so
 the executing party cannot change it. Omitted, the approval never expires,
-which is the Miden default.
+which is the Miden default, except on a `guardian_executable` client (see
+[Execute Through Guardian](#execute-through-guardian)).
+
+All methods also accept `signOnCreate` (default `false`). Set, the proposer
+signs the summary while creating the proposal and the approval is pushed with
+it, as the Rust SDK always does: no separate `signProposal` call is needed, so
+the chain sync, the re-execution and the GUARDIAN round trip of signing are
+skipped, and a proposal that needs one approval comes back `ready`. Leave it
+unset to create the proposal unsigned and approve it later, for example when
+the signer is a wallet that prompts for each signature.
+`createSwitchGuardianProposalOffline` always signs and ignores it, and the
+raw `createProposal` takes no options and always creates the proposal unsigned.
+A typed `create*Proposal` returns its proposal `unchecked`, as the Rust SDK
+does: the client does not re-execute the summary it has just derived, and
+executing the proposal verifies it first.
 
 > **Breaking change (issue #387):** these methods previously took `nonce` (and
 > `newThreshold`) as positional parameters. Passing the old positional form
 > now throws at runtime instead of silently applying defaults.
+
+### Policy Modules: Rules and Checks
+
+A Guardian can run policy modules (spending caps, recipient and signer rules,
+screening) that refuse a proposal at creation or a transaction at approval.
+List the rules the operator discloses, and check a transaction before
+proposing it:
+
+```typescript
+const policies = await multisig.getPolicies();
+// [{ moduleId: 'caps', hooks: ['before_transaction_approved'], description: 'At most 5 per transaction' }]
+
+const check = await multisig.checkTransaction({
+  type: 'p2id',
+  recipientId,
+  faucetId,
+  amount: 1_000n,
+});
+// { allowed: true, complete }: complete is false when a module that opts out of checks was skipped
+```
+
+`checkTransaction` builds the transaction exactly as the matching
+`create*Proposal` method would, but stores nothing and takes no proposal slot.
+It takes one variant per typed creator (`p2id`, `addSigner`, `removeSigner`,
+`changeThreshold`, `updateProcedureThreshold`, `consumeNotes`, `custom`) with
+that method's arguments. The answer is advisory: approval still decides, and
+the Guardian rate limits checks per account and signer.
+
+A refusal, from a check, at creation or at approval, is a `GuardianHttpError`
+with a typed refusal:
+
+```typescript
+import { GuardianHttpError } from '@openzeppelin/miden-multisig-client';
+
+try {
+  await multisig.createP2idProposal(recipientId, faucetId, 1_000n);
+} catch (error) {
+  const refusal = error instanceof GuardianHttpError ? error.moduleRefusal() : null;
+  if (refusal?.kind === 'denied') {
+    // Final: { module, reasonCode, layer, clientMessage }; a generic denial has only reasonCode 'policy_denied'.
+  } else if (refusal?.kind === 'unavailable') {
+    // Retryable: a fail-closed module could not decide.
+  }
+}
+```
+
+A Guardian execution refused by a module ends `failed` with
+`GUARDIAN_EXECUTION_MODULE_DENIED` or `GUARDIAN_EXECUTION_MODULE_UNAVAILABLE`,
+and the proposal is kept.
 
 ### Create a Proposal (Add Signer)
 
@@ -374,19 +689,29 @@ for (const p of proposals) {
 ### Recover From a Dead Transaction (Abandon)
 
 If an approved transaction died client-side after guardian approval, the
-candidate keeps the account locked on GUARDIAN. Record an abandon intent
+candidate keeps the account locked on GUARDIAN: proposals and deltas answer
+`conflict_pending_delta` while the account's candidate queue (one candidate
+by default) is full, when they build on the state that candidate already
+claimed, or when their nonce does not exceed the newest queued candidate's,
+and any candidate queued behind it can never land. Record an abandon intent
 and poll for the resolution:
 
 ```typescript
-const accepted = await multisig.abandonCandidate(nonce);
+// The nonce the proposal was pushed with, and the proposal whose
+// transaction is abandoned.
+const accepted = await multisig.abandonCandidate(nonce, proposalId);
 console.log(accepted.state); // 'pending'
 
 // The guardian's worker confirms over a short quarantine (typically well
 // under a minute) that the transaction did not land, then releases the
 // account.
-const status = await multisig.abandonStatus(nonce);
-// 'waiting' | 'landed' | 'abandoned' | 'unexpected'
+const status = await multisig.abandonStatus(nonce, accepted.commitment);
+// 'waiting' | 'landed' | 'abandoned' | 'retained' | 'unexpected'
 ```
+
+Naming the proposal needs a Guardian server from the same release: an older
+server does not know `proposal_id` and refuses the signed request as
+unauthenticated, before recording anything.
 
 ### Delta History
 
@@ -430,8 +755,8 @@ summary and records the outcome in `proposal.verification`:
 `{ status: 'unchecked' }`, `{ status: 'verified' }`, or
 `{ status: 'failed', retryable, message }`. A proposal that fails the
 check is still returned, so one stale or corrupt proposal cannot hide the
-others; only the check itself writes `verified`, and a freshly parsed or
-imported proposal is `unchecked`. `retryable: true` means the
+others; only the check itself writes `verified`, and a freshly parsed,
+imported or created proposal is `unchecked`. `retryable: true` means the
 re-execution hit a transient node error and the proposal may verify on
 the next sync; `retryable: false` means it cannot be reproduced (tampered
 metadata, for example) and has to be re-proposed. Verification is deliberately not part of `status`: a fully
@@ -463,8 +788,10 @@ sync height, so `syncProposals`, `signProposal`, `executeProposal`,
 client first. Foreign accounts, the fee faucet among them, load at the tip, so
 a proposal stays verifiable however long it waits for signatures, even after
 the node has pruned the bound block's account state (devnet keeps about 50
-blocks). The proposal's `chainAnchor` still names the bound block, and
-0.18.0-rc.1 clients still re-execute at it.
+blocks). The proposal's `boundBlockNum` records the bound block. The SDK reads
+that block from the signed summary when it creates a proposal and when it
+verifies one, and refuses a proposal whose `boundBlockNum` disagrees
+(`BoundBlockMismatchError`), as the Rust SDK does.
 
 `createTransactionProposalRequest(proposalId)` returns the final, fully
 signed request for an integration that proves and submits with its own
@@ -482,6 +809,80 @@ if (proposal.status === 'ready') {
   console.log('Transaction executed on-chain!');
 }
 ```
+
+GUARDIAN pins every proposal to the account state its transaction must execute
+on. Execution (and `createTransactionProposalRequest` and
+`prepareCustomExecution`) refuses a proposal pinned to a state other than the one
+this client holds: sync with `syncState()` and retry, or create a new proposal if
+the account has moved past that state. A `switch_guardian` proposal is checked
+the same way when the pre-switch GUARDIAN serves it. When that GUARDIAN never
+received it (made offline), is unreachable, or answers with an error, the switch
+executes without the check (logging a warning in the last two cases), so a
+GUARDIAN the account is rotating away from cannot block the rotation. After
+the switch the delta is pushed back to it best-effort, naming the state the
+switch executed on, as the Rust SDK does.
+
+### Execute Through Guardian
+
+A client created with `executionMode: 'guardian_executable'` stores each proposal's
+transaction request with it, except a `switch_guardian` proposal (see below), so once the
+proposal has enough signatures any cosigner can ask Guardian to prove, submit and commit it. Its
+proposals also bind two expiration bounds: an approval window of 28,800 blocks unless
+`approvalExpirationDelta` sets one, and a transaction expiration of 256 blocks:
+
+```typescript
+await multisig.requestGuardianExecution(proposal.id);
+const execution = await multisig.waitForGuardianExecution(proposal.id);
+if (execution.state === 'failed') {
+  console.error(execution.error?.code, execution.error?.message);
+}
+```
+
+`executionStatus(proposalId)` reads the latest execution once and `currentExecution()` the
+account's in-flight one. `waitForGuardianExecution(proposalId, options)` only reads: it polls
+until the execution is `committed` or `failed`, backing off from 1 s to 10 s
+(`initialBackoffMs`, `maxBackoffMs`), retries reads that fail with a retryable or transport
+error (honouring the server's retry-after hint), throws any other error, and gives up after 15
+minutes (`deadlineMs`) with a `GuardianExecutionWaitTimeoutError` whose `lastObserved` is the
+last execution it read. A refusal throws a `GuardianExecutionRefusedError` with `code` (the wire
+string, for example `GUARDIAN_EXECUTION_CONFLICT`), `userMessage`, `retryable`,
+`retryAfterSecs` and `blockingProposalId`. Status reads use the Guardian session when one is
+active. See
+[`docs/MULTISIG_SDK.md`](../../docs/MULTISIG_SDK.md#guardian-execution) for what the mode changes.
+
+One proposal still executes locally on a `guardian_executable` client, because local execution
+does work Guardian skips: a `switch_guardian` proposal, whose executing client verifies the new
+Guardian, registers the account there and repoints itself. It is therefore created exactly as on
+a `self_executed` client, with no stored request and no default expiration bounds.
+
+A P2ID proposal with a private note can be executed by Guardian like any other. Whoever executed
+it, a cosigner hands the note to its recipient with `exportP2idNoteToBytes(proposal)`, which
+rebuilds the note from the proposal. Keep the `Proposal` from before execution: GUARDIAN deletes
+it once its transaction is canonical.
+
+```typescript
+await multisig.requestGuardianExecution(proposal.id);
+await multisig.waitForGuardianExecution(proposal.id);
+const noteFileBytes = await multisig.exportP2idNoteToBytes(proposal);
+```
+
+`requestGuardianExecution` checks the proposal this client holds before contacting Guardian. It
+throws a `LocalExecutionRequiredError` whose `reason` is `'switch_guardian'` for a switch (execute
+it with `executeProposal`), and a `ProposalNotHeldLocallyError` for a proposal the client does not
+hold (sync proposals first). Guardian enforces the same rule: it refuses a switch with
+`GUARDIAN_PROPOSAL_EXECUTES_LOCALLY`, which the SDK throws as the same
+`LocalExecutionRequiredError`. `localExecutionReason(proposal)` returns the same
+`LocalExecutionReason`, or `null` when Guardian can execute the proposal, and
+`describeLocalExecutionReason(reason)` explains it, so an app can route a proposal before asking.
+
+Before the request it relays the held proposal's approvals to Guardian, which executes a proposal
+only once its stored copy carries a threshold of them. An imported, offline-signed proposal can
+therefore be sent to Guardian like any other.
+
+`client.guardianClient` is the raw base client and skips the SDK's check: its
+`executeDeltaProposal` sends any proposal id and rejects with a plain `GuardianHttpError`. Guardian
+still refuses a switch there, so prefer
+`requestGuardianExecution`.
 
 ### Export Proposal for Offline Signing
 
@@ -548,7 +949,7 @@ exported/imported through the normal flow, but the SDK cannot build its on-chain
 transaction — the integration owns that recipe and submits it itself.
 
 ```typescript
-import { buildP2idTransactionRequest, chainAnchorBlockNum } from '@openzeppelin/miden-multisig-client';
+import { buildP2idTransactionRequest } from '@openzeppelin/miden-multisig-client';
 
 // Producer: build a transaction and propose it under a custom label.
 // The options object accepts `noteType` (`NoteType.Public` (default) or
@@ -577,7 +978,8 @@ const advice = await multisig.prepareCustomExecution(proposal.id, request.serial
 // The browser TransactionRequest is immutable, so rebuild from the same recipe
 // (inputs + salt + bound block) with the advice, then submit. `submitTransaction`
 // executes at the chain tip: the rebuilt request declares the block it binds.
-const boundBlockNum = chainAnchorBlockNum(proposal.metadata.chainAnchor);
+// `prepareCustomExecution` has checked `boundBlockNum` against the signed summary.
+const boundBlockNum = proposal.metadata.boundBlockNum;
 const { request: finalRequest } = await buildP2idTransactionRequest(
   midenClient, senderId, recipientId, faucetId, amount,
   { salt, boundBlockNum, signatureAdviceMap: advice },
@@ -601,23 +1003,34 @@ integration asks for one through `approvalExpirationDelta`, which the
 `create*Proposal` methods forward from their options.
 
 The integration keeps its own recipe (build inputs + salt) and reads the bound
-block from the proposal's chain anchor, so it can reproduce the exact
-transaction at execute time — the SDK does not store the serialized request.
+block from `proposal.metadata.boundBlockNum`, so it can reproduce the exact
+transaction at execute time. A `self_executed` client does not store the
+serialized request; a `guardian_executable` client stores the bytes passed to
+`createCustomProposal` so Guardian can execute them.
+Verification and `prepareCustomExecution` refuse a custom proposal whose
+`boundBlockNum` disagrees with its signed summary, as for every other type. A
+proposal a 0.18.0 client made has none; `summaryBoundBlockNum` reads its block
+from the summary.
 The binding check guarantees the rebuilt transaction matches the commitment the
-cosigners signed. A request built at one sync height and anchored at another is
-refused by `executeForSummary` with `SummaryAnchorMismatchError`; rebuild and
-retry.
+cosigners signed. The request may bind any block up to the client's sync
+height: `createCustomProposal` syncs up to that block when the client is behind
+it and derives the summary at the chain tip.
 
 The summary binds the salt itself, so the value the cosigners signed over is
-readable back out of it:
+readable back out of it, as is the block it binds:
 
 ```typescript
-import { summarySalt, summaryApprovalExpirationBlockNum } from '@openzeppelin/miden-multisig-client';
+import {
+  summaryApprovalExpirationBlockNum,
+  summaryBoundBlockNum,
+  summarySalt,
+} from '@openzeppelin/miden-multisig-client';
 import { TransactionSummary } from '@miden-sdk/miden-sdk';
 
 const summary = TransactionSummary.deserialize(bytes);
 const salt = summarySalt(summary);
 const expiresAt = summaryApprovalExpirationBlockNum(summary); // undefined: never
+const boundBlockNum = summaryBoundBlockNum(summary);
 ```
 
 The SDK's own verification path compares `summarySalt(summary)` with the
@@ -706,10 +1119,12 @@ local store) becomes a `RecoveryStepProblem` entry instead of aborting the
 flow, and `retryable: true` means rerunning the flow — which is idempotent —
 can plausibly recover more. In brief:
 
-- **Transport drain** — rescans the full private-note transport backlog for
-  every tracked tag, regardless of the stored cursor (and without ever
-  regressing it). Bounded by the transport service's retention: a
-  best-effort rescan, **not** a backup.
+- **Transport drain** — fetches the private-note transport backlog for
+  every tracked tag up to the transport's head. A recovered account's tag is
+  not covered by the transport cursor yet, so its whole retained backlog is
+  fetched.
+  Bounded by the transport service's retention: a best-effort rescan,
+  **not** a backup.
 - **Proposal import** — rebuilds importable notes from the bytes v2
   consume-notes proposals embed (validated against the proposals' declared
   note ids) plus node-fetched inclusion proofs, so it works for private
@@ -802,8 +1217,7 @@ discriminator.
   trip and are imported into the local store as committed (with one
   `syncState` if the store is behind the note's block). Verification
   therefore reads and writes the local store and contacts the node.
-  `createConsumeNotesProposal` does the same before the summary and its
-  chain anchor are captured, and refuses a note that is not yet
+  `createConsumeNotesProposal` does the same before the summary is derived, and refuses a note that is not yet
   committed on chain.
 
 `createConsumeNotesProposal` always emits v2 starting with this

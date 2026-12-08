@@ -153,8 +153,13 @@ authenticates and audits it, then dispatches into one of these handlers.
   EVM proposal lifecycle, session auth, on-chain contract interaction.
   Feature-gated.
 - **`jobs/`** ([`crates/server/src/jobs`](../../crates/server/src/jobs)) —
-  background work, currently canonicalization tasks that normalize proposals
-  before commit.
+  background work: canonicalization (candidates verified against the chain
+  before they become canonical), the release sweep (accounts whose guardian
+  switch never reached this server, issue #434), and block watch, the
+  release sweep's committed-block feed (issue #585). Each runs under a
+  single-owner lease; block watch runs on the release sweep's lease holder
+  and keeps its cursor and observations in the coordination store
+  (`block_watch_cursor`, `block_watch_observations` on Postgres).
 - **`audit/`** ([`crates/server/src/audit`](../../crates/server/src/audit))
   — append-only structured event log written alongside mutating operations.
 
@@ -284,6 +289,45 @@ It piggybacks on the same Postgres backend as the rest of the server but
 authenticates operators through Falcon-signed challenges rather than the
 per-account credentials used by Guardian's primary API.
 
+### Policy modules — `modules/`
+
+A hook pipeline the server consults before it approves anything
+([RFC 0002](../rfcs/0002-guardian-modules.md),
+[guide](../guides/policy-modules/README.md)). It is off unless
+`GUARDIAN_MODULES_CONFIG` names a catalog file, and `AppState.modules` is then
+the one [`ModulePipeline`](../../crates/server/src/modules/pipeline/mod.rs) every
+request path uses.
+
+| File | Purpose |
+|---|---|
+| [`catalog.rs`](../../crates/server/src/modules/catalog.rs) | Parses the catalog: instances, kinds, scopes (`all`, `default`, `assigned`), hooks, `on_error`, disclosure. Read once at startup. |
+| [`registry.rs`](../../crates/server/src/modules/registry.rs), [`grpc_kind.rs`](../../crates/server/src/modules/grpc_kind.rs) | Turns catalog entries into module instances: in-process kinds registered on the builder, or the remote `grpc` kind. Runs the startup and health checks (`Describe`, params validation). |
+| [`secrets.rs`](../../crates/server/src/modules/secrets.rs) | Resolves the tokens, client certificates and `$secret` params a catalog names, from AWS Secrets Manager or owner-only files. |
+| [`store.rs`](../../crates/server/src/modules/store.rs), [`postgres_store.rs`](../../crates/server/src/modules/postgres_store.rs) | The mutable state: enabled flags, global params, account layers and assignments, params history, an instance params version moved by instance writes and a version per account moved by that account's writes. Files on a filesystem build, tables on Postgres. |
+| [`pipeline/mod.rs`](../../crates/server/src/modules/pipeline/mod.rs) | Plans which instances run for an account at a hook (one store read) and runs them in order under the evaluation budget; applies `on_error`; returns what the evaluation ran with. |
+| [`pipeline/startup.rs`](../../crates/server/src/modules/pipeline/startup.rs) | Builds the pipeline once at startup: applies the stored flags and params to the catalog, builds and checks the instances, then seeds new instances, enables those the catalog requires and stores params a module migrated. Nothing is written if an instance fails its checks. |
+| [`pipeline/budget.rs`](../../crates/server/src/modules/pipeline/budget.rs), [`pipeline/probe.rs`](../../crates/server/src/modules/pipeline/probe.rs) | The per-account budget check on operator writes and the over-budget recount; the health probe loop and the state gauges. |
+| [`breaker.rs`](../../crates/server/src/modules/breaker.rs), [`limits.rs`](../../crates/server/src/modules/limits.rs) | Per-instance circuit breakers fed by calls and by the `Describe` probe; the budget, size caps and probe interval. |
+| [`request.rs`](../../crates/server/src/modules/request.rs), [`network/miden/module_views.rs`](../../crates/server/src/network/miden/module_views.rs) | Builds what a module receives: account views before and after, the transaction projection, the registration state. All are decoded inside the reconstruction task, by the decode that verifies and applies the delta (or, at registration, one decode per state); request assembly only copies them. |
+| [`admin.rs`](../../crates/server/src/modules/admin.rs), [`api/dashboard_modules.rs`](../../crates/server/src/api/dashboard_modules.rs) | Operator writes and views behind `/dashboard/modules*` and `/dashboard/accounts/{id}/modules*`. |
+| [`disclosure.rs`](../../crates/server/src/modules/disclosure.rs), [`check_limit.rs`](../../crates/server/src/modules/check_limit.rs) | What cosigners may see (`GET /policies`) and the rate limit of dry-run checks. |
+
+Three service handlers call it, each before its write:
+
+- `ack_delta_internal.rs` runs `before_transaction_approved` inside
+  `acknowledge_applied`, the only place an acknowledgement is signed, so both
+  `push_delta` and the Guardian execution worker pass through it. The record
+  of the evaluation is stored with the delta (`metadata.modules`).
+- `push_delta_proposal.rs` runs `before_proposal_created` before a proposal is
+  stored, and the dry-run check (`POST /delta/proposal/check`) through the
+  same path without storing.
+- `configure_account.rs` runs `before_account_registered` on every
+  `/configure`, and copies the `default` instances into a new account.
+
+Module code never holds the acknowledgement key and can only answer allow or
+deny; a module that fails follows its instance's `on_error` (deny unless the
+catalog says otherwise).
+
 ## Consumers
 
 ```mermaid
@@ -356,6 +400,18 @@ Two distinct auth domains:
    credentials from the metadata store and dispatches to the right scheme
    ([`miden_falcon_rpo.rs`](../../crates/server/src/metadata/auth/miden_falcon_rpo.rs),
    [`miden_ecdsa.rs`](../../crates/server/src/metadata/auth/miden_ecdsa.rs)).
+   Session-eligible reads and proposal requests may instead be signed by a
+   delegated P-256 key the wallet authorized with a session grant
+   (`x-auth-format: session-v2`, issues #219 and #317). The key signs a
+   version 2 envelope that binds the transport and the route's
+   `SessionOperation` ([`crates/shared/src/session_request.rs`](../../crates/shared/src/session_request.rs)).
+   Services opt in through `resolve_account_allowing_session` (writes) or
+   `resolve_account_for_read` (reads, which may use the metadata store's
+   version-checked copy), each naming its operation; every other route uses
+   `resolve_account`, which rejects session credentials. Grants live in
+   [`session.rs`](../../crates/server/src/session.rs) (`MidenSessions`, swept
+   with the other sessions); the wire format is in
+   [`crates/shared/src/session_grant.rs`](../../crates/shared/src/session_grant.rs).
 2. **Operator auth** — dashboard endpoints use Falcon-signed challenges
    against an allowlist of operator public keys, producing session cookies.
    Lives entirely in

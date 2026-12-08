@@ -1,4 +1,4 @@
-use crate::delta_object::DeltaObject;
+use crate::delta_object::{DeltaObject, DeltaStatus};
 use crate::metadata::MetadataStore;
 use crate::metadata::auth::{Auth, Credentials};
 use crate::network::{AppliedState, NetworkClient, StateVerification};
@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 type StdResult<T, E> = std::result::Result<T, E>;
 type ApplyDeltaResult = StdResult<AppliedState, String>;
 type ShouldUpdateAuthResult = StdResult<Option<Auth>, String>;
+type AccountAuthBindingResult = StdResult<Option<crate::network::AuthBinding>, String>;
 type ExtractGuardianCommitmentResult = StdResult<Option<String>, String>;
 type OnChainGuardianBindingResult = StdResult<crate::network::OnChainGuardianBinding, String>;
 type TransactionSearchResult = StdResult<crate::network::TransactionSearch, String>;
@@ -37,9 +38,12 @@ pub struct MockNetworkClient {
     pub get_state_head_calls: Arc<StdMutex<Vec<(String, serde_json::Value)>>>,
     pub validate_credential_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
     pub validate_guardian_commitment_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
+    pub validate_multisig_auth_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
+    pub validate_first_state_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
     pub verify_delta_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
     pub apply_delta_responses: Arc<StdMutex<Vec<ApplyDeltaResult>>>,
     pub should_update_auth_responses: Arc<StdMutex<Vec<ShouldUpdateAuthResult>>>,
+    pub account_auth_binding_responses: Arc<StdMutex<Vec<AccountAuthBindingResult>>>,
     pub extract_guardian_commitment_responses: Arc<StdMutex<Vec<ExtractGuardianCommitmentResult>>>,
     pub fetch_on_chain_guardian_binding_responses: Arc<StdMutex<Vec<OnChainGuardianBindingResult>>>,
     pub fetch_on_chain_guardian_binding_calls: Arc<StdMutex<Vec<String>>>,
@@ -47,6 +51,19 @@ pub struct MockNetworkClient {
     /// `(account_id, final_state_commitment, from_block)` per search.
     pub find_transaction_ending_at_calls: Arc<StdMutex<Vec<(String, String, u32)>>>,
     pub account_nonce_responses: Arc<StdMutex<Vec<AccountNonceResult>>>,
+    pub module_account_view: Arc<StdMutex<Option<guardian_module_sdk::AccountView>>>,
+    pub module_projection: Arc<StdMutex<Option<guardian_module_sdk::MidenTransaction>>>,
+    /// Account views and projections built for policy modules.
+    pub module_decodes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Commitments of the decoded accounts passed to
+    /// `verify_and_apply_delta_to_account`, one per call.
+    pub verify_and_apply_delta_to_account_calls: Arc<StdMutex<Vec<String>>>,
+    /// Calls to `verify_and_apply_delta`, which decodes the state itself.
+    pub verify_and_apply_delta_json_calls: Arc<StdMutex<usize>>,
+    /// The block every observed commitment reports it was read at.
+    pub observed_block: Arc<StdMutex<u32>>,
+    /// How long every observed commitment takes to answer.
+    pub observation_delay: Arc<StdMutex<std::time::Duration>>,
 }
 
 impl MockNetworkClient {
@@ -77,6 +94,33 @@ impl MockNetworkClient {
 
     pub fn with_validate_guardian_commitment(self, response: StdResult<(), String>) -> Self {
         self.validate_guardian_commitment_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    /// Every state decodes to `view` and every delta to `projection`.
+    pub fn with_module_views(
+        self,
+        view: guardian_module_sdk::AccountView,
+        projection: guardian_module_sdk::MidenTransaction,
+    ) -> Self {
+        *self.module_account_view.lock().unwrap() = Some(view);
+        *self.module_projection.lock().unwrap() = Some(projection);
+        self
+    }
+
+    pub fn with_validate_first_state(self, response: StdResult<(), String>) -> Self {
+        self.validate_first_state_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_validate_multisig_auth(self, response: StdResult<(), String>) -> Self {
+        self.validate_multisig_auth_responses
             .lock()
             .unwrap()
             .push(response);
@@ -160,11 +204,23 @@ impl MockNetworkClient {
             state_json,
             commitment,
             nonce: None,
+            cosigners: Vec::new(),
+            guardian_commitment: None,
         }))
     }
 
     pub fn with_applied_state(self, response: StdResult<AppliedState, String>) -> Self {
         self.apply_delta_responses.lock().unwrap().push(response);
+        self
+    }
+
+    /// Queue one `account_auth_binding` answer. Answers pop LIFO, so queue
+    /// the answer for the state read last first.
+    pub fn with_account_auth_binding(self, response: AccountAuthBindingResult) -> Self {
+        self.account_auth_binding_responses
+            .lock()
+            .unwrap()
+            .push(response);
         self
     }
 
@@ -191,6 +247,46 @@ impl MockNetworkClient {
 
 #[async_trait]
 impl NetworkClient for MockNetworkClient {
+    fn module_account_view(
+        &self,
+        _state_json: &serde_json::Value,
+    ) -> StdResult<crate::network::ModuleAccount, String> {
+        self.module_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.module_account_view
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|view| crate::network::ModuleAccount { view, nonce: 0 })
+            .ok_or_else(|| "no module account view configured".to_string())
+    }
+
+    fn module_account_state(
+        &self,
+        _state_json: &serde_json::Value,
+    ) -> StdResult<guardian_module_sdk::MidenAccountState, String> {
+        Ok(guardian_module_sdk::MidenAccountState::default())
+    }
+
+    fn module_transaction(
+        &self,
+        tx_summary: &serde_json::Value,
+        _initial_nonce: u64,
+    ) -> StdResult<crate::network::ModuleTransaction, String> {
+        self.module_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let projection = self
+            .module_projection
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "no module projection configured".to_string())?;
+        Ok(crate::network::ModuleTransaction {
+            projection,
+            raw_tx_summary: serde_json::to_vec(tx_summary).map_err(|e| e.to_string())?,
+        })
+    }
+
     fn get_state_head(
         &self,
         account_id: &str,
@@ -232,6 +328,23 @@ impl NetworkClient for MockNetworkClient {
             .unwrap_or(Ok(StateVerification::Match))
     }
 
+    async fn observe_commitment(
+        &self,
+        account_id: &str,
+        expected_commitment: &str,
+        read_mode: crate::network::RpcReadMode,
+    ) -> StdResult<crate::network::ObservedState, String> {
+        let delay = *self.observation_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        let verification = self
+            .verify_commitment(account_id, expected_commitment, read_mode)
+            .await?;
+        Ok(crate::network::ObservedState {
+            verification,
+            block: *self.observed_block.lock().unwrap(),
+        })
+    }
+
     fn verify_delta(
         &self,
         _prev_proof: &str,
@@ -259,8 +372,60 @@ impl NetworkClient for MockNetworkClient {
                     state_json: serde_json::json!({}),
                     commitment: "mock_new_commitment".to_string(),
                     nonce: None,
+                    cosigners: Vec::new(),
+                    guardian_commitment: None,
                 })
             })
+    }
+
+    fn verify_and_apply_delta(
+        &self,
+        prev_proof: &str,
+        prev_state_json: &serde_json::Value,
+        delta_payload: &serde_json::Value,
+    ) -> StdResult<AppliedState, String> {
+        *self.verify_and_apply_delta_json_calls.lock().unwrap() += 1;
+        self.verify_delta(prev_proof, prev_state_json, delta_payload)?;
+        self.apply_delta(prev_state_json, delta_payload)
+    }
+
+    fn verify_and_apply_delta_to_account(
+        &self,
+        prev_proof: &str,
+        prev_account: miden_protocol::account::Account,
+        delta_payload: &serde_json::Value,
+    ) -> StdResult<AppliedState, String> {
+        use guardian_shared::ToJson;
+        self.verify_and_apply_delta_to_account_calls
+            .lock()
+            .unwrap()
+            .push(prev_account.to_commitment().to_hex());
+        let prev_state_json = prev_account.to_json();
+        self.verify_delta(prev_proof, &prev_state_json, delta_payload)?;
+        self.apply_delta(&prev_state_json, delta_payload)
+    }
+
+    fn verify_and_apply_delta_to_account_with_module_inputs(
+        &self,
+        prev_proof: &str,
+        prev_account: miden_protocol::account::Account,
+        delta_payload: &serde_json::Value,
+    ) -> StdResult<(AppliedState, crate::network::ModuleInputs), String> {
+        use guardian_shared::ToJson;
+        let prev_state_json = prev_account.to_json();
+        let applied =
+            self.verify_and_apply_delta_to_account(prev_proof, prev_account, delta_payload)?;
+        let before = self.module_account_view(&prev_state_json);
+        let transaction = before
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|before| self.module_transaction(delta_payload, before.nonce));
+        let inputs = crate::network::ModuleInputs {
+            before,
+            after: self.module_account_view(&applied.state_json),
+            transaction,
+        };
+        Ok((applied, inputs))
     }
 
     fn merge_deltas(
@@ -291,8 +456,25 @@ impl NetworkClient for MockNetworkClient {
         &self,
         _state_json: &serde_json::Value,
         _expected_guardian_commitment: &str,
+        _expected_guardian_scheme: guardian_shared::SignatureScheme,
     ) -> StdResult<(), String> {
         self.validate_guardian_commitment_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(()))
+    }
+
+    fn validate_first_state(&self, _state_json: &serde_json::Value) -> StdResult<(), String> {
+        self.validate_first_state_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(()))
+    }
+
+    fn validate_multisig_auth(&self, _state_json: &serde_json::Value) -> StdResult<(), String> {
+        self.validate_multisig_auth_responses
             .lock()
             .unwrap()
             .pop()
@@ -370,6 +552,16 @@ impl NetworkClient for MockNetworkClient {
             .unwrap_or(Ok(None))
     }
 
+    fn account_auth_binding(&self, _state_json: &serde_json::Value) -> AccountAuthBindingResult {
+        // Default `Ok(None)` ("no notion of an auth binding") keeps the
+        // candidate-queue gate inert in tests that don't opt in.
+        self.account_auth_binding_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(None))
+    }
+
     fn delta_proposal_id(
         &self,
         _account_id: &str,
@@ -393,9 +585,19 @@ pub struct MockStorageBackend {
     pub pool_status: Option<crate::storage::PoolStatus>,
     pub submit_state_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
     pub submit_state_calls: Arc<StdMutex<Vec<StateObject>>>,
+    pub replace_state_responses:
+        Arc<StdMutex<Vec<StdResult<crate::storage::StateReplace, String>>>>,
+    pub replace_state_calls: Arc<StdMutex<Vec<(StateObject, String)>>>,
+    /// Served by `pull_state_head` instead of the peeked stored state: a
+    /// head read that sees an older state than the full read after it.
+    pub pull_state_head_override: Arc<StdMutex<Option<crate::state_object::StateHead>>>,
     pub submit_delta_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
     pub submit_delta_calls: Arc<StdMutex<Vec<DeltaObject>>>,
     pub pull_state_responses: Arc<StdMutex<Vec<StdResult<StateObject, String>>>>,
+    /// The state `pull_state` last returned: what the commitment and head
+    /// reads describe once no further state is queued, since the stored
+    /// state has not moved since.
+    pub last_pulled_state: Arc<StdMutex<Option<StateObject>>>,
     pub pull_delta_responses: Arc<StdMutex<Vec<StdResult<DeltaObject, String>>>>,
     pub pull_deltas_after_responses: Arc<StdMutex<Vec<PullDeltasResult>>>,
     pub pull_candidate_deltas_responses: Arc<StdMutex<Vec<PullDeltasResult>>>,
@@ -420,6 +622,10 @@ pub struct MockStorageBackend {
     pub pull_all_delta_proposals_calls: Arc<StdMutex<Vec<String>>>,
     pub update_delta_proposal_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
     pub update_delta_proposal_calls: Arc<StdMutex<Vec<(String, DeltaObject)>>>,
+    /// Answers for `update_delta_proposal_if_status`, popped last first;
+    /// `Ok(true)` (the write committed) when empty. A committed write is
+    /// recorded in `update_delta_proposal_calls`.
+    pub update_delta_proposal_if_status_responses: Arc<StdMutex<Vec<StdResult<bool, String>>>>,
     pub delete_delta_proposal_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
     pub delete_delta_proposal_calls: Arc<StdMutex<Vec<(String, String)>>>,
     pub delete_delta_calls: Arc<StdMutex<Vec<(String, u64)>>>,
@@ -433,6 +639,10 @@ pub struct MockStorageBackend {
     // falls through to the single-process sequential helper so
     // existing tests keep observing the underlying submit/delete/
     // update calls.
+    pub promote_candidate_sources: Arc<StdMutex<Vec<crate::storage::PromotableKind>>>,
+    pub pull_superseded_deltas_responses:
+        Arc<StdMutex<Vec<StdResult<Vec<crate::storage::SupersededDelta>, String>>>>,
+    pub prune_superseded_calls: Arc<StdMutex<Vec<(String, chrono::DateTime<chrono::Utc>)>>>,
     pub submit_candidate_responses:
         Arc<StdMutex<Vec<StdResult<crate::storage::CandidateSubmission, String>>>>,
     pub promote_candidate_responses:
@@ -443,6 +653,33 @@ pub struct MockStorageBackend {
     pub discard_candidate_calls: Arc<StdMutex<Vec<(String, u64, crate::storage::DeltaStatusKind)>>>,
     pub update_candidate_status_responses:
         Arc<StdMutex<Vec<StdResult<crate::storage::CanonicalWrite, String>>>>,
+    // Execution reservation writes. A queued outcome is returned (LIFO);
+    // otherwise the call reports the uncontended success variant, and the
+    // loads report no execution.
+    pub create_execution_reservation_responses:
+        Arc<StdMutex<Vec<StdResult<crate::storage::ReservationWrite, String>>>>,
+    pub create_execution_reservation_calls:
+        Arc<StdMutex<Vec<crate::storage::NewExecutionReservation>>>,
+    pub renew_execution_reservation_responses:
+        Arc<StdMutex<Vec<StdResult<crate::storage::ReservationUpdate, String>>>>,
+    pub claim_execution_reservation_responses:
+        Arc<StdMutex<Vec<StdResult<crate::storage::ClaimWrite, String>>>>,
+    pub load_active_execution_responses:
+        Arc<StdMutex<Vec<StdResult<Option<crate::storage::ExecutionRecord>, String>>>>,
+    pub load_latest_execution_responses:
+        Arc<StdMutex<Vec<StdResult<Option<crate::storage::ExecutionRecord>, String>>>>,
+    pub admit_execution_candidate_responses:
+        Arc<StdMutex<Vec<StdResult<crate::storage::AdmissionWrite, String>>>>,
+    pub admit_execution_candidate_calls: Arc<StdMutex<Vec<crate::storage::CandidateAdmission>>>,
+    pub resolve_execution_responses:
+        Arc<StdMutex<Vec<StdResult<crate::storage::ResolveWrite, String>>>>,
+    pub fail_execution_responses:
+        Arc<StdMutex<Vec<StdResult<crate::storage::ResolveWrite, String>>>>,
+    pub execution_resolution_calls: Arc<StdMutex<Vec<crate::storage::ExecutionResolution>>>,
+    pub list_active_executions_responses:
+        Arc<StdMutex<Vec<StdResult<Vec<crate::storage::ExecutionRecord>, String>>>>,
+    pub prune_execution_records_responses: Arc<StdMutex<Vec<StdResult<usize, String>>>>,
+    pub prune_execution_records_calls: Arc<StdMutex<Vec<(chrono::DateTime<chrono::Utc>, usize)>>>,
     // Dashboard read APIs (feature `005-operator-dashboard-metrics`).
     // Each queue is consumed LIFO via `Vec::pop`, mirroring the
     // existing helpers — callers either push N identical responses or
@@ -468,11 +705,125 @@ pub struct MockStorageBackend {
     pub backfill_state_nonce_responses: Arc<StdMutex<Vec<StdResult<bool, String>>>>,
     /// `(account_id, commitment, nonce)` per backfill.
     pub backfill_state_nonce_calls: Arc<StdMutex<Vec<(String, String, u64)>>>,
+    /// Makes `admit_delta_proposal` report the proposal as already stored.
+    pub admit_already_stored: Arc<std::sync::atomic::AtomicBool>,
+    /// Makes `admit_delta_proposal` report that the queue tail moved under
+    /// the account lock (`ProposalWrite::TailMoved`).
+    pub admit_tail_moved: Arc<std::sync::atomic::AtomicBool>,
+    /// Served by `viable_request_bytes`.
+    pub viable_request_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Stored commitments by account id, served by
+    /// `pull_state_commitments_batch` (accounts not listed have no state).
+    pub state_commitments: Arc<StdMutex<std::collections::HashMap<String, String>>>,
+    /// Served by `pull_state_commitment` instead of the peeked stored
+    /// state: a commitment read that sees another state than the full
+    /// read after it.
+    pub pull_state_commitment_override: Arc<StdMutex<Option<String>>>,
+    /// Scripted `pull_state_commitment` failures, popped last first, before any other answer.
+    pub pull_state_commitment_errors: Arc<StdMutex<Vec<String>>>,
+    /// Scripted `pull_state_commitments_batch` failures, popped last first.
+    pub state_commitments_errors: Arc<StdMutex<Vec<String>>>,
+    /// The ids of every `pull_state_commitments_batch` call, in order.
+    pub state_commitments_calls: Arc<StdMutex<Vec<Vec<String>>>>,
+    /// `(account_id, commitment)` pairs that are canonical delta
+    /// post-states, served by `filter_canonical_post_states`.
+    pub canonical_post_states: Arc<StdMutex<std::collections::HashSet<(String, String)>>>,
+    /// `(account_id, commitment)` pairs that are candidate delta
+    /// post-states, served by `filter_candidate_post_states`.
+    pub candidate_post_states: Arc<StdMutex<std::collections::HashSet<(String, String)>>>,
 }
 
 impl MockStorageBackend {
+    /// Whether no execution was reserved or admitted through this backend.
+    pub fn reserved_nothing(&self) -> bool {
+        self.create_execution_reservation_calls
+            .lock()
+            .unwrap()
+            .is_empty()
+            && self
+                .admit_execution_candidate_calls
+                .lock()
+                .unwrap()
+                .is_empty()
+    }
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The stored state as the payload-free reads (`pull_state_commitment`,
+    /// `pull_state_head`) see it, without consuming a response: the state
+    /// the next `pull_state` would return, or, once none is queued, the
+    /// one it last returned. Both describe the same stored state.
+    fn peek_stored_state(&self) -> StdResult<StateObject, String> {
+        match self.pull_state_responses.lock().unwrap().last() {
+            Some(response) => response.clone(),
+            None => self
+                .last_pulled_state
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "State not found".to_string()),
+        }
+    }
+
+    /// Serve `commitment` as `account_id`'s stored commitment in
+    /// `pull_state_commitments_batch`.
+    pub fn with_state_commitment(self, account_id: &str, commitment: &str) -> Self {
+        self.state_commitments
+            .lock()
+            .unwrap()
+            .insert(account_id.to_string(), commitment.to_string());
+        self
+    }
+
+    /// Fail the next `pull_state_commitment` with `error`, then answer as usual.
+    pub fn with_pull_state_commitment_error(self, error: &str) -> Self {
+        self.pull_state_commitment_errors
+            .lock()
+            .unwrap()
+            .push(error.to_string());
+        self
+    }
+
+    /// Serve `commitment` from `pull_state_commitment` whatever the stored
+    /// state.
+    pub fn with_pull_state_commitment(self, commitment: &str) -> Self {
+        *self.pull_state_commitment_override.lock().unwrap() = Some(commitment.to_string());
+        self
+    }
+
+    /// Record `commitment` as the post-state of one of `account_id`'s
+    /// canonical deltas, for `filter_canonical_post_states`.
+    pub fn with_canonical_post_state(self, account_id: &str, commitment: &str) -> Self {
+        self.canonical_post_states
+            .lock()
+            .unwrap()
+            .insert((account_id.to_string(), commitment.to_string()));
+        self
+    }
+
+    /// Record `commitment` as the post-state of one of `account_id`'s
+    /// candidate deltas, for `filter_candidate_post_states`.
+    pub fn with_candidate_post_state(self, account_id: &str, commitment: &str) -> Self {
+        self.candidate_post_states
+            .lock()
+            .unwrap()
+            .insert((account_id.to_string(), commitment.to_string()));
+        self
+    }
+
+    /// Fail the next `pull_state_commitments_batch` with `error`.
+    pub fn with_state_commitments_error(self, error: &str) -> Self {
+        self.state_commitments_errors
+            .lock()
+            .unwrap()
+            .push(error.to_string());
+        self
+    }
+
+    pub fn get_state_commitments_calls(&self) -> Vec<Vec<String>> {
+        self.state_commitments_calls.lock().unwrap().clone()
     }
 
     pub fn with_kind(mut self, kind: crate::storage::StorageType) -> Self {
@@ -487,6 +838,19 @@ impl MockStorageBackend {
 
     pub fn with_submit_state(self, response: StdResult<(), String>) -> Self {
         self.submit_state_responses.lock().unwrap().push(response);
+        self
+    }
+
+    pub fn with_pull_state_head(self, head: crate::state_object::StateHead) -> Self {
+        *self.pull_state_head_override.lock().unwrap() = Some(head);
+        self
+    }
+
+    pub fn with_replace_state(
+        self,
+        response: StdResult<crate::storage::StateReplace, String>,
+    ) -> Self {
+        self.replace_state_responses.lock().unwrap().push(response);
         self
     }
 
@@ -577,6 +941,10 @@ impl MockStorageBackend {
         self.submit_state_calls.lock().unwrap().clone()
     }
 
+    pub fn get_replace_state_calls(&self) -> Vec<(StateObject, String)> {
+        self.replace_state_calls.lock().unwrap().clone()
+    }
+
     /// Queue one `backfill_state_nonce` answer (LIFO). The default with an
     /// empty queue is `Ok(true)`: the row took the nonce.
     pub fn with_backfill_state_nonce(self, response: StdResult<bool, String>) -> Self {
@@ -608,6 +976,24 @@ impl MockStorageBackend {
         self
     }
 
+    pub fn with_admit_already_stored(self) -> Self {
+        self.admit_already_stored
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    pub fn with_viable_request_bytes(self, bytes: u64) -> Self {
+        self.viable_request_bytes
+            .store(bytes, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    pub fn with_admit_tail_moved(self) -> Self {
+        self.admit_tail_moved
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
     pub fn with_pull_delta_proposal(self, response: StdResult<DeltaObject, String>) -> Self {
         self.pull_delta_proposal_responses
             .lock()
@@ -629,6 +1015,14 @@ impl MockStorageBackend {
 
     pub fn with_update_delta_proposal(self, response: StdResult<(), String>) -> Self {
         self.update_delta_proposal_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_update_delta_proposal_if_status(self, response: StdResult<bool, String>) -> Self {
+        self.update_delta_proposal_if_status_responses
             .lock()
             .unwrap()
             .push(response);
@@ -684,6 +1078,17 @@ impl MockStorageBackend {
         self.update_delta_status_calls.lock().unwrap().clone()
     }
 
+    pub fn with_pull_superseded_deltas(
+        self,
+        response: StdResult<Vec<crate::storage::SupersededDelta>, String>,
+    ) -> Self {
+        self.pull_superseded_deltas_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
     pub fn with_submit_candidate(
         self,
         response: StdResult<crate::storage::CandidateSubmission, String>,
@@ -700,6 +1105,110 @@ impl MockStorageBackend {
         response: StdResult<crate::storage::PromoteWrite, String>,
     ) -> Self {
         self.promote_candidate_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_create_execution_reservation(
+        self,
+        response: StdResult<crate::storage::ReservationWrite, String>,
+    ) -> Self {
+        self.create_execution_reservation_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_renew_execution_reservation(
+        self,
+        response: StdResult<crate::storage::ReservationUpdate, String>,
+    ) -> Self {
+        self.renew_execution_reservation_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_claim_execution_reservation(
+        self,
+        response: StdResult<crate::storage::ClaimWrite, String>,
+    ) -> Self {
+        self.claim_execution_reservation_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_load_active_execution(
+        self,
+        response: StdResult<Option<crate::storage::ExecutionRecord>, String>,
+    ) -> Self {
+        self.load_active_execution_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_load_latest_execution(
+        self,
+        response: StdResult<Option<crate::storage::ExecutionRecord>, String>,
+    ) -> Self {
+        self.load_latest_execution_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_admit_execution_candidate(
+        self,
+        response: StdResult<crate::storage::AdmissionWrite, String>,
+    ) -> Self {
+        self.admit_execution_candidate_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_resolve_execution(
+        self,
+        response: StdResult<crate::storage::ResolveWrite, String>,
+    ) -> Self {
+        self.resolve_execution_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_fail_execution(
+        self,
+        response: StdResult<crate::storage::ResolveWrite, String>,
+    ) -> Self {
+        self.fail_execution_responses.lock().unwrap().push(response);
+        self
+    }
+
+    pub fn with_list_active_executions(
+        self,
+        response: StdResult<Vec<crate::storage::ExecutionRecord>, String>,
+    ) -> Self {
+        self.list_active_executions_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn with_prune_execution_records(self, response: StdResult<usize, String>) -> Self {
+        self.prune_execution_records_responses
             .lock()
             .unwrap()
             .push(response);
@@ -726,6 +1235,10 @@ impl MockStorageBackend {
             .unwrap()
             .push(response);
         self
+    }
+
+    pub fn get_promote_candidate_sources(&self) -> Vec<crate::storage::PromotableKind> {
+        self.promote_candidate_sources.lock().unwrap().clone()
     }
 
     pub fn get_promote_candidate_fences(&self) -> Vec<Option<crate::storage::LeaseFence>> {
@@ -841,6 +1354,21 @@ impl StorageBackend for MockStorageBackend {
             .unwrap_or(Ok(()))
     }
 
+    async fn replace_state(
+        &self,
+        state: &StateObject,
+        expected_commitment: &str,
+    ) -> StdResult<crate::storage::StateReplace, String> {
+        self.replace_state_calls
+            .lock()
+            .unwrap()
+            .push((state.clone(), expected_commitment.to_string()));
+        if let Some(response) = self.replace_state_responses.lock().unwrap().pop() {
+            return response;
+        }
+        crate::storage::replace_state_sequential(self, state, expected_commitment).await
+    }
+
     async fn submit_delta(&self, delta: &DeltaObject) -> StdResult<(), String> {
         self.submit_delta_calls.lock().unwrap().push(delta.clone());
         self.submit_delta_responses
@@ -851,37 +1379,86 @@ impl StorageBackend for MockStorageBackend {
     }
 
     async fn pull_state(&self, _account_id: &str) -> StdResult<StateObject, String> {
-        self.pull_state_responses
+        let response = self
+            .pull_state_responses
             .lock()
             .unwrap()
             .pop()
-            .unwrap_or_else(|| Err("No state found".to_string()))
-    }
-
-    /// The commitment of the state the next `pull_state` would return,
-    /// without consuming it: both reads describe the same stored state.
-    async fn pull_state_commitment(&self, _account_id: &str) -> StdResult<String, String> {
-        match self.pull_state_responses.lock().unwrap().last() {
-            Some(Ok(state)) => Ok(state.commitment.clone()),
-            Some(Err(error)) => Err(error.clone()),
-            None => Err("No state found".to_string()),
+            .unwrap_or_else(|| Err("State not found".to_string()));
+        if let Ok(state) = &response {
+            *self.last_pulled_state.lock().unwrap() = Some(state.clone());
         }
+        response
     }
 
-    /// The head of the state the next `pull_state` would return, without
-    /// consuming it: both reads describe the same stored state.
+    /// The commitment of the stored state, without consuming a response:
+    /// see [`Self::peek_stored_state`].
+    async fn pull_state_commitment(&self, _account_id: &str) -> StdResult<String, String> {
+        if let Some(error) = self.pull_state_commitment_errors.lock().unwrap().pop() {
+            return Err(error);
+        }
+        if let Some(commitment) = self.pull_state_commitment_override.lock().unwrap().clone() {
+            return Ok(commitment);
+        }
+        self.peek_stored_state().map(|state| state.commitment)
+    }
+
+    async fn filter_canonical_post_states(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> StdResult<std::collections::HashSet<(String, String)>, String> {
+        let known = self.canonical_post_states.lock().unwrap();
+        Ok(pairs
+            .iter()
+            .map(|(id, c)| ((*id).to_string(), (*c).to_string()))
+            .filter(|pair| known.contains(pair))
+            .collect())
+    }
+
+    async fn filter_candidate_post_states(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> StdResult<std::collections::HashSet<(String, String)>, String> {
+        let known = self.candidate_post_states.lock().unwrap();
+        Ok(pairs
+            .iter()
+            .map(|(id, c)| ((*id).to_string(), (*c).to_string()))
+            .filter(|pair| known.contains(pair))
+            .collect())
+    }
+
+    async fn pull_state_commitments_batch(
+        &self,
+        account_ids: &[&str],
+    ) -> StdResult<std::collections::HashMap<String, String>, String> {
+        self.state_commitments_calls
+            .lock()
+            .unwrap()
+            .push(account_ids.iter().map(|id| (*id).to_string()).collect());
+        if let Some(error) = self.state_commitments_errors.lock().unwrap().pop() {
+            return Err(error);
+        }
+        let stored = self.state_commitments.lock().unwrap();
+        Ok(account_ids
+            .iter()
+            .filter_map(|id| stored.get(*id).map(|c| ((*id).to_string(), c.clone())))
+            .collect())
+    }
+
+    /// The head of the stored state, without consuming a response: see
+    /// [`Self::peek_stored_state`].
     async fn pull_state_head(
         &self,
         _account_id: &str,
     ) -> StdResult<crate::state_object::StateHead, String> {
-        match self.pull_state_responses.lock().unwrap().last() {
-            Some(Ok(state)) => Ok(crate::state_object::StateHead {
-                commitment: state.commitment.clone(),
-                nonce: state.nonce,
-            }),
-            Some(Err(error)) => Err(error.clone()),
-            None => Err("No state found".to_string()),
+        if let Some(head) = self.pull_state_head_override.lock().unwrap().clone() {
+            return Ok(head);
         }
+        self.peek_stored_state()
+            .map(|state| crate::state_object::StateHead {
+                commitment: state.commitment,
+                nonce: state.nonce,
+            })
     }
 
     async fn backfill_state_nonce(
@@ -981,6 +1558,30 @@ impl StorageBackend for MockStorageBackend {
             .unwrap_or_else(|| Ok(vec![]))
     }
 
+    async fn pull_superseded_deltas(
+        &self,
+        _account_id: &str,
+        _since: chrono::DateTime<chrono::Utc>,
+    ) -> StdResult<Vec<crate::storage::SupersededDelta>, String> {
+        self.pull_superseded_deltas_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| Ok(vec![]))
+    }
+
+    async fn prune_superseded_deltas(
+        &self,
+        account_id: &str,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> StdResult<u64, String> {
+        self.prune_superseded_calls
+            .lock()
+            .unwrap()
+            .push((account_id.to_string(), before));
+        Ok(0)
+    }
+
     async fn submit_delta_proposal(
         &self,
         commitment: &str,
@@ -995,6 +1596,60 @@ impl StorageBackend for MockStorageBackend {
             .unwrap()
             .pop()
             .unwrap_or(Ok(()))
+    }
+
+    async fn admit_delta_proposal(
+        &self,
+        admission: crate::storage::ProposalAdmission,
+    ) -> Result<crate::storage::ProposalWrite, String> {
+        if self
+            .admit_already_stored
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(crate::storage::ProposalWrite::AlreadyStored);
+        }
+        if self
+            .admit_tail_moved
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(crate::storage::ProposalWrite::TailMoved);
+        }
+        let viable = self
+            .pull_pending_proposals(&admission.proposal.account_id)
+            .await?
+            .into_iter()
+            .filter(|record| {
+                record.proposal.prev_commitment == admission.proposal.prev_commitment
+                    && admission
+                        .viable_nonce
+                        .is_none_or(|viable| record.proposal.nonce == viable)
+            })
+            .count();
+        if viable >= admission.max_viable_proposals {
+            return Ok(crate::storage::ProposalWrite::PendingLimit {
+                limit: admission.max_viable_proposals,
+            });
+        }
+        if admission.request_bytes > admission.max_account_request_bytes {
+            return Ok(crate::storage::ProposalWrite::AccountRequestBytesLimit {
+                limit: admission.max_account_request_bytes,
+                used: 0,
+            });
+        }
+        self.submit_delta_proposal(&admission.commitment, &admission.proposal)
+            .await?;
+        Ok(crate::storage::ProposalWrite::Stored)
+    }
+
+    async fn viable_request_bytes(
+        &self,
+        _account_id: &str,
+        _prev_commitment: &str,
+        _viable_nonce: Option<u64>,
+    ) -> Result<u64, String> {
+        Ok(self
+            .viable_request_bytes
+            .load(std::sync::atomic::Ordering::SeqCst))
     }
 
     async fn pull_delta_proposal(
@@ -1050,6 +1705,27 @@ impl StorageBackend for MockStorageBackend {
             .unwrap_or(Ok(()))
     }
 
+    async fn update_delta_proposal_if_status(
+        &self,
+        commitment: &str,
+        proposal: &DeltaObject,
+        _expected: &DeltaStatus,
+    ) -> Result<bool, String> {
+        let response = self
+            .update_delta_proposal_if_status_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(true));
+        if matches!(response, Ok(true)) {
+            self.update_delta_proposal_calls
+                .lock()
+                .unwrap()
+                .push((commitment.to_string(), proposal.clone()));
+        }
+        response
+    }
+
     async fn delete_delta_proposal(
         &self,
         account_id: &str,
@@ -1078,6 +1754,7 @@ impl StorageBackend for MockStorageBackend {
         &self,
         _account_id: &str,
         _nonce: u64,
+        _new_commitment: &str,
         _now: &str,
     ) -> Result<crate::storage::AbandonIntent, String> {
         self.request_candidate_abandon_responses
@@ -1106,11 +1783,12 @@ impl StorageBackend for MockStorageBackend {
         metadata: &dyn crate::metadata::MetadataStore,
         delta: &DeltaObject,
         now: &str,
+        policy: crate::storage::CandidatePolicy,
     ) -> Result<crate::storage::CandidateSubmission, String> {
         if let Some(response) = self.submit_candidate_responses.lock().unwrap().pop() {
             return response;
         }
-        crate::storage::submit_candidate_sequential(self, metadata, delta, now).await
+        crate::storage::submit_candidate_sequential(self, metadata, delta, now, policy).await
     }
 
     async fn promote_candidate(
@@ -1122,10 +1800,160 @@ impl StorageBackend for MockStorageBackend {
             .lock()
             .unwrap()
             .push(promotion.fence.clone());
+        self.promote_candidate_sources
+            .lock()
+            .unwrap()
+            .push(promotion.source);
         if let Some(response) = self.promote_candidate_responses.lock().unwrap().pop() {
             return response;
         }
         crate::storage::promote_candidate_sequential(self, metadata, promotion).await
+    }
+
+    async fn create_execution_reservation(
+        &self,
+        reservation: crate::storage::NewExecutionReservation,
+    ) -> Result<crate::storage::ReservationWrite, String> {
+        self.create_execution_reservation_calls
+            .lock()
+            .unwrap()
+            .push(reservation);
+        self.create_execution_reservation_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(crate::storage::ReservationWrite::Created { attempt: 1 }))
+    }
+
+    async fn renew_execution_reservation(
+        &self,
+        _account_id: &str,
+        _fence: &crate::storage::LeaseFence,
+        _lease_expires_at: chrono::DateTime<chrono::Utc>,
+        _phase: crate::storage::ExecutionPhase,
+    ) -> Result<crate::storage::ReservationUpdate, String> {
+        self.renew_execution_reservation_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(crate::storage::ReservationUpdate::Applied))
+    }
+
+    async fn claim_execution_reservation(
+        &self,
+        _account_id: &str,
+        _expected: &crate::storage::LeaseFence,
+        _claimant: &crate::storage::LeaseFence,
+        _lease_expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::storage::ClaimWrite, String> {
+        self.claim_execution_reservation_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(crate::storage::ClaimWrite::Claimed))
+    }
+
+    async fn load_active_execution(
+        &self,
+        _account_id: &str,
+    ) -> Result<Option<crate::storage::ExecutionRecord>, String> {
+        self.load_active_execution_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(None))
+    }
+
+    async fn load_latest_execution(
+        &self,
+        _account_id: &str,
+        _proposal_id: &str,
+    ) -> Result<Option<crate::storage::ExecutionRecord>, String> {
+        self.load_latest_execution_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(None))
+    }
+
+    async fn admit_execution_candidate(
+        &self,
+        _metadata: &dyn crate::metadata::MetadataStore,
+        admission: crate::storage::CandidateAdmission,
+    ) -> Result<crate::storage::AdmissionWrite, String> {
+        self.admit_execution_candidate_calls
+            .lock()
+            .unwrap()
+            .push(admission);
+        self.admit_execution_candidate_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(crate::storage::AdmissionWrite::Admitted))
+    }
+
+    async fn resolve_execution(
+        &self,
+        _metadata: &dyn crate::metadata::MetadataStore,
+        resolution: crate::storage::ExecutionResolution,
+    ) -> Result<crate::storage::ResolveWrite, String> {
+        self.execution_resolution_calls
+            .lock()
+            .unwrap()
+            .push(resolution);
+        self.resolve_execution_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(crate::storage::ResolveWrite::Resolved))
+    }
+
+    async fn fail_execution(
+        &self,
+        resolution: crate::storage::ExecutionResolution,
+    ) -> Result<crate::storage::ResolveWrite, String> {
+        self.execution_resolution_calls
+            .lock()
+            .unwrap()
+            .push(resolution);
+        self.fail_execution_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(crate::storage::ResolveWrite::Resolved))
+    }
+
+    async fn settle_promoted_execution(
+        &self,
+        _account_id: &str,
+        _fence: &crate::storage::LeaseFence,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::storage::SettleWrite, String> {
+        Ok(crate::storage::SettleWrite::NotPromoted)
+    }
+
+    async fn list_active_executions(&self) -> Result<Vec<crate::storage::ExecutionRecord>, String> {
+        self.list_active_executions_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(Vec::new()))
+    }
+
+    async fn prune_execution_records(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<usize, String> {
+        self.prune_execution_records_calls
+            .lock()
+            .unwrap()
+            .push((cutoff, limit));
+        self.prune_execution_records_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(0))
     }
 
     async fn discard_candidate(
@@ -1265,6 +2093,8 @@ pub struct MockMetadataStore {
         Arc<StdMutex<std::collections::HashMap<String, crate::metadata::AccountMetadata>>>,
     pub set_responses: Arc<StdMutex<Vec<StdResult<(), String>>>>,
     pub set_calls: Arc<StdMutex<Vec<crate::metadata::AccountMetadata>>>,
+    pub create_responses: Arc<StdMutex<Vec<StdResult<bool, String>>>>,
+    pub create_calls: Arc<StdMutex<Vec<crate::metadata::AccountMetadata>>>,
     pub list_responses: Arc<StdMutex<Vec<ListResult>>>,
     pub list_paged_responses:
         Arc<StdMutex<Vec<StdResult<Vec<crate::metadata::AccountMetadata>, String>>>>,
@@ -1288,6 +2118,12 @@ pub struct MockMetadataStore {
     pub clear_released_responses:
         Arc<StdMutex<Vec<StdResult<crate::metadata::ClearTransition, String>>>>,
     pub count_release_sweep_accounts_responses: Arc<StdMutex<Vec<StdResult<usize, String>>>>,
+    /// Scripted `filter_release_sweep_ids` answers, popped last first;
+    /// when empty the membership is computed from `rows_by_id`.
+    pub filter_release_sweep_ids_responses:
+        Arc<StdMutex<Vec<StdResult<crate::metadata::ReleaseSweepMembership, String>>>>,
+    /// The ids of every `filter_release_sweep_ids` call, in order.
+    pub filter_release_sweep_ids_calls: Arc<StdMutex<Vec<Vec<String>>>>,
     /// Reported by [`MetadataStore::pool_status`]. Defaults to `None`;
     /// set via [`Self::with_pool_status`].
     pub pool_status: Option<crate::storage::PoolStatus>,
@@ -1312,6 +2148,11 @@ impl MockMetadataStore {
             .lock()
             .unwrap()
             .insert(metadata.account_id.clone(), metadata);
+        self
+    }
+
+    pub fn with_create(self, response: StdResult<bool, String>) -> Self {
+        self.create_responses.lock().unwrap().push(response);
         self
     }
 
@@ -1373,6 +2214,23 @@ impl MockMetadataStore {
         self
     }
 
+    /// Queue one `filter_release_sweep_ids` answer, ahead of the
+    /// membership computed from the rows.
+    pub fn with_filter_release_sweep_ids(
+        self,
+        response: StdResult<crate::metadata::ReleaseSweepMembership, String>,
+    ) -> Self {
+        self.filter_release_sweep_ids_responses
+            .lock()
+            .unwrap()
+            .push(response);
+        self
+    }
+
+    pub fn get_filter_release_sweep_ids_calls(&self) -> Vec<Vec<String>> {
+        self.filter_release_sweep_ids_calls.lock().unwrap().clone()
+    }
+
     /// Queue one `count_release_sweep_accounts` answer; the default with
     /// an empty queue is `Ok(0)`.
     pub fn with_count_release_sweep_accounts(self, response: StdResult<usize, String>) -> Self {
@@ -1423,6 +2281,10 @@ impl MockMetadataStore {
         self.get_calls.lock().unwrap().clone()
     }
 
+    pub fn get_create_calls(&self) -> Vec<crate::metadata::AccountMetadata> {
+        self.create_calls.lock().unwrap().clone()
+    }
+
     pub fn get_set_calls(&self) -> Vec<crate::metadata::AccountMetadata> {
         self.set_calls.lock().unwrap().clone()
     }
@@ -1462,12 +2324,40 @@ impl MetadataStore for MockMetadataStore {
         self.set_responses.lock().unwrap().pop().unwrap_or(Ok(()))
     }
 
+    async fn create(&self, metadata: crate::metadata::AccountMetadata) -> StdResult<bool, String> {
+        self.create_calls.lock().unwrap().push(metadata);
+        self.create_responses
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Ok(true))
+    }
+
     async fn list(&self) -> StdResult<Vec<String>, String> {
         self.list_responses
             .lock()
             .unwrap()
             .pop()
             .unwrap_or_else(|| Ok(vec![]))
+    }
+
+    async fn count(&self) -> StdResult<u64, String> {
+        self.list().await.map(|ids| ids.len() as u64)
+    }
+
+    async fn get_for_read_at(
+        &self,
+        account_id: &str,
+        _auth_version: i64,
+    ) -> StdResult<Option<crate::metadata::AccountMetadata>, String> {
+        self.get(account_id).await
+    }
+
+    async fn get_for_read(
+        &self,
+        account_id: &str,
+    ) -> StdResult<Option<crate::metadata::AccountMetadata>, String> {
+        self.get(account_id).await
     }
 
     async fn list_paged(
@@ -1505,6 +2395,33 @@ impl MetadataStore for MockMetadataStore {
             .unwrap()
             .pop()
             .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    async fn purge_session_floors(
+        &self,
+        _max_age_ms: i64,
+        _clock: &dyn crate::builder::clock::Clock,
+    ) -> StdResult<u64, String> {
+        Ok(0)
+    }
+
+    async fn advance_session_floor(
+        &self,
+        account_id: &str,
+        floor_key: &str,
+        timestamp: i64,
+        _skew_ms: i64,
+        _clock: &dyn crate::builder::clock::Clock,
+    ) -> StdResult<crate::metadata::SessionFloorOutcome, String> {
+        self.update_last_auth_timestamp_cas(account_id, floor_key, timestamp)
+            .await
+            .map(|advanced| {
+                if advanced {
+                    crate::metadata::SessionFloorOutcome::Advanced
+                } else {
+                    crate::metadata::SessionFloorOutcome::Replay
+                }
+            })
     }
 
     async fn update_last_auth_timestamp_cas(
@@ -1611,5 +2528,38 @@ impl MetadataStore for MockMetadataStore {
             .unwrap()
             .pop()
             .unwrap_or(Ok(0))
+    }
+
+    async fn filter_release_sweep_ids(
+        &self,
+        ids: &[String],
+    ) -> StdResult<crate::metadata::ReleaseSweepMembership, String> {
+        self.filter_release_sweep_ids_calls
+            .lock()
+            .unwrap()
+            .push(ids.to_vec());
+        if let Some(response) = self
+            .filter_release_sweep_ids_responses
+            .lock()
+            .unwrap()
+            .pop()
+        {
+            return response;
+        }
+        let rows = self.rows_by_id.lock().unwrap();
+        let mut membership = crate::metadata::ReleaseSweepMembership::default();
+        for id in ids {
+            match rows.get(id) {
+                Some(row) if row.released_at.is_none() && row.network_config.is_miden() => {
+                    if row.has_pending_candidate {
+                        membership.pending_candidate.push(id.clone());
+                    } else {
+                        membership.sweepable.push(id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(membership)
     }
 }

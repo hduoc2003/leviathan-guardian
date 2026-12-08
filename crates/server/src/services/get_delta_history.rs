@@ -19,7 +19,7 @@ use crate::delta_summary::{DecodeWarning, DecodedNote, decode_full, decode_trans
 use crate::error::{GuardianError, Result};
 use crate::metadata::auth::Credentials;
 use crate::services::dashboard_pagination::PagedResult;
-use crate::services::resolve_account;
+use crate::services::resolve_account_for_read;
 use crate::state::AppState;
 use crate::storage::AccountDeltaCursor;
 
@@ -113,7 +113,7 @@ impl HistoryEntry {
 ///
 /// Errors:
 ///   - [`GuardianError::AccountNotFound`] / `AuthenticationFailed` /
-///     `UnsupportedForNetwork` from [`resolve_account`].
+///     `UnsupportedForNetwork` from [`resolve_account_for_read`].
 ///   - [`GuardianError::InvalidCursor`] when the cursor is not an
 ///     `AccountDeltaHistory` cursor (parse failures surface at the
 ///     transport layer).
@@ -142,7 +142,13 @@ pub async fn get_delta_history(
         ));
     }
 
-    let resolved = resolve_account(state, &params.account_id, &params.credentials).await?;
+    let resolved = resolve_account_for_read(
+        state,
+        &params.account_id,
+        &params.credentials,
+        guardian_shared::session_request::SessionOperation::GetDeltaHistory,
+    )
+    .await?;
 
     // Fetch one extra row so `next_cursor` is emitted only when more
     // rows actually exist.
@@ -256,12 +262,16 @@ mod tests {
             .await
             .expect("ack");
         let state = AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(MockStorageBackend::new()),
             metadata: Arc::new(MockMetadataStore::new()),
             network_client: Arc::new(MockNetworkClient::new()),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(crate::builder::clock::test::MockClock::default()),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),

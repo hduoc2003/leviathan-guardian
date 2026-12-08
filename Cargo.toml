@@ -8,10 +8,14 @@ members = [
     "crates/miden-rpc-client",
     "crates/miden-keystore",
     "crates/contracts",
+    "crates/guardian-module-sdk",
     "crates/miden-multisig-client",
     "crates/qualification-driver",
     "examples/rust",
     "examples/demo",
+    "examples/policy-module",
+    "examples/compliance-module",
+    "examples/custom-guardian",
 ]
 default-members = [
     "crates/shared",
@@ -20,14 +24,15 @@ default-members = [
     "crates/miden-rpc-client",
     "crates/miden-keystore",
     "crates/contracts",
+    "crates/guardian-module-sdk",
     "crates/miden-multisig-client",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.18.0"
+version = "0.20.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 authors = ["OpenZeppelin"]
 license = "AGPL-3.0"
 repository = "https://github.com/OpenZeppelin/guardian"
@@ -78,66 +83,72 @@ chrono = "0.4"
 # parameter inference for axum `Query`/`Path` extractors.
 utoipa = { version = "5", features = ["axum_extras"] }
 
-# Miden 0.17 line: exact pins only. Must match the versions embedded in
-# the @miden-sdk/miden-sdk WASM build, or the two clients compute different
-# transaction summary commitments and auth procedure roots.
-miden-protocol = "=0.18.0"
-miden-standards = "=0.18.0"
-miden-tx = "=0.18.0"
-miden-node-proto-build = { version = "=0.18.3", default-features = false }
-miden-testing = "=0.18.0"
-miden-client = "=0.18.2"
-miden-client-sqlite-store = "=0.18.2"
+# Miden pins: exact only. The Rust workspace and @miden-sdk/miden-sdk are both
+# on the 0.19 line, pinned to the versions the web SDK's WASM embeds. A pin on
+# either side that changes account code, procedure roots or multisig auth args
+# makes the two clients compute different transaction summary commitments and
+# auth procedure roots; the determinism vectors and the browser parity gate
+# check them.
+miden-protocol = "=0.19.0"
+miden-standards = "=0.19.0"
+miden-tx = "=0.19.0"
+miden-tx-batch = "=0.19.0"
+miden-node-proto-build = { version = "=0.18.4", default-features = false }
+miden-testing = "=0.19.0"
+miden-client = "=0.19.0"
+miden-client-sqlite-store = "=0.19.0"
+miden-processor = "=0.36.6"
 
 [patch.crates-io]
-miden-crypto           = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-crypto-derive    = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-field            = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-lifted-air       = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-lifted-stark     = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-serde-utils      = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-stark-transcript = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-stateful-hasher  = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
+miden-crypto           = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-crypto-derive    = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-field            = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-lifted-air       = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-lifted-stark     = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-serde-utils      = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-stark-transcript = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-stateful-hasher  = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
 
-miden-ace-codegen          = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-air                  = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-assembly             = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-assembly-syntax      = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-assembly-syntax-cst  = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-constraint-compiler  = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-core                 = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-core-lib             = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-core-lib-codegen     = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-debug-types          = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-mast-package         = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-package-registry     = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-precompiles          = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-precompiles-air      = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-precompiles-prover   = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-precompiles-verifier = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-processor            = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-project              = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-prover               = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-utils-core-derive    = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-utils-diagnostics    = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-utils-indexing       = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-utils-sync           = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-miden-verifier             = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
-midenc-hir-type            = { git = "https://git.softly.com/leviathan/miden-vm", rev = "188fc40e35ba59d3cc0135bd9dd659caa0901dbe" }
+miden-ace-codegen          = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-air                  = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-assembly             = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-assembly-syntax      = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-assembly-syntax-cst  = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-constraint-compiler  = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-core                 = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-core-lib             = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-core-lib-codegen     = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-debug-types          = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-mast-package         = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-package-registry     = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-precompiles          = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-precompiles-air      = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-precompiles-prover   = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-precompiles-verifier = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-processor            = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-project              = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-prover               = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-utils-core-derive    = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-utils-diagnostics    = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-utils-indexing       = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-utils-sync           = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+miden-verifier             = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
+midenc-hir-type            = { git = "https://git.softly.com/leviathan/miden-vm", rev = "6181a66de484ba1f33df4f4ace8d734b3c221ecd" }
 
-miden-agglayer             = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-block-prover         = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-objects              = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-protobuf             = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-protobuf-derive      = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-protocol             = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-protocol-build-utils = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-standards            = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-testing              = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-tx                   = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
-miden-tx-batch             = { git = "https://git.softly.com/leviathan/protocol", rev = "d43c728e24353078b84f1134988bc4d7a0b855f6" }
+miden-agglayer             = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-block-prover         = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-objects              = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-protobuf             = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-protobuf-derive      = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-protocol             = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-protocol-build-utils = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-standards            = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-testing              = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-tx                   = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-tx-batch             = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
+miden-usdcx                = { git = "https://git.softly.com/leviathan/protocol", rev = "fe29043fe7ca872cdad9b460ed13a7d31ad8a07f" }
 
-miden-node-proto-build = { git = "https://git.softly.com/leviathan/node", rev = "8c7c8898cc072c54af344825f124c8cef401875c" }
+miden-node-proto-build = { git = "https://git.softly.com/leviathan/node", rev = "25d4d1ef6f25d74abb2679e1ba05e883ea13d270" }
 
-miden-client              = { git = "https://git.softly.com/leviathan/miden-client", rev = "09ed19d766407daf38800791b3846d2f877b2572" }
-miden-client-sqlite-store = { git = "https://git.softly.com/leviathan/miden-client", rev = "09ed19d766407daf38800791b3846d2f877b2572" }
+miden-client              = { git = "https://git.softly.com/leviathan/miden-client", rev = "f04f63564d8c08e3db374d27718e55b01b6363ca" }
+miden-client-sqlite-store = { git = "https://git.softly.com/leviathan/miden-client", rev = "f04f63564d8c08e3db374d27718e55b01b6363ca" }

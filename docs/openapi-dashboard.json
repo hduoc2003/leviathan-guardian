@@ -7,7 +7,7 @@
       "name": "AGPL-3.0",
       "identifier": "AGPL-3.0"
     },
-    "version": "0.18.0"
+    "version": "0.20.0"
   },
   "paths": {
     "/auth/challenge": {
@@ -626,6 +626,484 @@
         ]
       }
     },
+    "/dashboard/accounts/{account_id}/modules": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "account_modules",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "description": "Account identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The account's effective module set, in evaluation order, followed by retained rows marked `orphaned` that evaluation skips and that do not count as effective modules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountModulesView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing dashboard:read permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "set_assignment",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "description": "Account identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Assignment stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountModulesView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid params, reason or assignment, or no policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing policies:write permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "the account params changed since expected_version, or, without it, since this write read them (GUARDIAN_MODULE_PARAMS_STALE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The module did not answer the params validation; nothing changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      }
+    },
+    "/dashboard/accounts/{account_id}/modules/{module_id}/params": {
+      "put": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "set_account_layer",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "description": "Account identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "module_id",
+            "in": "path",
+            "description": "Module instance id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ParamsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Account layer stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountModulesView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid params, reason or assignment, or no policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing policies:write permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "the account params changed since expected_version, or, without it, since this write read them (GUARDIAN_MODULE_PARAMS_STALE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The module did not answer the params validation; nothing changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "remove_account_layer",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "description": "Account identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "module_id",
+            "in": "path",
+            "description": "Module instance id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LayerRemovalBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Account layer removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountModulesView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid params, reason or assignment, or no policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing policies:write permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "the account params changed since expected_version, or, without it, since this write read them (GUARDIAN_MODULE_PARAMS_STALE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      }
+    },
     "/dashboard/accounts/{account_id}/pause": {
       "post": {
         "tags": [
@@ -1219,6 +1697,568 @@
         ]
       }
     },
+    "/dashboard/modules": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "list_modules",
+        "responses": {
+          "200": {
+            "description": "Module instances with their runtime state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModuleCatalogView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing dashboard:read permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      }
+    },
+    "/dashboard/modules/{module_id}/disable": {
+      "post": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "disable_module",
+        "parameters": [
+          {
+            "name": "module_id",
+            "in": "path",
+            "description": "Module instance id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReasonBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Instance disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModuleInstanceView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid params, reason or assignment, or no policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing policies:write_global or modules:disable permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The catalog does not mark the instance operator_can_disable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      }
+    },
+    "/dashboard/modules/{module_id}/enable": {
+      "post": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "enable_module",
+        "parameters": [
+          {
+            "name": "module_id",
+            "in": "path",
+            "description": "Module instance id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReasonBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Instance enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModuleInstanceView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid params, reason or assignment, or no policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing policies:write_global permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The module failed its startup checks; nothing changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      }
+    },
+    "/dashboard/modules/{module_id}/params": {
+      "put": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "set_global_params",
+        "parameters": [
+          {
+            "name": "module_id",
+            "in": "path",
+            "description": "Module instance id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ParamsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Global params stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModuleInstanceView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid params, reason or assignment, or no policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing policies:write_global permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "expected_version is set and the params changed since (GUARDIAN_MODULE_PARAMS_STALE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The module did not answer the params validation; nothing changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      }
+    },
+    "/dashboard/modules/{module_id}/params/history": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "operationId": "params_history",
+        "parameters": [
+          {
+            "name": "module_id",
+            "in": "path",
+            "description": "Module instance id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only entries whose `id` is below this one, to page backwards.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many entries (1 to 1,000; default 100).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Params changes, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParamsHistoryView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid params, reason or assignment, or no policy modules are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing dashboard:read permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account or module not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the configured size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operator_session": []
+          }
+        ]
+      }
+    },
     "/dashboard/proposals": {
       "get": {
         "tags": [
@@ -1537,6 +2577,73 @@
   },
   "components": {
     "schemas": {
+      "AccountModuleEntry": {
+        "type": "object",
+        "required": [
+          "module_id",
+          "scope",
+          "enabled",
+          "orphaned"
+        ],
+        "properties": {
+          "account_layer": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "global_params": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "module_id": {
+            "type": "string"
+          },
+          "orphaned": {
+            "type": "boolean",
+            "description": "A stored row evaluation skips: its instance is no longer declared, or no longer applies\nrows of this kind (a layer left after the instance's scope changed from `all` to\n`assigned`, or an assignment left after the reverse). Not an effective module."
+          },
+          "params": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          }
+        }
+      },
+      "AccountModulesView": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "account_params_version",
+          "modules"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "account_params_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The account's params version: moves with every write to its layers or assignment, and\nis recorded with each delta the account's modules approve.",
+            "minimum": 0
+          },
+          "modules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountModuleEntry"
+            }
+          }
+        }
+      },
       "AccountStatus": {
         "type": "string",
         "enum": [
@@ -1561,6 +2668,13 @@
             },
             "description": "Signature schemes this Guardian accepts for new accounts. Present\nonly for `signature_scheme_not_allowed`."
           },
+          "blocking_proposal_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The proposal whose execution holds the account. Present only for\n`GUARDIAN_EXECUTION_CONFLICT`."
+          },
           "missing_permissions": {
             "type": [
               "array",
@@ -1584,6 +2698,20 @@
               "null"
             ],
             "description": "Pause reason. Present only for `GUARDIAN_ACCOUNT_PAUSED`."
+          },
+          "proposal_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The proposal type Guardian leaves to local execution. Present only for\n`GUARDIAN_PROPOSAL_EXECUTES_LOCALLY`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the request was refused, for the code that names one:\n`GUARDIAN_PROPOSAL_EXECUTES_LOCALLY` (`switch_guardian`)."
           },
           "released_at": {
             "type": [
@@ -1666,6 +2794,56 @@
           }
         }
       },
+      "Assigned": {
+        "type": "object",
+        "required": [
+          "module_id",
+          "params"
+        ],
+        "properties": {
+          "module_id": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          }
+        }
+      },
+      "AssignmentBody": {
+        "type": "object",
+        "required": [
+          "modules",
+          "reason"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `account_params_version` the assignment was made against; see [`ParamsBody`].",
+            "minimum": 0
+          },
+          "modules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Assigned"
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "ClientReason": {
+        "type": "string",
+        "description": "How a denial from an instance reaches the client (RFC 0002 section 4.1).",
+        "enum": [
+          "full",
+          "generic"
+        ]
+      },
       "CounterpartyDirection": {
         "type": "string",
         "enum": [
@@ -1711,7 +2889,8 @@
             ]
           },
           "auth_scheme": {
-            "type": "string"
+            "type": "string",
+            "description": "`falcon` or `ecdsa` when the account's cosigners and GUARDIAN share\nthat scheme, `mixed` when they do not."
           },
           "authorized_signer_count": {
             "type": "integer",
@@ -1885,7 +3064,8 @@
             "description": "Bech32m encoding of the Miden `AccountId` using the HRP of the\nnetwork this server is configured against (e.g. `mtst...`,\n`mdev...`, `mm...`). `None` for EVM accounts (no bech32 in that\naddressing scheme) and for any Miden `account_id` that fails to\nparse as a 15-byte id."
           },
           "auth_scheme": {
-            "type": "string"
+            "type": "string",
+            "description": "`falcon` or `ecdsa` when the account's cosigners and GUARDIAN share\nthat scheme, `mixed` when they do not."
           },
           "authorized_signer_count": {
             "type": "integer",
@@ -2001,7 +3181,7 @@
         "properties": {
           "auth_method": {
             "type": "string",
-            "description": "Stable `Auth::method_label()` (`miden_falcon`, `miden_ecdsa`, `evm`)."
+            "description": "Stable `Auth::method_label()` (`miden_falcon`, `miden_ecdsa`,\n`miden`, `evm`)."
           },
           "authorized_signer_count": {
             "type": "integer",
@@ -2024,6 +3204,17 @@
           "supported_ack_schemes"
         ],
         "properties": {
+          "block_watch": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DashboardBlockWatchInfo",
+                "description": "Block watch state; `None` when block watch is disabled."
+              }
+            ]
+          },
           "canonicalization": {
             "oneOf": [
               {
@@ -2035,6 +3226,13 @@
               }
             ]
           },
+          "module_catalog_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Hash of the policy module catalog this replica loaded; `None` when\nno catalog is configured. Replicas of one deploy report the same hash."
+          },
           "release_sweep": {
             "oneOf": [
               {
@@ -2042,7 +3240,7 @@
               },
               {
                 "$ref": "#/components/schemas/DashboardReleaseSweepConfig",
-                "description": "Release sweep settings; `None` when the sweep is disabled."
+                "description": "Release sweep rotation settings; `None` when the rotation is\ndisabled."
               }
             ]
           },
@@ -2056,6 +3254,83 @@
               "type": "string"
             },
             "description": "Acknowledgement signature schemes wired into the server's\n`AckRegistry`. Stable order (alphabetic) so clients can rely on\nthe listing."
+          }
+        }
+      },
+      "DashboardBlockWatchInfo": {
+        "type": "object",
+        "description": "Block watch (issue #585): the committed-block feed that drives switch\ndetection. The feed runs on the release sweep lease holder only; every\nreplica reports the shared cursor and backlog, and only the holder the\nlive transport, tip and lag.",
+        "required": [
+          "transport_mode",
+          "poll_seconds",
+          "stall_seconds",
+          "max_catchup_blocks"
+        ],
+        "properties": {
+          "chain_tip": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The node's committed tip as this replica's feed last saw it; `null`\nwithout a feed.",
+            "minimum": 0
+          },
+          "lag_blocks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`chain_tip - last_block` on the feed's holder; `null` elsewhere.",
+            "minimum": 0
+          },
+          "last_block": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The last block block watch fully processed (the shared cursor);\n`null` before the first block, or when the store could not be read.",
+            "minimum": 0
+          },
+          "max_catchup_blocks": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Largest gap replayed on (re)start; a larger one starts at the tip\nand requests one rotation.",
+            "minimum": 0
+          },
+          "pending_observations": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Observations awaiting a release-detector visit; `null` when the\nstore could not be read.",
+            "minimum": 0
+          },
+          "poll_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tip read interval of the polling transport, in seconds.",
+            "minimum": 0
+          },
+          "stall_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "No block for this long reopens the source, in seconds.",
+            "minimum": 0
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Transport of this replica's open block source (`\"stream\"` or\n`\"poll\"`); `null` on a replica that does not hold the feed, or\nbetween reconnect attempts."
+          },
+          "transport_mode": {
+            "type": "string",
+            "description": "Configured transport: `\"auto\"` (the stream, polling when it is\nunavailable), `\"stream\"` or `\"poll\"`."
           }
         }
       },
@@ -2096,13 +3371,21 @@
           "submission_grace_period_seconds",
           "retained_ttl_seconds",
           "reconcile_interval_seconds",
-          "reconcile_page_size"
+          "reconcile_page_size",
+          "max_pending_candidates_per_account"
         ],
         "properties": {
           "check_interval_seconds": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "max_pending_candidates_per_account": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Candidate deltas one account may hold in flight at once, as a\nstrictly ordered chain (issue #17). `1`, the default, is the\nhistorical one-in-flight-candidate behavior; deeper queues are an\noperator opt-in.",
+            "maximum": 16,
+            "minimum": 1
           },
           "max_retries": {
             "type": "integer",
@@ -2169,7 +3452,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether the `retained` row still chains from the stored account\nstate — `false` means the row is structurally obsolete (the base\nmoved out from under it) and can only age out. Present only on\n`retained` rows, and absent when the state read fails."
+            "description": "Whether the `retained` row builds directly on the stored account\nstate. `false` means it does not: reconciliation can still promote\nit when other retained rows chain from the stored state to its base\n(an `orphaned` successor whose predecessor is promoted first), and\notherwise it can only age out. Present only on `retained` rows, and\nabsent when the state read fails."
           },
           "category": {
             "oneOf": [
@@ -2193,6 +3476,17 @@
             "items": {
               "$ref": "#/components/schemas/DecodedNote"
             }
+          },
+          "modules": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ModuleApproval",
+                "description": "The policy module configuration that approved this delta: the catalog and params version\nit was judged under and the module failures an `on_error = allow` instance let through.\nAbsent when no module ran."
+              }
+            ]
           },
           "new_commitment": {
             "type": [
@@ -2254,7 +3548,7 @@
               "string",
               "null"
             ],
-            "description": "Why the row left the active candidate path: `retry_exhausted` or\n`diverged` on `retained` rows, `client_abandoned` on `discarded`\nrows; absent elsewhere."
+            "description": "Why the row left the active candidate path: `retry_exhausted`,\n`diverged`, or `orphaned` on `retained` rows, `client_abandoned`\non `discarded` rows; absent elsewhere."
           },
           "status_timestamp": {
             "type": "string"
@@ -2510,7 +3804,7 @@
               "string",
               "null"
             ],
-            "description": "Why the row left the active candidate path: `retry_exhausted` or\n`diverged` on `retained` rows, `client_abandoned` on `discarded`\nrows; absent elsewhere."
+            "description": "Why the row left the active candidate path: `retry_exhausted`,\n`diverged`, or `orphaned` on `retained` rows, `client_abandoned`\non `discarded` rows; absent elsewhere."
           },
           "status_timestamp": {
             "type": "string"
@@ -3024,6 +4318,55 @@
           }
         }
       },
+      "Disclosure": {
+        "type": "string",
+        "description": "What an account's cosigners may learn about an instance (RFC 0002 section 2.7).",
+        "enum": [
+          "none",
+          "summary",
+          "params"
+        ]
+      },
+      "FailedOpen": {
+        "type": "object",
+        "required": [
+          "module_id",
+          "layer",
+          "failure"
+        ],
+        "properties": {
+          "failure": {
+            "type": "string",
+            "description": "`timeout`, `error`, `invalid_decision` or `circuit_open`; the\ndetail is logged."
+          },
+          "layer": {
+            "type": "string"
+          },
+          "module_id": {
+            "type": "string"
+          }
+        }
+      },
+      "LayerRemovalBody": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `account_params_version` the removal was made against; see [`ParamsBody`].",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
       "LogoutOperatorResponse": {
         "type": "object",
         "required": [
@@ -3032,6 +4375,231 @@
         "properties": {
           "success": {
             "type": "boolean"
+          }
+        }
+      },
+      "ModuleApproval": {
+        "type": "object",
+        "description": "The policy modules' approval of a signed delta: the configuration they ran with, when and for\nwhom. Allowed evaluations are not listed: the catalog, the two params versions and the account determine\nwhich modules ran, so only failures let through by `on_error = allow` are kept.",
+        "required": [
+          "catalog_hash",
+          "params_version",
+          "account_params_version",
+          "signed_at",
+          "submitter"
+        ],
+        "properties": {
+          "account_params_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The account's params version: its layers and assignment.",
+            "minimum": 0
+          },
+          "catalog_hash": {
+            "type": "string",
+            "description": "SHA-256 of the catalog file the approving replica loaded."
+          },
+          "failed_open": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailedOpen"
+            }
+          },
+          "params_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The instance params version: every instance's global params and enabled flag.",
+            "minimum": 0
+          },
+          "proposer": {
+            "type": "string",
+            "description": "The matching proposal's creator; empty when no stored proposal matched."
+          },
+          "signed_at": {
+            "type": "string",
+            "description": "RFC 3339 time the Guardian signed, the accounting time the modules evaluated with."
+          },
+          "submitter": {
+            "type": "string",
+            "description": "The cosigner the acknowledgment was evaluated for."
+          }
+        }
+      },
+      "ModuleCatalogView": {
+        "type": "object",
+        "required": [
+          "catalog_hash",
+          "params_version",
+          "modules",
+          "undeclared"
+        ],
+        "properties": {
+          "catalog_hash": {
+            "type": "string"
+          },
+          "modules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModuleInstanceView"
+            }
+          },
+          "params_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "undeclared": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UndeclaredInstanceView"
+            },
+            "description": "Stored instances the catalog no longer declares: kept, never evaluated, active again if\nthe catalog brings the id back."
+          }
+        }
+      },
+      "ModuleInstanceView": {
+        "type": "object",
+        "required": [
+          "module_id",
+          "kind",
+          "scope",
+          "hooks",
+          "enabled",
+          "catalog_enabled",
+          "enabled_drift",
+          "operator_can_disable",
+          "operator_can_set_params",
+          "params",
+          "params_drift",
+          "file_managed_params",
+          "disclosure",
+          "client_reason",
+          "dry_run",
+          "circuit"
+        ],
+        "properties": {
+          "build": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`name version` from `describe` at startup; absent when the startup checks failed."
+          },
+          "catalog_enabled": {
+            "type": "boolean"
+          },
+          "circuit": {
+            "type": "string",
+            "description": "The instance's circuit breaker on the replica that answered: `closed`, `open` or\n`half_open`."
+          },
+          "client_reason": {
+            "$ref": "#/components/schemas/ClientReason"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disclosure": {
+            "$ref": "#/components/schemas/Disclosure"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "enabled_drift": {
+            "type": "boolean"
+          },
+          "file_managed_params": {
+            "type": "boolean"
+          },
+          "hooks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string"
+          },
+          "module_id": {
+            "type": "string"
+          },
+          "operator_can_disable": {
+            "type": "boolean"
+          },
+          "operator_can_set_params": {
+            "type": "boolean",
+            "description": "`false` when the catalog locks the global params: the operator API refuses to write them."
+          },
+          "params": {
+            "type": "object"
+          },
+          "params_drift": {
+            "type": "boolean"
+          },
+          "scope": {
+            "type": "string"
+          }
+        }
+      },
+      "ModuleParamsHistoryEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "version",
+          "module_id",
+          "previous",
+          "new",
+          "operator",
+          "reason",
+          "at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The entry's place in the history, increasing in write order: the cursor a page of\nhistory is read below.",
+            "minimum": 0
+          },
+          "module_id": {
+            "type": "string"
+          },
+          "new": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "operator": {
+            "type": "string"
+          },
+          "previous": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The params version the write committed as: the instance params version for an entry\nwithout `account_id`, that account's params version for one with it.",
+            "minimum": 0
           }
         }
       },
@@ -3143,7 +4711,8 @@
                   "description": "Bech32m encoding of the Miden `AccountId` using the HRP of the\nnetwork this server is configured against (e.g. `mtst...`,\n`mdev...`, `mm...`). `None` for EVM accounts (no bech32 in that\naddressing scheme) and for any Miden `account_id` that fails to\nparse as a 15-byte id."
                 },
                 "auth_scheme": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "`falcon` or `ecdsa` when the account's cosigners and GUARDIAN share\nthat scheme, `mixed` when they do not."
                 },
                 "authorized_signer_count": {
                   "type": "integer",
@@ -3402,7 +4971,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "Why the row left the active candidate path: `retry_exhausted` or\n`diverged` on `retained` rows, `client_abandoned` on `discarded`\nrows; absent elsewhere."
+                  "description": "Why the row left the active candidate path: `retry_exhausted`,\n`diverged`, or `orphaned` on `retained` rows, `client_abandoned`\non `discarded` rows; absent elsewhere."
                 },
                 "status_timestamp": {
                   "type": "string"
@@ -3570,6 +5139,48 @@
           }
         }
       },
+      "ParamsBody": {
+        "type": "object",
+        "required": [
+          "params",
+          "reason"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The params version the change was made against: `params_version` for a global write,\n`account_params_version` for an account layer. Set, a write after another change is\nrefused with 409 `GUARDIAN_MODULE_PARAMS_STALE`.",
+            "minimum": 0
+          },
+          "params": {
+            "type": "object"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "ParamsHistoryView": {
+        "type": "object",
+        "required": [
+          "module_id",
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModuleParamsHistoryEntry"
+            }
+          },
+          "module_id": {
+            "type": "string"
+          }
+        }
+      },
       "PauseAccountRequest": {
         "type": "object",
         "required": [
@@ -3610,7 +5221,7 @@
       },
       "ProposalMetadata": {
         "type": "object",
-        "description": "Operator-stated intent lifted from a matching proposal.\n`chain_anchor` remains only in the proposal payload to avoid duplicating it\nin delta metadata and dashboard listings.",
+        "description": "Operator-stated intent lifted from a matching proposal.\nThe fields that bind a proposal to a block (`bound_block_num`, and the\nlegacy `chain_anchor`) remain only in the proposal payload, to avoid\nduplicating them in delta metadata and dashboard listings.",
         "required": [
           "proposal_type"
         ],
@@ -3712,6 +5323,13 @@
               "type": "string"
             }
           },
+          "signer_schemes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Target signer schemes (`\"falcon\"` / `\"ecdsa\"`), index-aligned with\n`signer_commitments`, for an update-signers proposal whose signers\ndo not all share one scheme (issue #563). Absent => every target\nsigner keeps the proposer's scheme (pre-#563 proposals)."
+          },
           "target_procedure": {
             "type": [
               "string",
@@ -3735,6 +5353,17 @@
             "description": "P2IDE timelock block height (issue #366).\nValid heights are 1..=u32::MAX; 0 encodes \"no constraint\" on-chain,\nso `NonZeroU32` rejects it at the serde boundary. `value_type = u64`\nemits an int64-capable OpenAPI schema.",
             "maximum": 4294967295,
             "minimum": 1
+          }
+        }
+      },
+      "ReasonBody": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
           }
         }
       },
@@ -3786,6 +5415,25 @@
           "slot_name": {
             "type": "string",
             "description": "Human-readable slot name from\n`miden_protocol::account::StorageSlotName` (e.g. `\"consumed_notes\"`).\nSlots are identified by name in Miden, not by numeric index."
+          }
+        }
+      },
+      "UndeclaredInstanceView": {
+        "type": "object",
+        "required": [
+          "module_id",
+          "enabled",
+          "params"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "module_id": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
           }
         }
       },

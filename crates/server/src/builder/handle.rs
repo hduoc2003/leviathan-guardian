@@ -25,11 +25,14 @@ use crate::api::grpc::GuardianService;
 use crate::api::grpc::guardian::FILE_DESCRIPTOR_SET;
 use crate::api::grpc::guardian::guardian_server::GuardianServer;
 use crate::api::http::{
-    abandon_candidate, configure, get_canonical_nonce, get_delta, get_delta_history,
-    get_delta_proposal, get_delta_proposals, get_delta_since, get_pubkey, get_state, lookup,
-    push_delta, push_delta_proposal, sign_delta_proposal, status, status_root,
+    abandon_candidate, check_delta_proposal, configure, create_session, execute_delta_proposal,
+    get_canonical_nonce, get_current_execution, get_delta, get_delta_history, get_delta_proposal,
+    get_delta_proposal_execution, get_delta_proposals, get_delta_since, get_policies, get_pubkey,
+    get_state, get_state_tail, lookup, push_delta, push_delta_proposal, revoke_all_sessions,
+    revoke_session, sign_delta_proposal, status, status_root,
 };
 use crate::builder::startup::StartupInfo;
+use crate::config::execution::RecordRetention;
 use crate::dashboard::require_dashboard_session;
 use crate::metrics::{
     MetricsConfig, MetricsGrpcLayer, describe_metrics, metrics_router, record_build_info,
@@ -51,6 +54,12 @@ pub struct ServerHandle {
     pub(crate) stats_leader: std::sync::Arc<dyn crate::coordination::LeaderElector>,
     /// Single-owner lease for the chain-driven release sweep (issue #434).
     pub(crate) release_sweep_leader: std::sync::Arc<dyn crate::coordination::LeaderElector>,
+    #[cfg(feature = "postgres")]
+    pub(crate) account_recovery: Option<(
+        std::sync::Arc<crate::storage::postgres::recovery::RecoveryStore>,
+        crate::metadata::MidenNetworkType,
+    )>,
+    pub(crate) startup_recovery: StartupRecoveryMode,
     pub(crate) startup_info: StartupInfo,
     pub(crate) cors_layer: Option<CorsLayer>,
     pub(crate) rate_limit_config: Option<RateLimitConfig>,
@@ -62,8 +71,149 @@ pub struct ServerHandle {
     pub(crate) grpc_port: u16,
 }
 
+/// Whether the server checks its account records at startup, and whether that check writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupRecoveryMode {
+    Off,
+    DryRun,
+    Apply,
+}
+
+impl std::str::FromStr for StartupRecoveryMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "off" => Ok(Self::Off),
+            "dry-run" => Ok(Self::DryRun),
+            "apply" => Ok(Self::Apply),
+            other => Err(format!("must be off, dry-run or apply, got {other:?}")),
+        }
+    }
+}
+
+/// The environment variable [`ServerBuilder::from_env`](super::ServerBuilder::from_env) reads
+/// the [`StartupRecoveryMode`] from.
+pub const STARTUP_RECOVERY_ENV: &str = "GUARDIAN_STARTUP_ACCOUNT_RECOVERY";
+
+impl StartupRecoveryMode {
+    /// The mode `GUARDIAN_STARTUP_ACCOUNT_RECOVERY` sets; unset is [`StartupRecoveryMode::Off`].
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(STARTUP_RECOVERY_ENV) {
+            Ok(value) => value
+                .parse()
+                .map_err(|error| format!("{STARTUP_RECOVERY_ENV} {error}")),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Off),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{STARTUP_RECOVERY_ENV} must be valid UTF-8"))
+            }
+        }
+    }
+}
+
+/// Why [`ServerHandle::start`] did not serve: account recovery may be running in another
+/// process, so serving now could race it.
+#[derive(Debug, thiserror::Error)]
+#[error("Cannot serve while account recovery may be active elsewhere: {0}")]
+pub struct RecoveryElsewhere(String);
+
+#[cfg(feature = "postgres")]
+#[derive(Debug, thiserror::Error)]
+pub enum StartupRecoveryError {
+    #[error("Another process already holds the account recovery lease")]
+    LeaseBusy,
+    #[error("Could not establish exclusive account recovery: {0}")]
+    LeaseUnavailable(String),
+    #[error("{0}")]
+    Incomplete(String),
+}
+
+#[cfg(feature = "postgres")]
+impl From<String> for StartupRecoveryError {
+    fn from(reason: String) -> Self {
+        Self::Incomplete(reason)
+    }
+}
+
 impl ServerHandle {
-    /// Run the server with the configured settings
+    /// Recover accounts once before a stop-before-start deployment opens its listeners.
+    #[cfg(feature = "postgres")]
+    pub async fn recover_accounts_on_startup(
+        &self,
+        mode: StartupRecoveryMode,
+    ) -> Result<(), StartupRecoveryError> {
+        if mode == StartupRecoveryMode::Off {
+            return Ok(());
+        }
+        let (store, network_type) = self
+            .account_recovery
+            .as_ref()
+            .ok_or_else(|| "Account recovery requires shared Postgres storage".to_owned())?;
+        let single_replica = crate::middleware::rate_limit::max_replicas_from_env()? == 1;
+        let canonicalizes = self.app_state.canonicalization.is_some();
+        match mode {
+            StartupRecoveryMode::Off => Ok(()),
+            StartupRecoveryMode::DryRun => {
+                if !single_replica {
+                    tracing::warn!(
+                        "Dry run: apply would be skipped because GUARDIAN_MAX_REPLICAS exceeds 1"
+                    );
+                }
+                if !canonicalizes {
+                    tracing::warn!("Dry run: apply would not run without canonicalization");
+                }
+                crate::jobs::account_recovery::dry_run(&self.app_state, store, *network_type).await
+            }
+            StartupRecoveryMode::Apply if !single_replica => {
+                tracing::warn!(
+                    "Skipping startup account recovery because GUARDIAN_MAX_REPLICAS exceeds 1"
+                );
+                Ok(())
+            }
+            StartupRecoveryMode::Apply if !canonicalizes => Err(StartupRecoveryError::Incomplete(
+                "Account recovery requires canonicalization".into(),
+            )),
+            StartupRecoveryMode::Apply => {
+                crate::jobs::account_recovery::run_once(&self.app_state, store, *network_type).await
+            }
+        }
+    }
+
+    /// What the stock `server` binary does once built: runs the startup account recovery the
+    /// builder was given ([`ServerBuilder::from_env`](super::ServerBuilder::from_env) reads
+    /// `GUARDIAN_STARTUP_ACCOUNT_RECOVERY`), then serves. Recovery that did not finish is
+    /// logged and the server serves without it; recovery that may be running elsewhere stops
+    /// the start.
+    pub async fn start(self) -> Result<(), RecoveryElsewhere> {
+        #[cfg(not(feature = "postgres"))]
+        if self.startup_recovery != StartupRecoveryMode::Off {
+            tracing::error!(
+                "Startup account recovery requires a Postgres build; serving without it"
+            );
+        }
+        #[cfg(feature = "postgres")]
+        match self
+            .recover_accounts_on_startup(self.startup_recovery)
+            .await
+        {
+            Ok(()) => {}
+            Err(error @ StartupRecoveryError::Incomplete(_)) => {
+                tracing::error!(%error, "Startup account recovery did not finish; serving without it");
+            }
+            Err(
+                error @ (StartupRecoveryError::LeaseBusy
+                | StartupRecoveryError::LeaseUnavailable(_)),
+            ) => {
+                tracing::error!(%error, "Cannot serve while account recovery may be active elsewhere");
+                return Err(RecoveryElsewhere(error.to_string()));
+            }
+        }
+        self.run().await;
+        Ok(())
+    }
+
+    /// Serves with the configured settings until shut down, without the startup account
+    /// recovery the builder was given: use [`Self::start`] to run it first.
     pub async fn run(self) {
         self.startup_info.log();
 
@@ -123,9 +273,21 @@ impl ServerHandle {
             }
         }
 
+        let _probe = self
+            .app_state
+            .modules
+            .clone()
+            .map(|modules| tokio_util::task::AbortOnDropHandle::new(modules.spawn_probe()));
+
         // Start background jobs based on canonicalization config
-        if self.app_state.canonicalization.is_some() {
-            tracing::info!("Starting canonicalization worker");
+        if let Some(config) = &self.app_state.canonicalization {
+            let admission = crate::network::reconstructor()
+                .allow_background_admission(config.rebuild_admission);
+            tracing::info!(
+                rebuild_admission = admission,
+                requested_rebuild_admission = ?config.rebuild_admission,
+                "Starting canonicalization worker"
+            );
             start_canonicalization_worker(self.app_state.clone(), self.leader.clone());
         } else {
             tracing::info!(
@@ -133,26 +295,57 @@ impl ServerHandle {
             );
         }
 
-        // Issue #434: one lease holder walks the fleet against the chain
-        // and releases accounts whose guardian switch never reached the
-        // push path.
-        match self.app_state.release_sweep.as_ref() {
-            Some(config) if config.enabled => {
-                tracing::info!(
-                    rotation_seconds = config.rotation_seconds,
-                    max_rate_per_second = config.max_rate_per_second,
-                    recheck_seconds = config.recheck_seconds,
-                    "Starting release sweep worker"
-                );
-                crate::jobs::release_sweep::start_release_sweep_worker(
-                    self.app_state.clone(),
-                    config.clone(),
-                    self.release_sweep_leader.clone(),
-                );
+        if self.app_state.canonicalization.is_some() {
+            tracing::info!("Starting execution reconciler");
+            crate::jobs::execution_reconcile::start_execution_reconciler(self.app_state.clone());
+            match self.app_state.execution.config.record_retention {
+                RecordRetention::Days(days) => {
+                    tracing::info!(
+                        retention_days = days,
+                        "Starting execution record retention sweep"
+                    );
+                    crate::jobs::execution_retention::start_execution_retention_sweep(
+                        self.app_state.clone(),
+                        days,
+                    );
+                }
+                RecordRetention::KeepForever => {
+                    tracing::info!("Execution record retention disabled - records are kept forever")
+                }
             }
-            _ => {
-                tracing::info!("Release sweep disabled - switch detection relies on the push path")
-            }
+        }
+
+        // Issue #434 / #585: one lease holder finds the accounts whose
+        // guardian switch never reached the push path, from the committed
+        // block feed (block watch) and by walking the fleet (the
+        // rotation), and releases them.
+        let rotation_enabled = self
+            .app_state
+            .release_sweep
+            .as_ref()
+            .is_some_and(|config| config.enabled);
+        let block_watch_enabled = self.app_state.block_watch.is_some();
+        if rotation_enabled || block_watch_enabled {
+            let config = self.app_state.release_sweep.clone().unwrap_or_else(|| {
+                crate::release_sweep::ReleaseSweepConfig::default().with_enabled(false)
+            });
+            tracing::info!(
+                rotation_enabled,
+                block_watch_enabled,
+                rotation_seconds = config.rotation_seconds,
+                max_rate_per_second = config.max_rate_per_second,
+                recheck_seconds = config.recheck_seconds,
+                "Starting release sweep worker"
+            );
+            crate::jobs::release_sweep::start_release_sweep_worker(
+                self.app_state.clone(),
+                config,
+                self.release_sweep_leader.clone(),
+            );
+        } else {
+            tracing::info!(
+                "Release sweep and block watch disabled - switch detection relies on the push path"
+            );
         }
 
         start_session_sweep_worker(self.app_state.clone());
@@ -254,6 +447,7 @@ impl ServerHandle {
                 if metrics_enabled {
                     Server::builder()
                         .layer(MetricsGrpcLayer::new())
+                        .layer(crate::middleware::MissingMessageStatusLayer)
                         .layer(rate_limit)
                         .add_service(GuardianServer::new(service))
                         .add_service(reflection_service)
@@ -262,6 +456,7 @@ impl ServerHandle {
                         .expect("gRPC server failed");
                 } else {
                     Server::builder()
+                        .layer(crate::middleware::MissingMessageStatusLayer)
                         .layer(rate_limit)
                         .add_service(GuardianServer::new(service))
                         .add_service(reflection_service)
@@ -279,10 +474,65 @@ impl ServerHandle {
             return;
         }
 
-        // Wait for all servers
-        for task in tasks {
-            let _ = task.await;
+        let servers = async {
+            for task in tasks {
+                let _ = task.await;
+            }
+        };
+        tokio::select! {
+            _ = servers => {}
+            _ = shutdown_signal() => self.drain_executions().await,
         }
+    }
+
+    /// Releases the accounts of executions short of the no-retry boundary before the process
+    /// exits, so a deploy does not hold them until their leases lapse.
+    async fn drain_executions(&self) {
+        tracing::info!(
+            grace_secs = EXECUTION_DRAIN_GRACE.as_secs(),
+            "shutdown requested; draining Guardian executions"
+        );
+        if self.app_state.execution.drain(EXECUTION_DRAIN_GRACE).await {
+            tracing::info!("Guardian executions drained; exiting");
+        } else {
+            tracing::warn!(
+                "Guardian executions still running at exit; reconciliation resolves them once \
+                 their leases lapse"
+            );
+        }
+    }
+}
+
+/// How long a shutdown waits for execution workers. A worker short of the boundary fails at
+/// once, and one past it needs only its send, so this fits inside Docker's default 10-second stop
+/// timeout.
+const EXECUTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Resolves on Ctrl-C, or on SIGTERM where the platform has it (what Docker and ECS send).
+async fn shutdown_signal() {
+    let interrupt = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
     }
 }
 
@@ -365,6 +615,71 @@ pub(crate) fn build_http_router(state: AppState, config: HttpRouterConfig) -> Ro
         dashboard_routes.merge(pause_router)
     };
 
+    // Policy modules: reads under `dashboard:read`, per-account writes under `policies:write`,
+    // global params and enabling under `policies:write_global`, disabling under that or
+    // `modules:disable`.
+    let dashboard_routes = {
+        use crate::api::dashboard_modules as modules;
+        use axum::routing::{delete, put};
+        let read_authz = AuthzState::new(state.clone(), &[Permission::DashboardRead]);
+        let write_authz = AuthzState::new(state.clone(), &[Permission::PoliciesWrite]);
+        let global_authz = AuthzState::new(state.clone(), &[Permission::PoliciesWriteGlobal]);
+        let read = Router::new()
+            .route("/modules", get(modules::list_modules))
+            .route(
+                "/modules/{module_id}/params/history",
+                get(modules::params_history),
+            )
+            .route(
+                "/accounts/{account_id}/modules",
+                get(modules::account_modules),
+            )
+            .route_layer(from_fn_with_state(read_authz, enforce_authz))
+            .route_layer(from_fn_with_state(state.clone(), require_dashboard_session));
+        let write = Router::new()
+            .route(
+                "/accounts/{account_id}/modules",
+                put(modules::set_assignment),
+            )
+            .route(
+                "/accounts/{account_id}/modules/{module_id}/params",
+                put(modules::set_account_layer).merge(delete(modules::remove_account_layer)),
+            )
+            .route_layer(from_fn_with_state(write_authz, enforce_authz))
+            .route_layer(from_fn_with_state(state.clone(), require_dashboard_session));
+        let disable_authz = AuthzState::any_of(
+            state.clone(),
+            &[Permission::PoliciesWriteGlobal, Permission::ModulesDisable],
+        );
+        let enable = Router::new()
+            .route("/modules/{module_id}/enable", post(modules::enable_module))
+            .route_layer(from_fn_with_state(
+                AuthzState::new(state.clone(), &[Permission::PoliciesWriteGlobal]),
+                enforce_authz,
+            ))
+            .route_layer(from_fn_with_state(state.clone(), require_dashboard_session));
+        let disable = Router::new()
+            .route(
+                "/modules/{module_id}/disable",
+                post(modules::disable_module),
+            )
+            .route_layer(from_fn_with_state(disable_authz, enforce_authz))
+            .route_layer(from_fn_with_state(state.clone(), require_dashboard_session));
+        let global = Router::new()
+            .route(
+                "/modules/{module_id}/params",
+                put(modules::set_global_params),
+            )
+            .route_layer(from_fn_with_state(global_authz, enforce_authz))
+            .route_layer(from_fn_with_state(state.clone(), require_dashboard_session));
+        dashboard_routes
+            .merge(read)
+            .merge(write)
+            .merge(global)
+            .merge(enable)
+            .merge(disable)
+    };
+
     // Issue #371: operator-triggered refresh of the /dashboard/stats
     // aggregate, gated by its own `stats:refresh` permission.
     let dashboard_routes = {
@@ -407,12 +722,24 @@ pub(crate) fn build_http_router(state: AppState, config: HttpRouterConfig) -> Ro
         .route("/delta/proposal", post(push_delta_proposal))
         .route("/delta/proposal", get(get_delta_proposals))
         .route("/delta/proposal/single", get(get_delta_proposal))
+        .route("/delta/proposal/check", post(check_delta_proposal))
+        .route("/policies", get(get_policies))
         .route("/delta/proposal", put(sign_delta_proposal))
         .route("/delta/candidate/abandon", post(abandon_candidate))
+        .route("/delta/proposal/execution", post(execute_delta_proposal))
+        .route(
+            "/delta/proposal/execution",
+            get(get_delta_proposal_execution),
+        )
+        .route("/delta/execution/current", get(get_current_execution))
         .route("/configure", post(configure))
         .route("/state", get(get_state))
         .route("/state/nonce", get(get_canonical_nonce))
+        .route("/state/tail", get(get_state_tail))
         .route("/state/lookup", get(lookup))
+        .route("/session", post(create_session))
+        .route("/session/logout", post(revoke_session))
+        .route("/session/revoke-all", post(revoke_all_sessions))
         .route("/pubkey", get(get_pubkey))
         .route("/status", get(status))
         .route("/auth/challenge", get(challenge_operator_login))
@@ -539,12 +866,19 @@ mod tests {
             ("PUT", "/delta/proposal"),
             ("GET", "/delta/proposal/single"),
             ("POST", "/delta/candidate/abandon"),
+            ("POST", "/delta/proposal/execution"),
+            ("GET", "/delta/proposal/execution"),
+            ("GET", "/delta/execution/current"),
             ("POST", "/configure"),
             ("GET", "/state"),
             ("GET", "/state/nonce"),
+            ("GET", "/state/tail"),
             ("GET", "/state/lookup"),
             ("GET", "/pubkey"),
             ("GET", "/status"),
+            ("POST", "/session"),
+            ("POST", "/session/logout"),
+            ("POST", "/session/revoke-all"),
             ("GET", "/auth/challenge"),
             ("POST", "/auth/verify"),
             ("POST", "/auth/logout"),
@@ -639,7 +973,7 @@ mod tests {
 
 const SESSION_SWEEP_INTERVAL_SECS: u64 = 60;
 
-/// Periodically reclaim expired operator sessions/challenges from the
+/// Periodically reclaim expired operator, Miden and EVM sessions from the
 /// coordination store. Expiry is enforced on read regardless; this only frees
 /// rows (Postgres) or memory (in-memory).
 fn start_session_sweep_worker(state: AppState) {
@@ -655,6 +989,47 @@ fn start_session_sweep_worker(state: AppState) {
                     "operator session/challenge sweep failed",
                 );
             }
+            if let Err(error) = state.miden_sessions.sweep_expired(state.clock.now()).await {
+                tracing::warn!(
+                    target: "session.sweep",
+                    %error,
+                    "Miden session sweep failed",
+                );
+            }
+            let floor_age_ms =
+                crate::session::stale_floor_age_ms(state.miden_sessions.config().max_ttl_seconds());
+            if let Err(error) = state
+                .metadata
+                .purge_session_floors(floor_age_ms, state.clock.as_ref())
+                .await
+            {
+                tracing::warn!(
+                    target: "session.sweep",
+                    %error,
+                    "Miden session replay-floor purge failed",
+                );
+            }
+            let now = state.clock.now();
+            match state
+                .miden_sessions
+                .read_records()
+                .maintain(
+                    now.timestamp_millis(),
+                    crate::session::READ_RECORD_RETAIN_MS,
+                    crate::session::READ_RECORD_AHEAD_MS,
+                )
+                .await
+            {
+                Ok(_) => metrics::gauge!(
+                    crate::metrics::names::SESSION_READ_MAINTENANCE_TIMESTAMP_SECONDS
+                )
+                .set(now.timestamp() as f64),
+                Err(error) => tracing::error!(
+                    target: "session.sweep",
+                    %error,
+                    "Session read record maintenance failed",
+                ),
+            }
             #[cfg(feature = "evm")]
             if let Err(error) = state.evm.sessions.sweep_expired(state.clock.now()).await {
                 tracing::warn!(
@@ -665,4 +1040,19 @@ fn start_session_sweep_worker(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod startup_recovery_mode_tests {
+    use super::StartupRecoveryMode;
+
+    #[test]
+    fn the_mode_has_three_values_and_takes_no_boolean() {
+        assert_eq!("off".parse(), Ok(StartupRecoveryMode::Off));
+        assert_eq!(" dry-run ".parse(), Ok(StartupRecoveryMode::DryRun));
+        assert_eq!("apply".parse(), Ok(StartupRecoveryMode::Apply));
+        for rejected in ["true", "false", "", "Apply"] {
+            assert!(rejected.parse::<StartupRecoveryMode>().is_err());
+        }
+    }
 }

@@ -78,7 +78,7 @@ The two primitives Guardian works with:
 
 - **State** — a snapshot of an account at a point in time. Guardian
   tracks the account ID, current commitment, nonce, and authentication
-  scheme. The full state payload is opaque to Guardian; the client
+  schemes (each cosigner's and the GUARDIAN's, usually all one scheme). The full state payload is opaque to Guardian; the client
   supplies it.
 - **Delta** — an append-only change to that state. Every delta
   references the previous commitment (`prev_commitment`) and produces a
@@ -91,7 +91,7 @@ are:
 | Term | Role |
 |---|---|
 | **Commitment** | Hash uniquely identifying a state version. Lets clients detect tampering. |
-| **Nonce** | Monotonically increasing counter — orders deltas in the chain. |
+| **Nonce** | The account nonce a delta leaves the account at (a proposal carries the one its delta will) — orders deltas in the chain. Guardian refuses any other label (issue #518). |
 | **Account ID** | Unique identifier; one Guardian hosts many accounts. |
 | **Delta proposal** | Multi-party coordination object — sits in `pending` until threshold cosigners have signed. |
 | **Acknowledgement (ACK)** | Guardian's signature over an accepted delta's transaction summary commitment — the same message the cosigners sign. Issued only after Guardian has validated the delta against the stored state. Clients verify the ACK to confirm a delta was actually accepted by the Guardian they expected. |
@@ -120,9 +120,9 @@ The status transitions for a delta:
 
 | Status | Meaning |
 |---|---|
-| `candidate` | Guardian accepted and signed it, but the matching Miden update has not yet been observed. |
+| `candidate` | Guardian accepted and signed it, but the matching Miden update has not yet been observed. By default an account holds one candidate at a time. An operator can let accounts queue several as a strictly ordered chain (each building on the previous one's post-state and carrying the next nonce, up to `GUARDIAN_MAX_PENDING_CANDIDATES_PER_ACCOUNT`), so the client that pushed the newest one need not wait for canonicalization before pushing its next transaction; nothing queues behind a candidate that changes the account's signer set or guardian key. Guardian serves the queue tail, the state the next transaction must build on, at `GET /state/tail`, so another device can build on it too; it is not on chain until the queued candidates land. |
 | `canonical` | Guardian observed the matching commitment on Miden. The delta is now durable for other clients of the same account. |
-| `retained` | Guardian stopped actively verifying the candidate and released the account slot. The on-chain outcome remains **uncertain**; background reconciliation may still promote it to `canonical` until its retention TTL expires (default 24 h). A new submission at the same nonce supersedes it. Never read `retained` as "the transaction did not land" — it means *unlocked but unresolved*. |
+| `retained` | Guardian stopped actively verifying the candidate and released the account slot. The on-chain outcome remains **uncertain**; background reconciliation may still promote it to `canonical` until its retention TTL expires (default 24 h). A new submission at the same nonce supersedes it; the superseded row is archived and stays recoverable for the TTL. Never read `retained` as "the transaction did not land" — it means *unlocked but unresolved*. |
 | `discarded` | Canonicalization was abandoned by the client (`client_abandoned`), or retention is disabled and verification failed terminally. The client must rebuild from the latest canonical state. |
 
 This single definition of `retained` holds across every surface —
@@ -133,7 +133,7 @@ operator dashboard. At a glance:
 | Status | Account locked? | Outcome known? | Client action |
 |---|---|---|---|
 | `candidate` | Yes | No | Wait, or request abandonment |
-| `retained` | No | No | Sync and check the chain before replacing (a resubmission supersedes the row and forfeits automatic recovery) |
+| `retained` | No | No | Sync and check the chain before replacing (a resubmission supersedes the row; it is archived, so a late landing is still recovered within the TTL) |
 | `discarded` (`client_abandoned`) | No | Probably not landed, but late reconciliation remains possible within the TTL | Continue cautiously |
 | `canonical` | No | Yes — landed | Sync account state |
 
@@ -174,10 +174,11 @@ flowchart LR
 
 | Boundary | Protected by |
 |---|---|
-| Client → Guardian | Per-account Falcon/ECDSA signatures, replay protection (±5 min timestamp window + monotonic per-key timestamps), rate limits, request size limits. |
+| Client → Guardian | Per-account Falcon/ECDSA signatures (or, on reads and proposal create/sign, a delegated P-256 session key the wallet authorized with a session grant), replay protection (±5 min timestamp window + monotonic per-key timestamps), rate limits, request size limits. |
 | Guardian → Client | The ACK signature on every accepted delta. Clients verify the ACK and the commitment chain before trusting returned state. |
 | Client → Miden | Miden's own ZK proof verification; Guardian is not in this path. |
 | Guardian → Miden | Read-only RPC; Miden does not trust Guardian for anything. |
+| Guardian → policy modules (optional) | Modules can only refuse: the Guardian signs only when every applicable module allows, or, for an instance set to `on_error = "allow"`, failed and was skipped; a module never holds a key. Remote modules are reached over TLS with a bearer token per instance. What they receive is a disclosure; see [Policy modules](#policy-modules) below. |
 | Inside Guardian | Backend access control, IAM scoping, infrastructure hardening — see [`docs/runbooks/secrets.md`](./runbooks/secrets.md) and [`docs/architecture/infra.md`](./architecture/infra.md). |
 
 What this means in practice:
@@ -190,6 +191,50 @@ What this means in practice:
 - **An offline Guardian halts coordination.** Users can still execute
   locally; they just cannot sync with their other devices, and other
   cosigners cannot see their proposals.
+
+### Policy modules
+
+An operator can start Guardian with a module catalog: policy modules it asks
+before it creates a proposal, signs a delta or accepts a new account
+([guide](./guides/policy-modules/README.md),
+[RFC 0002](./rfcs/0002-guardian-modules.md)). They change the trust model in
+two ways.
+
+- **They add a reason to refuse, never a way to sign.** A module that is
+  compromised or wrong can stop transactions (or, if its instance is set to
+  fail open, be skipped), but it cannot make Guardian sign anything the
+  cosigners did not sign. A rule that must hold even if Guardian itself is
+  compromised belongs in the account's code on chain, not in a module.
+- **They are a disclosure.** Each module, and for a remote module the team or
+  vendor running it, receives for every account it applies to:
+  - the full transaction: amounts, assets, recipients, notes, storage and code
+    changes, and the account's signers and thresholds before and after;
+  - the verified signer that submitted it, and the proposer;
+  - the proposer's free-text proposal `description`, which can contain
+    personal data;
+  - transactions that never execute: proposals at creation, and every
+    transaction a cosigner checks with the dry-run endpoint (unless the
+    instance sets `dry_run = false`);
+  - at registration, the account's initial vault and storage.
+
+  Secrets never reach a remote module: secret references are refused in its
+  configuration, and resolved values stay in the Guardian process.
+
+What this means for operators:
+
+- Treat a module vendor as a data processor. Ask it to document what it
+  stores, for how long and where, and put that in your agreement with it.
+- Apply a module only where it is needed: a `scope = "assigned"` instance sees
+  only the accounts it is assigned to, and a module subscribed only to
+  `before_transaction_approved` does not see proposals at creation.
+- Guardian's own logs hold, for every denial, the module's free-text
+  `message`, the account, the submitter and the reason code; they fall under
+  the same retention as the rest of the server log.
+- What cosigners learn about the modules is chosen per instance
+  (`disclosure`, `client_reason`); by default (`client_reason = "full"`) a
+  denial tells them the module's instance id, the reason code, the layer
+  (global or account) and the module's client message when it sets one;
+  `generic` reduces that to `policy_denied`.
 
 ## Client verification checklist
 
@@ -227,8 +272,8 @@ flowchart TB
 |---|---|---|
 | Guardian unreachable | gRPC `Unavailable` / HTTP 5xx, no ACK | Continue locally, retry; rotate operator if persistent. |
 | Stale delta (`commitment_mismatch`) | `400` with `code: commitment_mismatch` | `GET /delta/since` → replay canonical chain → retry the local transaction. |
-| Candidate parked (`retained`) | Delta status flips `candidate` → `retained`; the account is released | Usually means the Miden proof was never submitted, the on-chain commitment diverged, or the guardian's RPC view lagged. No action is strictly required: if the transaction actually landed, the guardian reconciles and promotes it automatically. To move on immediately, refetch state, rebuild and resubmit — a new submission at the same nonce supersedes the retained delta. Because superseding forfeits that automatic recovery, check the delta's status once before resubmitting: if it already flipped to `canonical`, the original transaction landed and there is nothing to redo. |
-| Transaction died after approval (stranded candidate) | New proposals answered `409 conflict_pending_delta` while the candidate waits out the grace + retry window | Call `POST /delta/candidate/abandon` (SDKs: `abandonCandidate` / `abandon_candidate`). The worker confirms over a short quarantine that the transaction did not land, flips the delta to `discarded` with reason `client_abandoned`, and releases the account — typically well under a minute. Poll via `abandonStatus` / `abandon_status`. |
+| Candidate parked (`retained`) | Delta status flips `candidate` → `retained`; the account is released | Usually means the Miden proof was never submitted, the on-chain commitment diverged, or the guardian's RPC view lagged. No action is strictly required: if the transaction actually landed, the guardian reconciles and promotes it automatically. To move on immediately, refetch state, rebuild and resubmit — a new submission at the same nonce supersedes the retained delta. The superseded delta is archived, so if the original transaction lands after all the guardian still promotes it (within the retention TTL) and parks the resubmission. Checking the delta's status once before resubmitting still saves a wasted transaction: if it already flipped to `canonical`, the original transaction landed and there is nothing to redo. |
+| Transaction died after approval (stranded candidate) | While the candidate waits out the grace + retry window, deltas and proposals that would exceed the account's candidate queue (one candidate by default, `GUARDIAN_MAX_PENDING_CANDIDATES_PER_ACCOUNT`), that build on the state the stranded candidate already claimed, or whose nonce does not exceed the newest queued candidate's, are answered `409 conflict_pending_delta` (a delta or proposal whose nonce is otherwise not the one it leaves the account at gets `400 invalid_delta`); once it leaves the queue, candidates queued behind it are parked as `orphaned` (`retained`, or discarded when retention is disabled) | Call `POST /delta/candidate/abandon` (SDKs: `abandonCandidate` / `abandon_candidate`). The worker confirms over a short quarantine that the transaction did not land, flips the delta to `discarded` with reason `client_abandoned`, and releases the account — typically well under a minute. Poll via `abandonStatus` / `abandon_status`. |
 | Operator censors / withholds | Other cosigners see stale state | Rotate Guardian by meeting the applicable user threshold (the cold key can participate); the new operator inherits canonical state from Miden. |
 | Guardian database corruption (or restore from an older backup) | Accounts whose on-chain commitment advanced past the stored state fail state verification; accounts onboarded after the restore point fail with `account_not_found` because no guardian record remains | For an advanced account, a device holding the newer state re-syncs it, or rotate to another operator. For a missing account, a device holding it re-onboards via `/configure`, which re-registers the account with the state that device holds. The guardian cannot regenerate lost deltas because guarded accounts are private. |
 | Account paused by operator | State-transition, proposal, and EVM mutation paths return `409 GUARDIAN_ACCOUNT_PAUSED` with `paused_reason` (reads and `ConfigureAccount` keep working) | Operator-driven safety lever, not a fault. An operator with `accounts:pause` clears it via `POST /dashboard/accounts/{id}/unpause`. See [`DASHBOARD.md`](./DASHBOARD.md#account-pausing). |
@@ -262,6 +307,19 @@ the account's transaction history), or by reading the new guardian key
 from the account's published storage.
 Either way it marks the account `released` and stops accepting mutations
 for it.
+
+The old operator acknowledges that push only when the switch proposal it
+stores carries a threshold of verified approvals, as for any multisig
+delta. The TypeScript SDK relays approvals collected off channel to that
+proposal before the push. A switch the old operator never stored (one
+created offline) has nothing to relay to, so the push is refused, and so
+is the Rust SDK's offline execution path, which does not push at all. Both
+fall to the sweep: a switch whose proposal is pending on the old operator
+is released within a few blocks of the switch, as soon as block watch sees
+the account move (or within one rotation,
+`GUARDIAN_RELEASE_SWEEP_ROTATION_SECONDS`, 6 h by default, with block watch
+off), and a private account switched offline stays active there until it
+re-onboards (see the table above).
 
 ## What Guardian is *not*
 

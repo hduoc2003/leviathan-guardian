@@ -53,6 +53,18 @@ pub struct ApiErrorMeta {
     /// for `GUARDIAN_ACCOUNT_RELEASED`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub released_at: Option<String>,
+    /// The proposal whose execution holds the account. Present only for
+    /// `GUARDIAN_EXECUTION_CONFLICT`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_proposal_id: Option<String>,
+    /// The proposal type Guardian leaves to local execution. Present only for
+    /// `GUARDIAN_PROPOSAL_EXECUTES_LOCALLY`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_type: Option<String>,
+    /// Why the request was refused, for the code that names one:
+    /// `GUARDIAN_PROPOSAL_EXECUTES_LOCALLY` (`switch_guardian`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Wire shape of a Guardian error response body: `{ code, message, meta }`
@@ -201,15 +213,24 @@ impl Modify for CommonResponsesAddon {
         crate::api::http::get_delta_history,
         crate::api::http::get_state,
         crate::api::http::get_canonical_nonce,
+        crate::api::http::get_state_tail,
         crate::api::http::lookup,
         crate::api::http::get_pubkey,
         crate::api::http::status,
         crate::api::http::status_root,
         crate::api::http::push_delta_proposal,
+        crate::api::http::check_delta_proposal,
+        crate::api::http::get_policies,
         crate::api::http::get_delta_proposals,
         crate::api::http::get_delta_proposal,
         crate::api::http::sign_delta_proposal,
         crate::api::http::abandon_candidate,
+        crate::api::http::execute_delta_proposal,
+        crate::api::http::get_delta_proposal_execution,
+        crate::api::http::get_current_execution,
+        crate::api::http::create_session,
+        crate::api::http::revoke_session,
+        crate::api::http::revoke_all_sessions,
     ),
     components(schemas(ApiErrorResponse, ApiErrorMeta, crate::services::StatusResponse)),
     modifiers(&ClientSecurityAddon, &CommonResponsesAddon),
@@ -243,6 +264,15 @@ pub struct ClientApiDoc;
         crate::api::dashboard_feeds::list_account_proposals_handler,
         crate::api::dashboard_feeds::list_global_deltas_handler,
         crate::api::dashboard_feeds::list_global_proposals_handler,
+        crate::api::dashboard_modules::list_modules,
+        crate::api::dashboard_modules::account_modules,
+        crate::api::dashboard_modules::params_history,
+        crate::api::dashboard_modules::set_global_params,
+        crate::api::dashboard_modules::enable_module,
+        crate::api::dashboard_modules::disable_module,
+        crate::api::dashboard_modules::set_account_layer,
+        crate::api::dashboard_modules::remove_account_layer,
+        crate::api::dashboard_modules::set_assignment,
     ),
     components(schemas(ApiErrorResponse, ApiErrorMeta)),
     modifiers(&DashboardSecurityAddon, &CommonResponsesAddon),

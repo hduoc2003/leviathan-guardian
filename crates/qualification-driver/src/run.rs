@@ -18,6 +18,7 @@ pub struct RunOptions {
     pub core_only: bool,
     pub filtered: bool,
     pub post_restart: bool,
+    pub upgrade_target: bool,
     pub account_dir: PathBuf,
     pub treasury_dir: PathBuf,
     pub run_id: String,
@@ -69,9 +70,11 @@ pub async fn execute(manifest_dir: &Path, options: RunOptions) -> anyhow::Result
         Expectation {
             image_revision: options.artifact_set.image_revision.clone(),
         },
+        options.out.join("restart-handoff"),
     )?
     .with_fixtures(fixtures)
     .post_restart(options.post_restart)
+    .upgrade_target(options.upgrade_target)
     .with_live(options.network.map(|network| {
         crate::scenario::live::LiveContext {
             network,
@@ -82,6 +85,9 @@ pub async fn execute(manifest_dir: &Path, options: RunOptions) -> anyhow::Result
             // gRPC, not HTTP: this driver reaches GUARDIAN over gRPC, and the
             // HTTP listener cannot answer it.
             migration_endpoint: std::env::var("QUAL_GUARDIAN_MIGRATION_GRPC")
+                .ok()
+                .filter(|endpoint| !endpoint.trim().is_empty()),
+            queue_endpoint: std::env::var("QUAL_GUARDIAN_QUEUE_GRPC")
                 .ok()
                 .filter(|endpoint| !endpoint.trim().is_empty()),
         }

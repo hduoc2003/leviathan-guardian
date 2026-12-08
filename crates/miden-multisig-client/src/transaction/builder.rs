@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use guardian_client::GuardianClient;
 use guardian_shared::ToJson;
+use guardian_shared::multisig_threshold::ThresholdedTransaction;
 use miden_client::rpc::NodeRpcClient;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
@@ -17,15 +18,18 @@ use crate::error::{MultisigError, Result};
 use crate::execution::build_transfer_asset;
 use crate::guardian_endpoint::verify_endpoint_commitment;
 use crate::keystore::{KeyManager, ensure_hex_prefix};
+use crate::local_execution::LocalExecutionReason;
 use crate::payload::ProposalPayload;
 use crate::procedures::ProcedureName;
 use crate::proposal::{P2ideHeights, Proposal, ProposalMetadata, TransactionType};
+use crate::signers::SignerSpec;
 use crate::utils::hex_body_eq;
 
 use super::{
-    build_p2id_transaction_request, build_update_guardian_transaction_request,
+    ProposalExecutionMode, build_p2id_transaction_request_with_expiration,
+    build_update_guardian_transaction_request,
     build_update_procedure_threshold_transaction_request, build_update_signers_transaction_request,
-    chain_anchor_to_base64, execute_for_summary, generate_salt, proposer_auth_args, word_to_hex,
+    execute_for_summary_at_tip, generate_salt, proposer_auth_args, word_to_hex,
 };
 
 /// Builder for creating multisig transaction proposals.
@@ -35,13 +39,33 @@ use super::{
 /// ```ignore
 /// use miden_multisig_client::TransactionType;
 ///
-/// let proposal = ProposalBuilder::new(TransactionType::AddCosigner { new_commitment })
+/// let proposal = ProposalBuilder::new(TransactionType::add_cosigner(new_commitment))
 ///     .build(&mut miden_client, &node_rpc, &mut guardian_client, &account, key_manager)
 ///     .await?;
 /// ```
 pub struct ProposalBuilder {
     transaction_type: TransactionType,
     approval_expiration_delta: Option<NonZeroU32>,
+    execution_mode: ProposalExecutionMode,
+}
+
+/// A proposal built for an account and not yet sent: the payload GUARDIAN would store, without
+/// the proposer's approval, and the proposal it describes. [`Self::check`] asks GUARDIAN whether
+/// it would be created; [`Self::push`] signs and creates it. Both send the same payload, so a
+/// check answers for exactly the proposal a push would create.
+#[derive(Debug, Clone)]
+pub(crate) struct ProposalDraft {
+    proposal: Proposal,
+    payload: ProposalPayload,
+}
+
+/// The answer of a proposal check that passed: GUARDIAN's policy modules would let the
+/// proposal be created. A refusal is the same error creating it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProposalCheck {
+    /// False when a module that opts out of checks was skipped, so creation could still be
+    /// refused.
+    pub complete: bool,
 }
 
 /// Per-proposal settings a caller may set when proposing a transaction.
@@ -52,7 +76,17 @@ pub struct ProposalOptions {
     /// summary binds it, so the executing party can neither shorten nor extend it.
     /// At most [`MAX_APPROVAL_EXPIRATION_DELTA`](crate::MAX_APPROVAL_EXPIRATION_DELTA)
     /// blocks, the furthest a transaction can expire after its reference block.
-    /// `None` means the approval never expires, the upstream default.
+    /// `None` applies the client's default: in
+    /// [`SelfExecuted`](ProposalExecutionMode::SelfExecuted) mode, and for a `SwitchGuardian` in
+    /// either mode, the approval never expires (the upstream default); in
+    /// [`GuardianExecutable`](ProposalExecutionMode::GuardianExecutable) mode it expires
+    /// [`GUARDIAN_EXECUTABLE_APPROVAL_EXPIRATION_DELTA`](crate::GUARDIAN_EXECUTABLE_APPROVAL_EXPIRATION_DELTA)
+    /// blocks after the bound block. A Guardian-executable proposal is also bounded, whatever
+    /// this field says, by its transaction's own expiration window, measured from the block it
+    /// executes against: at most
+    /// [`GUARDIAN_EXECUTABLE_TX_EXPIRATION_DELTA`](crate::GUARDIAN_EXECUTABLE_TX_EXPIRATION_DELTA)
+    /// blocks, and less when the transaction applies a shorter one (on devnet the fee faucet's
+    /// transfer policy caps a fee-paying transaction at 20 blocks).
     pub approval_expiration_delta: Option<NonZeroU32>,
 }
 
@@ -132,7 +166,21 @@ impl ProposalBuilder {
         Self {
             transaction_type,
             approval_expiration_delta: None,
+            execution_mode: ProposalExecutionMode::SelfExecuted,
         }
+    }
+
+    /// Creates the proposal under `mode`: a Guardian-executable proposal stores its request,
+    /// bounded by both expirations. A GUARDIAN switch is always created self-executed, since
+    /// GUARDIAN never executes one ([`LocalExecutionReason::SwitchGuardian`]): it stores no
+    /// request and takes no default approval expiration, while an explicit
+    /// [`ProposalOptions::approval_expiration_delta`] still applies.
+    pub fn with_execution_mode(mut self, mode: ProposalExecutionMode) -> Self {
+        self.execution_mode = match LocalExecutionReason::of(&self.transaction_type) {
+            Some(LocalExecutionReason::SwitchGuardian) => ProposalExecutionMode::SelfExecuted,
+            None => mode,
+        };
+        self
     }
 
     /// Applies `options` to this builder.
@@ -141,7 +189,23 @@ impl ProposalBuilder {
         self
     }
 
-    /// Builds and submits the proposal to GUARDIAN.
+    /// Builds the proposal and asks GUARDIAN whether it would be created, without storing it.
+    /// Advisory: approval still decides.
+    pub async fn check(
+        self,
+        miden_client: &mut MidenSdkClient,
+        node_rpc: &Arc<dyn NodeRpcClient>,
+        guardian_client: &mut GuardianClient,
+        account: &MultisigAccount,
+        key_manager: &dyn KeyManager,
+    ) -> Result<ProposalCheck> {
+        self.draft(miden_client, node_rpc, account, key_manager)
+            .await?
+            .check(guardian_client)
+            .await
+    }
+
+    /// Builds the proposal, signs it as its proposer and creates it on GUARDIAN.
     pub async fn build(
         self,
         miden_client: &mut MidenSdkClient,
@@ -150,26 +214,34 @@ impl ProposalBuilder {
         account: &MultisigAccount,
         key_manager: &dyn KeyManager,
     ) -> Result<Proposal> {
+        self.draft(miden_client, node_rpc, account, key_manager)
+            .await?
+            .push(guardian_client, key_manager)
+            .await
+    }
+
+    /// Builds the proposal for `account` with `key_manager` as its proposer, without contacting
+    /// GUARDIAN: the transaction is executed locally for its summary, and nothing is signed.
+    pub(crate) async fn draft(
+        self,
+        miden_client: &mut MidenSdkClient,
+        node_rpc: &Arc<dyn NodeRpcClient>,
+        account: &MultisigAccount,
+        key_manager: &dyn KeyManager,
+    ) -> Result<ProposalDraft> {
         match self.transaction_type {
-            TransactionType::AddCosigner { new_commitment } => {
-                self.build_add_cosigner(
-                    miden_client,
-                    guardian_client,
-                    account,
-                    new_commitment,
-                    key_manager,
-                )
-                .await
+            TransactionType::AddCosigner {
+                new_commitment,
+                scheme,
+            } => {
+                let new_signer =
+                    SignerSpec::new(new_commitment, scheme.unwrap_or(key_manager.scheme()));
+                self.draft_add_cosigner(miden_client, account, new_signer, key_manager)
+                    .await
             }
             TransactionType::RemoveCosigner { commitment } => {
-                self.build_remove_cosigner(
-                    miden_client,
-                    guardian_client,
-                    account,
-                    commitment,
-                    key_manager,
-                )
-                .await
+                self.draft_remove_cosigner(miden_client, account, commitment, key_manager)
+                    .await
             }
             TransactionType::P2ID {
                 recipient,
@@ -178,9 +250,8 @@ impl ProposalBuilder {
                 note_type,
                 heights,
             } => {
-                self.build_p2id(
+                self.draft_p2id(
                     miden_client,
-                    guardian_client,
                     account,
                     recipient,
                     faucet_id,
@@ -192,10 +263,9 @@ impl ProposalBuilder {
                 .await
             }
             TransactionType::ConsumeNotes { ref note_ids, .. } => {
-                self.build_consume_notes(
+                self.draft_consume_notes(
                     miden_client,
                     node_rpc,
-                    guardian_client,
                     account,
                     note_ids.clone(),
                     key_manager,
@@ -206,9 +276,8 @@ impl ProposalBuilder {
                 ref new_endpoint,
                 new_commitment,
             } => {
-                self.build_switch_guardian(
+                self.draft_switch_guardian(
                     miden_client,
-                    guardian_client,
                     account,
                     new_commitment,
                     new_endpoint.clone(),
@@ -220,9 +289,8 @@ impl ProposalBuilder {
                 procedure,
                 new_threshold,
             } => {
-                self.build_update_procedure_threshold(
+                self.draft_update_procedure_threshold(
                     miden_client,
-                    guardian_client,
                     account,
                     procedure,
                     new_threshold,
@@ -234,9 +302,8 @@ impl ProposalBuilder {
                 new_threshold,
                 ref signer_commitments,
             } => {
-                self.build_update_signers(
+                self.draft_update_signers(
                     miden_client,
-                    guardian_client,
                     account,
                     new_threshold,
                     signer_commitments,
@@ -250,44 +317,36 @@ impl ProposalBuilder {
         }
     }
 
-    fn ensure_response_commitment(proposal: &Proposal, response_commitment: &str) -> Result<()> {
-        let response_commitment = ensure_hex_prefix(response_commitment);
-        if hex_body_eq(&proposal.id, &response_commitment) {
-            return Ok(());
-        }
-
-        Err(MultisigError::GuardianServer(format!(
-            "GUARDIAN returned proposal commitment {} but transaction summary commitment is {}",
-            response_commitment, proposal.id
-        )))
-    }
-
     async fn fresh_auth_args(&self, miden_client: &MidenSdkClient) -> Result<MultisigAuthArgs> {
         proposer_auth_args(
             miden_client,
             generate_salt(),
-            self.approval_expiration_delta,
+            self.execution_mode
+                .approval_expiration_delta(self.approval_expiration_delta),
         )
         .await
     }
 
-    async fn build_add_cosigner(
+    async fn draft_add_cosigner(
         &self,
         miden_client: &mut MidenSdkClient,
-        guardian_client: &mut GuardianClient,
         account: &MultisigAccount,
-        new_commitment: Word,
+        new_signer: SignerSpec,
         key_manager: &dyn KeyManager,
-    ) -> Result<Proposal> {
+    ) -> Result<ProposalDraft> {
         let account_id = account.id();
         let current_threshold = account.threshold()?;
-        let mut current_signers = account.cosigner_commitments();
+        let approvers = account.cosigners()?;
         let required_signatures =
-            account.effective_threshold_for_procedure(ProcedureName::UpdateSigners)? as usize;
+            account.effective_threshold_for(ThresholdedTransaction::UpdateSigners)? as usize;
 
         // Add the new signer
-        current_signers.push(new_commitment);
+        let mut target_signers = approvers.clone();
+        target_signers.push(new_signer);
+        let current_signers = SignerSpec::commitments(&target_signers);
         ensure_admissible_signer_set(&current_signers, account.guardian_commitment()?)?;
+        let signer_schemes =
+            SignerSpec::wire_schemes(&target_signers, key_manager.scheme(), &approvers);
 
         // Keep same threshold
         let new_threshold = current_threshold as u64;
@@ -298,18 +357,15 @@ impl ProposalBuilder {
         // Build the transaction request (without signatures - we just want the summary)
         let (tx_request, _config_hash) = build_update_signers_transaction_request(
             new_threshold,
-            &current_signers,
+            &target_signers,
             &auth_args,
             std::iter::empty(),
-            key_manager.scheme(),
+            self.execution_mode.transaction_expiration_delta(),
         )?;
 
         // Execute to get the TransactionSummary
-        let (tx_summary, chain_anchor) =
-            execute_for_summary(miden_client, account_id, tx_request).await?;
-
-        // Sign the transaction summary commitment
-        let tx_commitment = tx_summary.to_commitment();
+        let attachment = self.execution_mode.attachment(&tx_request);
+        let tx_summary = execute_for_summary_at_tip(miden_client, account_id, tx_request).await?;
 
         // Build proposal metadata
         let signer_commitments_hex: Vec<String> = current_signers.iter().map(word_to_hex).collect();
@@ -319,6 +375,7 @@ impl ProposalBuilder {
             proposal_type: None,
             new_threshold: Some(new_threshold),
             signer_commitments_hex: signer_commitments_hex.clone(),
+            signer_scheme_names: SignerSpec::names(&signer_schemes),
             salt_hex: Some(word_to_hex(&salt)),
             recipient_hex: None,
             faucet_id_hex: None,
@@ -334,63 +391,58 @@ impl ProposalBuilder {
             target_procedure: None,
             required_signatures: Some(required_signatures),
             signers: vec![key_manager.commitment_hex()],
-            chain_anchor_b64: Some(chain_anchor_to_base64(&chain_anchor)),
+            ..Default::default()
         };
 
         // Build the payload using ProposalPayload
         let payload = ProposalPayload::new(&tx_summary)
-            .with_signature(key_manager, tx_commitment)
+            .with_transaction_request(attachment)
             .with_add_signer_metadata(
                 new_threshold,
                 signer_commitments_hex.clone(),
                 word_to_hex(&salt),
             )
-            .with_required_signatures(required_signatures)
-            .with_chain_anchor(chain_anchor_to_base64(&chain_anchor));
+            .with_signer_schemes(&signer_schemes)
+            .with_required_signatures(required_signatures);
 
-        // Push proposal to GUARDIAN
         let nonce = account.nonce() + 1;
-        let response = guardian_client
-            .push_delta_proposal(&account_id, nonce, &payload.to_json())
-            .await
-            .map_err(|e| {
-                MultisigError::GuardianServer(format!("failed to push proposal: {}", e))
-            })?;
+        let payload = payload.with_base_commitment(account.commitment());
 
         // Build the Proposal
         let proposal = Proposal::new(
             tx_summary,
             nonce,
-            TransactionType::AddCosigner { new_commitment },
+            TransactionType::AddCosigner {
+                new_commitment: new_signer.commitment,
+                scheme: Some(new_signer.scheme),
+            },
             metadata,
         );
-        Self::ensure_response_commitment(&proposal, &response.commitment)?;
-
-        Ok(proposal)
+        Ok(ProposalDraft::new(proposal, payload))
     }
 
     /// Changes the signing threshold, leaving the signer set as it is.
     ///
     /// The on-chain procedure takes a set and a threshold together, so this is
-    /// the same call `build_add_cosigner` makes with the set left alone. A
+    /// the same call `draft_add_cosigner` makes with the set left alone. A
     /// membership change is refused here rather than served: deriving the new
     /// set from the current one is what makes add and remove safe, and a
     /// caller-supplied set would give that up for no gain, since this variant
     /// exists to move the threshold.
-    async fn build_update_signers(
+    async fn draft_update_signers(
         &self,
         miden_client: &mut MidenSdkClient,
-        guardian_client: &mut GuardianClient,
         account: &MultisigAccount,
         new_threshold: u32,
         requested_signers: &[Word],
         key_manager: &dyn KeyManager,
-    ) -> Result<Proposal> {
+    ) -> Result<ProposalDraft> {
         let account_id = account.id();
         let current_threshold = account.threshold()?;
-        let current_signers = account.cosigner_commitments();
+        let target_signers = account.cosigners()?;
+        let current_signers = SignerSpec::commitments(&target_signers);
         let required_signatures =
-            account.effective_threshold_for_procedure(ProcedureName::UpdateSigners)? as usize;
+            account.effective_threshold_for(ThresholdedTransaction::UpdateSigners)? as usize;
 
         validate_threshold_change(
             current_threshold,
@@ -398,6 +450,8 @@ impl ProposalBuilder {
             requested_signers,
             new_threshold,
         )?;
+        let signer_schemes =
+            SignerSpec::wire_schemes(&target_signers, key_manager.scheme(), &target_signers);
 
         let new_threshold = new_threshold as u64;
         let auth_args = self.fresh_auth_args(miden_client).await?;
@@ -405,15 +459,14 @@ impl ProposalBuilder {
 
         let (tx_request, _config_hash) = build_update_signers_transaction_request(
             new_threshold,
-            &current_signers,
+            &target_signers,
             &auth_args,
             std::iter::empty(),
-            key_manager.scheme(),
+            self.execution_mode.transaction_expiration_delta(),
         )?;
 
-        let (tx_summary, chain_anchor) =
-            execute_for_summary(miden_client, account_id, tx_request).await?;
-        let tx_commitment = tx_summary.to_commitment();
+        let attachment = self.execution_mode.attachment(&tx_request);
+        let tx_summary = execute_for_summary_at_tip(miden_client, account_id, tx_request).await?;
 
         let signer_commitments_hex: Vec<String> = current_signers.iter().map(word_to_hex).collect();
 
@@ -426,6 +479,7 @@ impl ProposalBuilder {
             proposal_type: Some("change_threshold".to_string()),
             new_threshold: Some(new_threshold),
             signer_commitments_hex: signer_commitments_hex.clone(),
+            signer_scheme_names: SignerSpec::names(&signer_schemes),
             salt_hex: Some(word_to_hex(&salt)),
             recipient_hex: None,
             faucet_id_hex: None,
@@ -441,26 +495,21 @@ impl ProposalBuilder {
             target_procedure: None,
             required_signatures: Some(required_signatures),
             signers: vec![key_manager.commitment_hex()],
-            chain_anchor_b64: Some(chain_anchor_to_base64(&chain_anchor)),
+            ..Default::default()
         };
 
         let payload = ProposalPayload::new(&tx_summary)
-            .with_signature(key_manager, tx_commitment)
+            .with_transaction_request(attachment)
             .with_threshold_metadata(
                 new_threshold,
                 signer_commitments_hex.clone(),
                 word_to_hex(&salt),
             )
-            .with_required_signatures(required_signatures)
-            .with_chain_anchor(chain_anchor_to_base64(&chain_anchor));
+            .with_signer_schemes(&signer_schemes)
+            .with_required_signatures(required_signatures);
 
         let nonce = account.nonce() + 1;
-        let response = guardian_client
-            .push_delta_proposal(&account_id, nonce, &payload.to_json())
-            .await
-            .map_err(|e| {
-                MultisigError::GuardianServer(format!("failed to push proposal: {}", e))
-            })?;
+        let payload = payload.with_base_commitment(account.commitment());
 
         let proposal = Proposal::new(
             tx_summary,
@@ -471,31 +520,31 @@ impl ProposalBuilder {
             },
             metadata,
         );
-        Self::ensure_response_commitment(&proposal, &response.commitment)?;
-
-        Ok(proposal)
+        Ok(ProposalDraft::new(proposal, payload))
     }
 
-    async fn build_remove_cosigner(
+    async fn draft_remove_cosigner(
         &self,
         miden_client: &mut MidenSdkClient,
-        guardian_client: &mut GuardianClient,
         account: &MultisigAccount,
         commitment_to_remove: Word,
         key_manager: &dyn KeyManager,
-    ) -> Result<Proposal> {
+    ) -> Result<ProposalDraft> {
         let account_id = account.id();
         let current_threshold = account.threshold()?;
-        let current_signers = account.cosigner_commitments();
+        let current_signers = account.cosigners()?;
         let required_signatures =
-            account.effective_threshold_for_procedure(ProcedureName::UpdateSigners)? as usize;
+            account.effective_threshold_for(ThresholdedTransaction::UpdateSigners)? as usize;
 
         // Remove the signer
-        let new_signers: Vec<Word> = current_signers
+        let target_signers: Vec<SignerSpec> = current_signers
             .iter()
-            .filter(|&c| c != &commitment_to_remove)
+            .filter(|signer| signer.commitment != commitment_to_remove)
             .copied()
             .collect();
+        let new_signers = SignerSpec::commitments(&target_signers);
+        let signer_schemes =
+            SignerSpec::wire_schemes(&target_signers, key_manager.scheme(), &current_signers);
 
         if new_signers.len() == current_signers.len() {
             return Err(MultisigError::InvalidConfig(
@@ -518,18 +567,15 @@ impl ProposalBuilder {
         // Build the transaction request
         let (tx_request, _config_hash) = build_update_signers_transaction_request(
             new_threshold,
-            &new_signers,
+            &target_signers,
             &auth_args,
             std::iter::empty(),
-            key_manager.scheme(),
+            self.execution_mode.transaction_expiration_delta(),
         )?;
 
         // Execute to get the TransactionSummary
-        let (tx_summary, chain_anchor) =
-            execute_for_summary(miden_client, account_id, tx_request).await?;
-
-        // Sign the transaction summary commitment
-        let tx_commitment = tx_summary.to_commitment();
+        let attachment = self.execution_mode.attachment(&tx_request);
+        let tx_summary = execute_for_summary_at_tip(miden_client, account_id, tx_request).await?;
 
         // Build proposal metadata
         let signer_commitments_hex: Vec<String> = new_signers.iter().map(word_to_hex).collect();
@@ -539,6 +585,7 @@ impl ProposalBuilder {
             proposal_type: None,
             new_threshold: Some(new_threshold),
             signer_commitments_hex: signer_commitments_hex.clone(),
+            signer_scheme_names: SignerSpec::names(&signer_schemes),
             salt_hex: Some(word_to_hex(&salt)),
             recipient_hex: None,
             faucet_id_hex: None,
@@ -554,28 +601,22 @@ impl ProposalBuilder {
             target_procedure: None,
             required_signatures: Some(required_signatures),
             signers: vec![key_manager.commitment_hex()],
-            chain_anchor_b64: Some(chain_anchor_to_base64(&chain_anchor)),
+            ..Default::default()
         };
 
         // Build the payload using ProposalPayload
         let payload = ProposalPayload::new(&tx_summary)
-            .with_signature(key_manager, tx_commitment)
+            .with_transaction_request(attachment)
             .with_remove_signer_metadata(
                 new_threshold,
                 signer_commitments_hex.clone(),
                 word_to_hex(&salt),
             )
-            .with_required_signatures(required_signatures)
-            .with_chain_anchor(chain_anchor_to_base64(&chain_anchor));
+            .with_signer_schemes(&signer_schemes)
+            .with_required_signatures(required_signatures);
 
-        // Push proposal to GUARDIAN
         let nonce = account.nonce() + 1;
-        let response = guardian_client
-            .push_delta_proposal(&account_id, nonce, &payload.to_json())
-            .await
-            .map_err(|e| {
-                MultisigError::GuardianServer(format!("failed to push proposal: {}", e))
-            })?;
+        let payload = payload.with_base_commitment(account.commitment());
 
         // Build the Proposal
         let proposal = Proposal::new(
@@ -586,16 +627,13 @@ impl ProposalBuilder {
             },
             metadata,
         );
-        Self::ensure_response_commitment(&proposal, &response.commitment)?;
-
-        Ok(proposal)
+        Ok(ProposalDraft::new(proposal, payload))
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn build_p2id(
+    async fn draft_p2id(
         &self,
         miden_client: &mut MidenSdkClient,
-        guardian_client: &mut GuardianClient,
         account: &MultisigAccount,
         recipient: AccountId,
         faucet_id: AccountId,
@@ -603,10 +641,10 @@ impl ProposalBuilder {
         note_type: NoteType,
         heights: P2ideHeights,
         key_manager: &dyn KeyManager,
-    ) -> Result<Proposal> {
+    ) -> Result<ProposalDraft> {
         let account_id = account.id();
         let required_signatures =
-            account.effective_threshold_for_procedure(ProcedureName::SendAsset)? as usize;
+            account.effective_threshold_for(ThresholdedTransaction::P2id)? as usize;
 
         let asset = build_transfer_asset(faucet_id, amount)?;
 
@@ -614,7 +652,7 @@ impl ProposalBuilder {
         let salt = auth_args.salt();
 
         // Build the P2ID transaction request (no signature advice needed for proposal)
-        let tx_request = build_p2id_transaction_request(
+        let tx_request = build_p2id_transaction_request_with_expiration(
             account.inner(),
             recipient,
             vec![asset.into()],
@@ -622,14 +660,12 @@ impl ProposalBuilder {
             heights,
             &auth_args,
             std::iter::empty(),
+            self.execution_mode.transaction_expiration_delta(),
         )?;
 
         // Execute to get the TransactionSummary
-        let (tx_summary, chain_anchor) =
-            execute_for_summary(miden_client, account_id, tx_request).await?;
-
-        // Sign the transaction summary commitment
-        let tx_commitment = tx_summary.to_commitment();
+        let attachment = self.execution_mode.attachment(&tx_request);
+        let tx_summary = execute_for_summary_at_tip(miden_client, account_id, tx_request).await?;
 
         // Build proposal metadata
         let metadata = ProposalMetadata {
@@ -652,12 +688,12 @@ impl ProposalBuilder {
             target_procedure: None,
             required_signatures: Some(required_signatures),
             signers: vec![key_manager.commitment_hex()],
-            chain_anchor_b64: Some(chain_anchor_to_base64(&chain_anchor)),
+            ..Default::default()
         };
 
         // Build the payload using ProposalPayload
         let payload = ProposalPayload::new(&tx_summary)
-            .with_signature(key_manager, tx_commitment)
+            .with_transaction_request(attachment)
             .with_payment_metadata(
                 recipient.to_string(),
                 faucet_id.to_string(),
@@ -666,17 +702,10 @@ impl ProposalBuilder {
                 note_type,
                 heights,
             )
-            .with_required_signatures(required_signatures)
-            .with_chain_anchor(chain_anchor_to_base64(&chain_anchor));
+            .with_required_signatures(required_signatures);
 
-        // Push proposal to GUARDIAN
         let nonce = account.nonce() + 1;
-        let response = guardian_client
-            .push_delta_proposal(&account_id, nonce, &payload.to_json())
-            .await
-            .map_err(|e| {
-                MultisigError::GuardianServer(format!("failed to push proposal: {}", e))
-            })?;
+        let payload = payload.with_base_commitment(account.commitment());
 
         // Build the Proposal
         let proposal = Proposal::new(
@@ -691,23 +720,20 @@ impl ProposalBuilder {
             },
             metadata,
         );
-        Self::ensure_response_commitment(&proposal, &response.commitment)?;
-
-        Ok(proposal)
+        Ok(ProposalDraft::new(proposal, payload))
     }
 
-    async fn build_consume_notes(
+    async fn draft_consume_notes(
         &self,
         miden_client: &mut MidenSdkClient,
         node_rpc: &Arc<dyn NodeRpcClient>,
-        guardian_client: &mut GuardianClient,
         account: &MultisigAccount,
         note_ids: Vec<NoteId>,
         key_manager: &dyn KeyManager,
-    ) -> Result<Proposal> {
+    ) -> Result<ProposalDraft> {
         let account_id = account.id();
         let required_signatures =
-            account.effective_threshold_for_procedure(ProcedureName::ReceiveAsset)? as usize;
+            account.effective_threshold_for(ThresholdedTransaction::ConsumeNotes)? as usize;
 
         let auth_args = self.fresh_auth_args(miden_client).await?;
         let salt = auth_args.salt();
@@ -725,15 +751,29 @@ impl ProposalBuilder {
             .map(crate::proposal::SerializedNote::from_note)
             .collect();
 
-        let tx_request = crate::transaction::build_consume_notes_transaction_request_from_notes(
-            fetched_notes,
-            &auth_args,
-            std::iter::empty(),
-        )?;
+        let tx_request = match self.execution_mode {
+            ProposalExecutionMode::SelfExecuted => {
+                crate::transaction::build_consume_notes_transaction_request_from_notes(
+                    fetched_notes,
+                    &auth_args,
+                    std::iter::empty(),
+                    None,
+                )?
+            }
+            ProposalExecutionMode::GuardianExecutable => {
+                crate::transaction::build_pinned_consume_notes_transaction_request(
+                    miden_client,
+                    &fetched_notes,
+                    &auth_args,
+                    self.execution_mode.transaction_expiration_delta(),
+                )
+                .await?
+            }
+        };
 
-        let (tx_summary, chain_anchor) =
-            execute_for_summary(miden_client, account_id, tx_request).await?;
-        let tx_commitment = tx_summary.to_commitment();
+        let attachment = self.execution_mode.attachment(&tx_request);
+
+        let tx_summary = execute_for_summary_at_tip(miden_client, account_id, tx_request).await?;
 
         let note_ids_hex: Vec<String> = note_ids.iter().map(|id| id.to_hex()).collect();
         let metadata = ProposalMetadata {
@@ -758,7 +798,7 @@ impl ProposalBuilder {
             target_procedure: None,
             required_signatures: Some(required_signatures),
             signers: vec![key_manager.commitment_hex()],
-            chain_anchor_b64: Some(chain_anchor_to_base64(&chain_anchor)),
+            ..Default::default()
         };
 
         let notes_base64: Vec<String> = serialized_notes
@@ -767,10 +807,9 @@ impl ProposalBuilder {
             .collect();
 
         let payload = ProposalPayload::new(&tx_summary)
-            .with_signature(key_manager, tx_commitment)
+            .with_transaction_request(attachment)
             .with_note_consumption_metadata_v2(note_ids_hex, notes_base64, word_to_hex(&salt))
-            .with_required_signatures(required_signatures)
-            .with_chain_anchor(chain_anchor_to_base64(&chain_anchor));
+            .with_required_signatures(required_signatures);
 
         // FR-011: cap covers only the metadata fragment, not the full payload.
         if let Some(meta) = payload.metadata.as_ref() {
@@ -785,14 +824,8 @@ impl ProposalBuilder {
             }
         }
 
-        // Push proposal to GUARDIAN
         let nonce = account.nonce() + 1;
-        let response = guardian_client
-            .push_delta_proposal(&account_id, nonce, &payload.to_json())
-            .await
-            .map_err(|e| {
-                MultisigError::GuardianServer(format!("failed to push proposal: {}", e))
-            })?;
+        let payload = payload.with_base_commitment(account.commitment());
 
         // Clone notes for the runtime TransactionType; metadata keeps its own copy.
         let notes_for_tx_type = metadata.consume_notes_notes.clone();
@@ -806,32 +839,26 @@ impl ProposalBuilder {
             },
             metadata,
         );
-        Self::ensure_response_commitment(&proposal, &response.commitment)?;
-
-        Ok(proposal)
+        Ok(ProposalDraft::new(proposal, payload))
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn build_switch_guardian(
+    async fn draft_switch_guardian(
         &self,
         miden_client: &mut MidenSdkClient,
-        guardian_client: &mut GuardianClient,
         account: &MultisigAccount,
         new_guardian_pubkey: Word,
         new_guardian_endpoint: String,
         key_manager: &dyn KeyManager,
-    ) -> Result<Proposal> {
+    ) -> Result<ProposalDraft> {
         let account_id = account.id();
         let required_signatures =
-            account.effective_threshold_for_procedure(ProcedureName::UpdateGuardian)? as usize;
+            account.effective_threshold_for(ThresholdedTransaction::UpdateGuardian)? as usize;
         ensure_admissible_signer_set(&account.cosigner_commitments(), new_guardian_pubkey)?;
+        let guardian_scheme = account.guardian_scheme()?;
 
-        verify_endpoint_commitment(
-            &new_guardian_endpoint,
-            new_guardian_pubkey,
-            key_manager.scheme(),
-        )
-        .await?;
+        verify_endpoint_commitment(&new_guardian_endpoint, new_guardian_pubkey, guardian_scheme)
+            .await?;
 
         let auth_args = self.fresh_auth_args(miden_client).await?;
         let salt = auth_args.salt();
@@ -839,17 +866,15 @@ impl ProposalBuilder {
         // Build the GUARDIAN update transaction request (no signatures for proposal)
         let tx_request = build_update_guardian_transaction_request(
             new_guardian_pubkey,
-            key_manager.scheme(),
+            guardian_scheme,
             &auth_args,
             std::iter::empty(),
+            self.execution_mode.transaction_expiration_delta(),
         )?;
 
         // Execute to get the TransactionSummary
-        let (tx_summary, chain_anchor) =
-            execute_for_summary(miden_client, account_id, tx_request).await?;
-
-        // Sign the transaction summary commitment
-        let tx_commitment = tx_summary.to_commitment();
+        let attachment = self.execution_mode.attachment(&tx_request);
+        let tx_summary = execute_for_summary_at_tip(miden_client, account_id, tx_request).await?;
 
         // Build proposal metadata
         let metadata = ProposalMetadata {
@@ -872,28 +897,21 @@ impl ProposalBuilder {
             target_procedure: None,
             required_signatures: Some(required_signatures),
             signers: vec![key_manager.commitment_hex()],
-            chain_anchor_b64: Some(chain_anchor_to_base64(&chain_anchor)),
+            ..Default::default()
         };
 
         // Build the payload using ProposalPayload
         let payload = ProposalPayload::new(&tx_summary)
-            .with_signature(key_manager, tx_commitment)
+            .with_transaction_request(attachment)
             .with_guardian_update_metadata(
                 word_to_hex(&new_guardian_pubkey),
                 new_guardian_endpoint.clone(),
                 word_to_hex(&salt),
             )
-            .with_required_signatures(required_signatures)
-            .with_chain_anchor(chain_anchor_to_base64(&chain_anchor));
+            .with_required_signatures(required_signatures);
 
-        // Push proposal to GUARDIAN
         let nonce = account.nonce() + 1;
-        let response = guardian_client
-            .push_delta_proposal(&account_id, nonce, &payload.to_json())
-            .await
-            .map_err(|e| {
-                MultisigError::GuardianServer(format!("failed to push proposal: {}", e))
-            })?;
+        let payload = payload.with_base_commitment(account.commitment());
 
         // Build the Proposal
         let proposal = Proposal::new(
@@ -905,23 +923,20 @@ impl ProposalBuilder {
             },
             metadata,
         );
-        Self::ensure_response_commitment(&proposal, &response.commitment)?;
-
-        Ok(proposal)
+        Ok(ProposalDraft::new(proposal, payload))
     }
 
-    async fn build_update_procedure_threshold(
+    async fn draft_update_procedure_threshold(
         &self,
         miden_client: &mut MidenSdkClient,
-        guardian_client: &mut GuardianClient,
         account: &MultisigAccount,
         procedure: ProcedureName,
         new_threshold: u32,
         key_manager: &dyn KeyManager,
-    ) -> Result<Proposal> {
+    ) -> Result<ProposalDraft> {
         let account_id = account.id();
         let required_signatures = account
-            .effective_threshold_for_procedure(ProcedureName::UpdateProcedureThreshold)?
+            .effective_threshold_for(ThresholdedTransaction::SetProcedureThreshold)?
             as usize;
 
         let auth_args = self.fresh_auth_args(miden_client).await?;
@@ -931,10 +946,10 @@ impl ProposalBuilder {
             new_threshold,
             &auth_args,
             std::iter::empty(),
+            self.execution_mode.transaction_expiration_delta(),
         )?;
-        let (tx_summary, chain_anchor) =
-            execute_for_summary(miden_client, account_id, tx_request).await?;
-        let tx_commitment = tx_summary.to_commitment();
+        let attachment = self.execution_mode.attachment(&tx_request);
+        let tx_summary = execute_for_summary_at_tip(miden_client, account_id, tx_request).await?;
 
         let metadata = ProposalMetadata {
             tx_summary_json: Some(tx_summary.to_json()),
@@ -956,22 +971,16 @@ impl ProposalBuilder {
             target_procedure: Some(procedure.to_string()),
             required_signatures: Some(required_signatures),
             signers: vec![key_manager.commitment_hex()],
-            chain_anchor_b64: Some(chain_anchor_to_base64(&chain_anchor)),
+            ..Default::default()
         };
 
         let payload = ProposalPayload::new(&tx_summary)
-            .with_signature(key_manager, tx_commitment)
+            .with_transaction_request(attachment)
             .with_procedure_threshold_metadata(procedure, new_threshold as u64, word_to_hex(&salt))
-            .with_required_signatures(required_signatures)
-            .with_chain_anchor(chain_anchor_to_base64(&chain_anchor));
+            .with_required_signatures(required_signatures);
 
         let nonce = account.nonce() + 1;
-        let response = guardian_client
-            .push_delta_proposal(&account_id, nonce, &payload.to_json())
-            .await
-            .map_err(|e| {
-                MultisigError::GuardianServer(format!("failed to push proposal: {}", e))
-            })?;
+        let payload = payload.with_base_commitment(account.commitment());
 
         let proposal = Proposal::new(
             tx_summary,
@@ -982,15 +991,75 @@ impl ProposalBuilder {
             },
             metadata,
         );
-        Self::ensure_response_commitment(&proposal, &response.commitment)?;
+        Ok(ProposalDraft::new(proposal, payload))
+    }
+}
 
-        Ok(proposal)
+impl ProposalDraft {
+    pub(crate) fn new(proposal: Proposal, payload: ProposalPayload) -> Self {
+        Self { proposal, payload }
+    }
+
+    fn account_id(&self) -> AccountId {
+        self.proposal.tx_summary.account_delta().id()
+    }
+
+    /// Asks GUARDIAN whether this proposal would be created, without storing it. It carries no
+    /// signature: nothing it checks is stored, so it must not hand GUARDIAN an approval. A
+    /// refusal is the same error a push returns. Advisory: approval still decides.
+    pub(crate) async fn check(
+        &self,
+        guardian_client: &mut GuardianClient,
+    ) -> Result<ProposalCheck> {
+        let response = guardian_client
+            .check_delta_proposal(
+                &self.account_id(),
+                self.proposal.nonce,
+                &self.payload.to_json(),
+            )
+            .await
+            .map_err(MultisigError::proposal_push)?;
+        Ok(ProposalCheck {
+            complete: response.complete,
+        })
+    }
+
+    /// Signs the proposal with `key_manager`, the proposer it was drafted for, and creates it on
+    /// GUARDIAN. Refuses a reply whose commitment is not the summary's.
+    pub(crate) async fn push(
+        self,
+        guardian_client: &mut GuardianClient,
+        key_manager: &dyn KeyManager,
+    ) -> Result<Proposal> {
+        let account_id = self.account_id();
+        let payload = self
+            .payload
+            .with_signature(key_manager, self.proposal.tx_summary.to_commitment());
+        let response = guardian_client
+            .push_delta_proposal(&account_id, self.proposal.nonce, &payload.to_json())
+            .await
+            .map_err(MultisigError::proposal_push)?;
+        Self::ensure_response_commitment(&self.proposal, &response.commitment)?;
+        Ok(self.proposal)
+    }
+
+    fn ensure_response_commitment(proposal: &Proposal, response_commitment: &str) -> Result<()> {
+        let response_commitment = ensure_hex_prefix(response_commitment);
+        if hex_body_eq(&proposal.id, &response_commitment) {
+            return Ok(());
+        }
+
+        Err(MultisigError::GuardianServer(format!(
+            "GUARDIAN returned proposal commitment {} but transaction summary commitment is {}",
+            response_commitment, proposal.id
+        )))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transaction::build_p2id_transaction_request;
     use miden_protocol::account::AccountCodePatch;
     use miden_protocol::account::AccountStoragePatch;
     use miden_protocol::account::delta::{AccountDelta, AccountVaultDelta};
@@ -1097,7 +1166,7 @@ mod tests {
     #[test]
     fn ensure_response_commitment_rejects_mismatch() {
         let proposal = test_proposal();
-        let result = ProposalBuilder::ensure_response_commitment(
+        let result = ProposalDraft::ensure_response_commitment(
             &proposal,
             "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
         );
@@ -1149,10 +1218,13 @@ mod tests {
         fn signer_update_request_carries_the_auth_args() {
             let (request, _) = build_update_signers_transaction_request(
                 1,
-                &[Word::from([5u32, 6, 7, 8])],
+                &[SignerSpec::new(
+                    Word::from([5u32, 6, 7, 8]),
+                    SignatureScheme::Falcon,
+                )],
                 &auth_args(),
                 std::iter::empty(),
-                SignatureScheme::Falcon,
+                None,
             )
             .expect("the signer-update request builds");
 
@@ -1186,6 +1258,7 @@ mod tests {
                 vec![note],
                 &auth_args(),
                 std::iter::empty(),
+                None,
             )
             .expect("the consume-notes request builds");
 
@@ -1199,6 +1272,7 @@ mod tests {
                 SignatureScheme::Falcon,
                 &auth_args(),
                 std::iter::empty(),
+                None,
             )
             .expect("the switch-guardian request builds");
 
@@ -1212,6 +1286,7 @@ mod tests {
                 2,
                 &auth_args(),
                 std::iter::empty(),
+                None,
             )
             .expect("the procedure-threshold request builds");
 

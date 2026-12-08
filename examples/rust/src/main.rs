@@ -8,8 +8,11 @@ use clap::{Parser, ValueEnum};
 use miden_client::account::Account;
 use miden_client::builder::ClientBuilder;
 use miden_client::keystore::FilesystemKeyStore;
+use miden_client::note_transport::grpc::GrpcNoteTransportClient;
 use miden_client::rpc::Endpoint;
-use miden_client::{Client, ClientError, Deserializable, Felt, Serializable, Word};
+use miden_client::{
+    Client, ClientError, Deserializable, Felt, RemoteTransactionProver, Serializable, Word,
+};
 use miden_client_sqlite_store::SqliteStore;
 
 use miden_protocol::account::auth::Signature as AccountSignature;
@@ -26,11 +29,33 @@ use guardian_shared::ToJson;
 
 use tempfile::TempDir;
 
+const CEDAR_RPC_HOST: &str = "rpc.cedar.miden.io";
+const CEDAR_PROVER_ENDPOINT: &str = "https://tx-prover.cedar.miden.io";
+const CEDAR_NOTE_TRANSPORT_ENDPOINT: &str = "https://transport.cedar.miden.io";
+
+fn cedar_endpoint() -> Endpoint {
+    Endpoint::new("https".to_string(), CEDAR_RPC_HOST.to_string(), None)
+}
+
+/// miden-client presets devnet, testnet and mainnet; Cedar has no upstream
+/// preset, so its prover and note transport are wired here.
 fn configured_client_builder(endpoint: &Endpoint) -> ClientBuilder<FilesystemKeyStore> {
     if endpoint == &Endpoint::devnet() {
         ClientBuilder::<FilesystemKeyStore>::for_devnet()
     } else if endpoint == &Endpoint::testnet() {
         ClientBuilder::<FilesystemKeyStore>::for_testnet()
+    } else if endpoint == &cedar_endpoint() {
+        ClientBuilder::<FilesystemKeyStore>::new()
+            .grpc_client(endpoint, Some(10_000))
+            .prover(Arc::new(RemoteTransactionProver::new(
+                CEDAR_PROVER_ENDPOINT.to_string(),
+            )))
+            .note_transport(Arc::new(GrpcNoteTransportClient::new(
+                CEDAR_NOTE_TRANSPORT_ENDPOINT.to_string(),
+                10_000,
+            )))
+    } else if endpoint == &Endpoint::mainnet() {
+        ClientBuilder::<FilesystemKeyStore>::for_mainnet()
     } else if endpoint == &Endpoint::localhost() {
         ClientBuilder::<FilesystemKeyStore>::for_localhost()
     } else {
@@ -43,6 +68,8 @@ enum Network {
     Local,
     Devnet,
     Testnet,
+    Cedar,
+    Mainnet,
 }
 
 impl Network {
@@ -51,6 +78,10 @@ impl Network {
         match self {
             Network::Local | Network::Devnet => NetworkId::Devnet,
             Network::Testnet => NetworkId::Testnet,
+            Network::Cedar => {
+                NetworkId::new("mm").expect("Cedar address prefix is a valid network ID")
+            }
+            Network::Mainnet => NetworkId::Mainnet,
         }
     }
 }
@@ -140,6 +171,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "rpc.testnet.miden.io".to_string(),
                 None,
             )
+        }
+        Network::Cedar => {
+            println!("Step 1: Connect to GUARDIAN and Miden node (cedar)...");
+            cedar_endpoint()
+        }
+        Network::Mainnet => {
+            println!("Step 1: Connect to GUARDIAN and Miden node (mainnet)...");
+            Endpoint::mainnet()
         }
     };
 
@@ -374,18 +413,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!();
 
-        println!("Step 6: Push transaction summary to GUARDIAN...");
+        // A multisig delta is acknowledged only when a matching proposal
+        // on GUARDIAN carries a threshold of verified cosigner signatures
+        // (issue #524), so the summary is registered as a proposal and
+        // approved by both cosigners before the push.
+        println!("Step 6: Register proposal and collect cosigner approvals...");
 
         let tx_summary_json = tx_summary.to_json();
+        // Proposals and deltas carry the nonce the transaction leaves the
+        // account at, one past the account's current nonce; GUARDIAN
+        // refuses any other label.
+        // The proposal also names the state the summary was built on; with
+        // candidates queued, GUARDIAN records it only on the queue tail.
+        let next_nonce = account.nonce().as_canonical_u64() + 1;
+        let proposal_payload = serde_json::json!({
+            "tx_summary": tx_summary_json,
+            "signatures": [],
+            "metadata": { "proposal_type": "add_signer" },
+            "base_commitment": format!("0x{}", hex::encode(account.to_commitment().as_bytes())),
+        });
+        let proposal_id = match guardian_client2
+            .push_delta_proposal(&account_id, next_nonce, proposal_payload)
+            .await
+        {
+            Ok(response) => {
+                println!("  ✓ Proposal registered: {}...", &response.commitment[..18]);
+                response.commitment
+            }
+            Err(e) => {
+                println!("  ✗ Failed to register proposal: {}", e);
+                return Ok(());
+            }
+        };
+
+        let tx_message = tx_summary.to_commitment();
+        let approve =
+            async |name: &str,
+                   client: &mut GuardianClient,
+                   secret_key: &miden_protocol::crypto::dsa::falcon512_poseidon2::SecretKey|
+                   -> bool {
+                let signature = guardian_shared::ProposalSignature::Falcon {
+                    signature: format!("0x{}", hex::encode(secret_key.sign(tx_message).to_bytes())),
+                };
+                match client
+                    .sign_delta_proposal(&account_id, &proposal_id, signature)
+                    .await
+                {
+                    Ok(response) => {
+                        println!("  ✓ {name} approved: {}", response.message);
+                        true
+                    }
+                    Err(e) => {
+                        println!("  ✗ {name} approval failed: {}", e);
+                        false
+                    }
+                }
+            };
+        if !approve("Client 1", &mut guardian_client1, &client1_secret_key).await
+            || !approve("Client 2", &mut guardian_client2, &client2_secret_key).await
+        {
+            return Ok(());
+        }
+        println!();
+
+        println!("Step 7: Push transaction summary to GUARDIAN...");
+
         let prev_commitment = format!("0x{}", hex::encode(account.to_commitment().as_bytes()));
 
         let (_new_commitment, ack_sig) = match guardian_client2
-            .push_delta(
-                &account_id,
-                account.nonce().as_canonical_u64(),
-                prev_commitment,
-                tx_summary_json,
-            )
+            .push_delta(&account_id, next_nonce, prev_commitment, tx_summary_json)
             .await
         {
             Ok(response) => {
@@ -414,7 +510,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!();
 
-        println!("Step 7: Execute transaction with signatures...");
+        println!("Step 8: Execute transaction with signatures...");
 
         let tx_summary_commitment_hex =
             format!("0x{}", hex::encode(tx_summary.to_commitment().to_bytes()));

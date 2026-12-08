@@ -1,17 +1,16 @@
-// diesel_derives 2.2 QueryableByName emits `field: field`; drop when diesel moves to 2.3.
-#![allow(clippy::redundant_field_names)]
-
 use crate::delta_object::{DeltaObject, DeltaStatus};
 use crate::metadata::MetadataStore;
-use crate::schema::{account_metadata, delta_proposals, deltas, states, storage_encryption_marker};
+use crate::schema::{
+    account_metadata, delta_proposals, deltas, states, storage_encryption_marker, superseded_deltas,
+};
 use crate::state_object::{StateHead, StateObject};
 use crate::storage::StorageBackend;
 use crate::storage::encryption::marker::{EncryptionMarker, MarkerStore};
 use crate::storage::{
     AbandonIntent, AccountDeltaCursor, AccountProposalCursor, CandidatePromotion,
     CandidateSubmission, CanonicalWrite, DeltaStatusCounts, DeltaStatusKind, GlobalDeltaCursor,
-    GlobalDeltaRow, GlobalProposalCursor, LeaseFence, PromotableKind, PromoteWrite, ProposalRecord,
-    StorageType,
+    GlobalDeltaRow, GlobalProposalCursor, LeaseFence, PromotableKind, PromoteWrite,
+    ProposalAdmission, ProposalRecord, ProposalWrite, StateReplace, StorageType,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Timelike, Utc};
@@ -19,8 +18,8 @@ use diesel::ConnectionError;
 use diesel::pg::PgConnection;
 use diesel::prelude::*;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-use diesel_async::pooled_connection::ManagerConfig;
-use diesel_async::pooled_connection::deadpool::Pool;
+use diesel_async::pooled_connection::deadpool::{Object, Pool, PoolError};
+use diesel_async::pooled_connection::{ManagerConfig, RecyclingMethod};
 use diesel_async::scoped_futures::ScopedFutureExt;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
@@ -35,6 +34,11 @@ use std::sync::{Arc, Once};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use url::Url;
 
+#[path = "postgres_execution.rs"]
+mod execution;
+#[path = "postgres_recovery.rs"]
+pub(crate) mod recovery;
+
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x4755_4152_4449_414E;
@@ -46,6 +50,15 @@ fn postgres_timestamp_precision(timestamp: DateTime<Utc>) -> Result<DateTime<Utc
 }
 const MIGRATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const MIGRATION_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// One matched post-state of [`PostgresService::filter_post_states_of_kind`].
+#[derive(diesel::QueryableByName)]
+struct PostStateRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    account_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    new_commitment: String,
+}
 
 #[derive(diesel::QueryableByName)]
 struct AdvisoryLockAcquired {
@@ -112,6 +125,52 @@ pub struct PostgresService {
 }
 
 impl PostgresService {
+    /// Which of `pairs` (`(account_id, commitment)`) are the post-state of
+    /// one of that account's deltas whose status is `kind`, in one bounded
+    /// statement per chunk: block watch's own-history and candidate-landing
+    /// filters (issue #585).
+    async fn filter_post_states_of_kind(
+        &self,
+        pairs: &[(&str, &str)],
+        kind: &'static str,
+    ) -> Result<std::collections::HashSet<(String, String)>, String> {
+        let mut found = std::collections::HashSet::new();
+        if pairs.is_empty() {
+            return Ok(found);
+        }
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        for chunk in pairs.chunks(crate::metadata::MEMBERSHIP_CHUNK) {
+            let accounts: Vec<String> = chunk.iter().map(|(id, _)| (*id).to_string()).collect();
+            let commitments: Vec<String> = chunk.iter().map(|(_, c)| (*c).to_string()).collect();
+            // Joined pair by pair, so each is one probe of
+            // `idx_deltas_account_new_commitment`: an account's history can
+            // be long, and filtering both columns by lists reads all of it.
+            let rows: Vec<PostStateRow> = diesel::sql_query(
+                "SELECT d.account_id, d.new_commitment \
+                 FROM unnest($1::text[], $2::text[]) AS wanted(account_id, new_commitment) \
+                 JOIN deltas d \
+                   ON d.account_id = wanted.account_id \
+                  AND d.new_commitment = wanted.new_commitment \
+                 WHERE d.status_kind = $3",
+            )
+            .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(accounts)
+            .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(commitments)
+            .bind::<diesel::sql_types::Text, _>(kind)
+            .load(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to match {kind} post-states: {e}"))?;
+            found.extend(
+                rows.into_iter()
+                    .map(|row| (row.account_id, row.new_commitment)),
+            );
+        }
+        Ok(found)
+    }
+
     pub async fn new(database_url: &str, pool_max_size: usize) -> Result<Self, String> {
         let pool = build_postgres_pool(database_url, pool_max_size).await?;
         Ok(Self { pool })
@@ -499,24 +558,50 @@ pub(crate) async fn connect_test_postgres_client(
     Ok(client)
 }
 
+/// Pooled connections are reused without a test query: the default `SELECT 1`
+/// on every checkout was half of all statements under read load. A
+/// connection the server closed is still discarded at checkout.
 fn make_connection_manager(
     database_url: &str,
 ) -> Result<AsyncDieselConnectionManager<AsyncPgConnection>, String> {
     let plan = parse_tls_plan(database_url)?;
     let connect_url = sanitized_async_url(database_url, &plan)?;
-    let manager = match build_tls_client_config(&plan)? {
-        None => AsyncDieselConnectionManager::<AsyncPgConnection>::new(connect_url),
-        Some(config) => {
-            let mut manager_config = ManagerConfig::default();
-            manager_config.custom_setup =
-                Box::new(move |url| establish_tls_connection(url, config.clone()).boxed());
-            AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(
-                connect_url,
-                manager_config,
-            )
-        }
-    };
-    Ok(manager)
+    let mut manager_config = ManagerConfig::default();
+    manager_config.recycling_method = RecyclingMethod::Fast;
+    if let Some(config) = build_tls_client_config(&plan)? {
+        manager_config.custom_setup =
+            Box::new(move |url| establish_tls_connection(url, config.clone()).boxed());
+    }
+    Ok(
+        AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(
+            connect_url,
+            manager_config,
+        ),
+    )
+}
+
+/// Connection checkout that records how long the caller waited for the pool.
+pub(crate) trait TimedCheckout {
+    async fn get_timed(
+        &self,
+        pool: crate::metrics::labels::PoolKind,
+    ) -> Result<Object<AsyncPgConnection>, PoolError>;
+}
+
+impl TimedCheckout for Pool<AsyncPgConnection> {
+    async fn get_timed(
+        &self,
+        pool: crate::metrics::labels::PoolKind,
+    ) -> Result<Object<AsyncPgConnection>, PoolError> {
+        let started = std::time::Instant::now();
+        let connection = self.get().await;
+        metrics::histogram!(
+            crate::metrics::names::DB_POOL_ACQUIRE_DURATION_SECONDS,
+            crate::metrics::names::LABEL_POOL => pool.as_str()
+        )
+        .record(started.elapsed().as_secs_f64());
+        connection
+    }
 }
 
 pub(crate) async fn build_postgres_pool(
@@ -584,6 +669,21 @@ struct DeltaRow {
     status_kind: String,
     #[allow(dead_code)]
     status_timestamp: chrono::DateTime<chrono::Utc>,
+    metadata: Option<serde_json::Value>,
+}
+
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = superseded_deltas)]
+#[diesel(check_for_backend(diesel::pg::Pg))]
+struct SupersededRow {
+    superseded_at: chrono::DateTime<chrono::Utc>,
+    account_id: String,
+    nonce: i64,
+    prev_commitment: String,
+    new_commitment: Option<String>,
+    delta_payload: serde_json::Value,
+    ack_sig: Option<String>,
+    status: serde_json::Value,
     metadata: Option<serde_json::Value>,
 }
 
@@ -662,6 +762,7 @@ struct NewProposal<'a> {
     status: serde_json::Value,
     status_kind: &'a str,
     status_timestamp: chrono::DateTime<chrono::Utc>,
+    request_bytes: i64,
 }
 
 /// Decompose a [`DeltaStatus`] into the typed `(status_kind,
@@ -750,6 +851,31 @@ impl From<DeltaRow> for DeltaObject {
     }
 }
 
+impl From<SupersededRow> for crate::storage::SupersededDelta {
+    fn from(row: SupersededRow) -> Self {
+        let status: DeltaStatus =
+            serde_json::from_value(row.status).unwrap_or_else(|_| DeltaStatus::default());
+        let delta = DeltaObject {
+            account_id: row.account_id,
+            nonce: row.nonce as u64,
+            prev_commitment: row.prev_commitment,
+            new_commitment: row.new_commitment,
+            delta_payload: row.delta_payload,
+            ack_sig: row.ack_sig.unwrap_or_default(),
+            ack_pubkey: String::new(),
+            ack_scheme: String::new(),
+            status,
+            metadata: row
+                .metadata
+                .and_then(crate::delta_summary::metadata_from_value),
+        };
+        crate::storage::SupersededDelta {
+            delta,
+            superseded_at: row.superseded_at,
+        }
+    }
+}
+
 impl From<ProposalRow> for DeltaObject {
     fn from(row: ProposalRow) -> Self {
         let status: DeltaStatus =
@@ -791,7 +917,7 @@ impl MarkerStore for PostgresService {
     async fn read_encryption_marker(&self) -> Result<Option<EncryptionMarker>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
         let row: Option<MarkerRow> = storage_encryption_marker::table
@@ -818,7 +944,7 @@ impl MarkerStore for PostgresService {
     async fn write_encryption_marker(&self, marker: &EncryptionMarker) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
         let row = MarkerRow {
@@ -843,7 +969,7 @@ impl MarkerStore for PostgresService {
     async fn has_payload_records(&self) -> Result<bool, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
         diesel::select(
@@ -940,6 +1066,150 @@ async fn clear_pending_flag_if_none(
         .map(|_| ())
 }
 
+/// Copy the parked (retained or client-abandoned) row at `nonce` into
+/// `superseded_deltas`, stamped `superseded_at`, inside the caller's
+/// transaction. The payload moves as stored, so an encrypted payload stays
+/// encrypted. Returns how many rows were archived (0 or 1).
+pub(super) async fn archive_parked_delta(
+    conn: &mut AsyncPgConnection,
+    account_id: &str,
+    nonce: u64,
+    superseded_at: chrono::DateTime<chrono::Utc>,
+) -> Result<usize, diesel::result::Error> {
+    use diesel::sql_types::{BigInt, Text, Timestamptz};
+    diesel::sql_query(
+        "INSERT INTO superseded_deltas \
+             (account_id, nonce, prev_commitment, new_commitment, delta_payload, ack_sig, \
+              status, status_kind, status_timestamp, metadata, superseded_at) \
+         SELECT account_id, nonce, prev_commitment, new_commitment, delta_payload, ack_sig, \
+                status, status_kind, status_timestamp, metadata, $3 \
+         FROM deltas \
+         WHERE account_id = $1 AND nonce = $2 \
+           AND (status_kind = 'retained' \
+                OR (status_kind = 'discarded' AND status->>'reason' = 'client_abandoned'))",
+    )
+    .bind::<Text, _>(account_id)
+    .bind::<BigInt, _>(nonce as i64)
+    .bind::<Timestamptz, _>(superseded_at)
+    .execute(conn)
+    .await
+}
+
+/// Flip the `deltas` row at the delta's nonce to canonical, only while it
+/// still matches `gate` (the exact lifecycle kind the pass verified).
+async fn flip_to_canonical<G>(
+    conn: &mut AsyncPgConnection,
+    delta: &DeltaObject,
+    gate: G,
+    status_json: &serde_json::Value,
+    status_kind: &str,
+    status_timestamp: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, diesel::result::Error>
+where
+    G: diesel::BoxableExpression<deltas::table, diesel::pg::Pg, SqlType = diesel::sql_types::Bool>
+        + diesel::expression::NonAggregate
+        + diesel::query_builder::QueryId
+        + Send
+        + 'static,
+{
+    let flipped = diesel::update(deltas::table)
+        .filter(deltas::account_id.eq(&delta.account_id))
+        .filter(deltas::nonce.eq(delta.nonce as i64))
+        .filter(gate)
+        .set((
+            deltas::status.eq(status_json),
+            deltas::status_kind.eq(status_kind),
+            deltas::status_timestamp.eq(status_timestamp),
+            deltas::new_commitment.eq(&delta.new_commitment),
+        ))
+        .execute(conn)
+        .await?;
+    Ok(flipped > 0)
+}
+
+/// Write an archived superseded delta back as the canonical row at its
+/// nonce. The `deltas` row there may be replaced only while it is parked
+/// (retained or client-abandoned): a candidate is still in flight and a
+/// canonical row is settled history. The replaced row is archived in turn,
+/// and the archived copy being restored is removed. `false` when the row
+/// there may not be replaced or the archived copy is already gone.
+async fn restore_superseded(
+    conn: &mut AsyncPgConnection,
+    delta: &DeltaObject,
+    status_json: &serde_json::Value,
+    status_kind: &str,
+    status_timestamp: chrono::DateTime<chrono::Utc>,
+    metadata_json: Option<&serde_json::Value>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, diesel::result::Error> {
+    use diesel::OptionalExtension;
+    let current: Option<(String, Option<String>)> = deltas::table
+        .filter(deltas::account_id.eq(&delta.account_id))
+        .filter(deltas::nonce.eq(delta.nonce as i64))
+        .select((
+            deltas::status_kind,
+            diesel::dsl::sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(
+                "status->>'reason'",
+            ),
+        ))
+        .for_update()
+        .first(conn)
+        .await
+        .optional()?;
+    let replaceable = match &current {
+        None => true,
+        Some((kind, reason)) => {
+            kind == "retained"
+                || (kind == "discarded" && reason.as_deref() == Some("client_abandoned"))
+        }
+    };
+    if !replaceable {
+        return Ok(false);
+    }
+
+    let archived: Vec<i64> = superseded_deltas::table
+        .filter(superseded_deltas::account_id.eq(&delta.account_id))
+        .filter(superseded_deltas::nonce.eq(delta.nonce as i64))
+        .filter(superseded_deltas::prev_commitment.eq(&delta.prev_commitment))
+        .filter(superseded_deltas::new_commitment.eq(&delta.new_commitment))
+        .select(superseded_deltas::id)
+        .for_update()
+        .load(conn)
+        .await?;
+    if archived.is_empty() {
+        return Ok(false);
+    }
+
+    if current.is_some() {
+        archive_parked_delta(conn, &delta.account_id, delta.nonce, now).await?;
+        diesel::delete(deltas::table)
+            .filter(deltas::account_id.eq(&delta.account_id))
+            .filter(deltas::nonce.eq(delta.nonce as i64))
+            .execute(conn)
+            .await?;
+    }
+    diesel::delete(superseded_deltas::table)
+        .filter(superseded_deltas::id.eq_any(&archived))
+        .execute(conn)
+        .await?;
+    diesel::insert_into(deltas::table)
+        .values(&NewDelta {
+            account_id: &delta.account_id,
+            nonce: delta.nonce as i64,
+            prev_commitment: &delta.prev_commitment,
+            new_commitment: delta.new_commitment.as_deref(),
+            delta_payload: &delta.delta_payload,
+            ack_sig: Some(delta.ack_sig.as_str()),
+            status: status_json.clone(),
+            status_kind,
+            status_timestamp,
+            metadata: metadata_json,
+        })
+        .execute(conn)
+        .await?;
+    Ok(true)
+}
+
 #[async_trait]
 impl StorageBackend for PostgresService {
     fn kind(&self) -> StorageType {
@@ -959,7 +1229,7 @@ impl StorageBackend for PostgresService {
     async fn submit_state(&self, state: &StateObject) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -999,10 +1269,54 @@ impl StorageBackend for PostgresService {
         Ok(())
     }
 
+    // One conditional UPDATE: under READ COMMITTED it waits behind a
+    // concurrent writer of the row and re-evaluates the commitment filter
+    // on the committed row, like `promote_candidate`'s base gate.
+    async fn replace_state(
+        &self,
+        state: &StateObject,
+        expected_commitment: &str,
+    ) -> Result<StateReplace, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+
+        let updated_at: chrono::DateTime<chrono::Utc> = state
+            .updated_at
+            .parse()
+            .map_err(|e| format!("Failed to parse updated_at: {e}"))?;
+
+        let replaced = diesel::update(states::table)
+            .filter(states::account_id.eq(&state.account_id))
+            .filter(states::commitment.eq(expected_commitment))
+            .set((
+                states::state_json.eq(&state.state_json),
+                states::commitment.eq(&state.commitment),
+                states::nonce.eq(nonce_column(state.nonce)),
+                states::updated_at.eq(updated_at),
+            ))
+            .execute(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to replace state: {e}"))?;
+        if replaced > 0 {
+            return Ok(StateReplace::Replaced);
+        }
+
+        let current = states::table
+            .filter(states::account_id.eq(&state.account_id))
+            .select(states::commitment)
+            .first::<String>(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to pull state commitment: {e}"))?;
+        Ok(StateReplace::StateMoved { current })
+    }
+
     async fn submit_delta(&self, delta: &DeltaObject) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1056,7 +1370,7 @@ impl StorageBackend for PostgresService {
     async fn pull_state(&self, account_id: &str) -> Result<StateObject, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1073,7 +1387,7 @@ impl StorageBackend for PostgresService {
     async fn pull_state_commitment(&self, account_id: &str) -> Result<String, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1085,12 +1399,57 @@ impl StorageBackend for PostgresService {
             .map_err(|e| format!("Failed to pull state commitment: {e}"))
     }
 
+    // Two columns per canonical delta of the given accounts whose post-state
+    // is one of the given commitments, in bounded chunks; payloads are never
+    // read.
+    async fn filter_canonical_post_states(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<std::collections::HashSet<(String, String)>, String> {
+        self.filter_post_states_of_kind(pairs, "canonical").await
+    }
+
+    async fn filter_candidate_post_states(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<std::collections::HashSet<(String, String)>, String> {
+        self.filter_post_states_of_kind(pairs, "candidate").await
+    }
+
+    // Two columns per row, looked up by primary key in bounded chunks:
+    // `state_json` is never read.
+    async fn pull_state_commitments_batch(
+        &self,
+        account_ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        let mut out = std::collections::HashMap::with_capacity(account_ids.len());
+        if account_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        for chunk in account_ids.chunks(crate::metadata::MEMBERSHIP_CHUNK) {
+            let owned: Vec<String> = chunk.iter().map(|id| (*id).to_string()).collect();
+            let rows: Vec<(String, String)> = states::table
+                .filter(states::account_id.eq_any(&owned))
+                .select((states::account_id, states::commitment))
+                .load(&mut conn)
+                .await
+                .map_err(|e| format!("Failed to batch-pull state commitments: {e}"))?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
     // Two columns of one row, looked up by primary key: `state_json` is
     // never read (so never detoasted, and never decrypted above).
     async fn pull_state_head(&self, account_id: &str) -> Result<StateHead, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1117,7 +1476,7 @@ impl StorageBackend for PostgresService {
         };
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1143,7 +1502,7 @@ impl StorageBackend for PostgresService {
         }
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1164,10 +1523,45 @@ impl StorageBackend for PostgresService {
             .collect())
     }
 
+    async fn pull_state_heads_batch(
+        &self,
+        account_ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, StateHead>, String> {
+        if account_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+
+        let owned: Vec<String> = account_ids.iter().map(|s| (*s).to_string()).collect();
+        let rows: Vec<(String, String, Option<i64>)> = states::table
+            .filter(states::account_id.eq_any(&owned))
+            .select((states::account_id, states::commitment, states::nonce))
+            .load(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to batch-pull state heads: {e}"))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(account_id, commitment, nonce)| {
+                (
+                    account_id,
+                    StateHead {
+                        commitment,
+                        nonce: state_nonce(nonce),
+                    },
+                )
+            })
+            .collect())
+    }
+
     async fn pull_delta(&self, account_id: &str, nonce: u64) -> Result<DeltaObject, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1189,7 +1583,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<DeltaObject>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1208,7 +1602,7 @@ impl StorageBackend for PostgresService {
     async fn has_pending_candidate(&self, account_id: &str) -> Result<bool, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1233,7 +1627,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<DeltaObject>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1255,7 +1649,7 @@ impl StorageBackend for PostgresService {
     async fn pull_candidate_deltas(&self, account_id: &str) -> Result<Vec<DeltaObject>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1279,7 +1673,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<DeltaObject>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1327,7 +1721,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<DeltaObject>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1354,11 +1748,11 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<String>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
-        deltas::table
+        let mut accounts = deltas::table
             .filter(
                 deltas::status_kind.eq("retained").or(deltas::status_kind
                     .eq("discarded")
@@ -1369,7 +1763,62 @@ impl StorageBackend for PostgresService {
             .distinct()
             .load::<String>(&mut conn)
             .await
-            .map_err(|e| format!("Failed to list accounts with recoverable deltas: {e}"))
+            .map_err(|e| format!("Failed to list accounts with recoverable deltas: {e}"))?;
+        let archived = superseded_deltas::table
+            .select(superseded_deltas::account_id)
+            .distinct()
+            .load::<String>(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to list accounts with superseded deltas: {e}"))?;
+        accounts.extend(archived);
+        accounts.sort();
+        accounts.dedup();
+        Ok(accounts)
+    }
+
+    async fn pull_superseded_deltas(
+        &self,
+        account_id: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<crate::storage::SupersededDelta>, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+
+        let rows: Vec<SupersededRow> = superseded_deltas::table
+            .filter(superseded_deltas::account_id.eq(account_id))
+            .filter(superseded_deltas::superseded_at.ge(since))
+            .order((superseded_deltas::nonce.asc(), superseded_deltas::id.asc()))
+            .select(SupersededRow::as_select())
+            .load(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to pull superseded deltas: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(crate::storage::SupersededDelta::from)
+            .collect())
+    }
+
+    async fn prune_superseded_deltas(
+        &self,
+        account_id: &str,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+
+        diesel::delete(superseded_deltas::table)
+            .filter(superseded_deltas::account_id.eq(account_id))
+            .filter(superseded_deltas::superseded_at.lt(before))
+            .execute(&mut conn)
+            .await
+            .map(|pruned| pruned as u64)
+            .map_err(|e| format!("Failed to prune superseded deltas: {e}"))
     }
 
     async fn submit_delta_proposal(
@@ -1379,7 +1828,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1398,6 +1847,7 @@ impl StorageBackend for PostgresService {
             status: status_json,
             status_kind,
             status_timestamp,
+            request_bytes: 0,
         };
 
         diesel::insert_into(delta_proposals::table)
@@ -1411,6 +1861,164 @@ impl StorageBackend for PostgresService {
         Ok(())
     }
 
+    async fn admit_delta_proposal(
+        &self,
+        admission: ProposalAdmission,
+    ) -> Result<ProposalWrite, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        let status_json = serde_json::to_value(&admission.proposal.status)
+            .map_err(|e| format!("Failed to serialize status: {e}"))?;
+        let (status_kind, status_timestamp) = derive_status_columns(&admission.proposal.status)?;
+        let request_bytes = i64::try_from(admission.request_bytes)
+            .map_err(|_| "request size does not fit the column".to_string())?;
+
+        conn.transaction::<ProposalWrite, diesel::result::Error, _>(|conn| {
+            async move {
+                let proposal = &admission.proposal;
+                lock_account_metadata(conn, &proposal.account_id).await?;
+
+                let exists: bool = diesel::select(diesel::dsl::exists(
+                    delta_proposals::table
+                        .filter(delta_proposals::account_id.eq(&proposal.account_id))
+                        .filter(delta_proposals::commitment.eq(&admission.commitment)),
+                ))
+                .get_result(conn)
+                .await?;
+                if exists {
+                    return Ok(ProposalWrite::AlreadyStored);
+                }
+
+                // The pin, re-read under the account lock candidate
+                // admission, promotion and discard all take, so the two reads
+                // agree and nothing moves the tail until this commits
+                // (`proposal_is_on_tail`).
+                let stored_commitment = states::table
+                    .filter(states::account_id.eq(&proposal.account_id))
+                    .select(states::commitment)
+                    .first::<String>(conn)
+                    .await?;
+                let queue: Vec<crate::storage::QueuedCandidate> = deltas::table
+                    .filter(deltas::account_id.eq(&proposal.account_id))
+                    .filter(deltas::status_kind.eq("candidate"))
+                    .order(deltas::nonce.asc())
+                    .select((
+                        deltas::nonce,
+                        deltas::prev_commitment,
+                        deltas::new_commitment,
+                    ))
+                    .load::<(i64, String, Option<String>)>(conn)
+                    .await?
+                    .into_iter()
+                    .map(|(nonce, prev_commitment, new_commitment)| {
+                        crate::storage::QueuedCandidate {
+                            nonce: nonce as u64,
+                            prev_commitment,
+                            new_commitment,
+                        }
+                    })
+                    .collect();
+                if !crate::storage::proposal_is_on_tail(
+                    &stored_commitment,
+                    &queue,
+                    &proposal.prev_commitment,
+                ) {
+                    return Ok(ProposalWrite::TailMoved);
+                }
+
+                // One statement shape whether or not the nonce is known: an
+                // unknown one admits every nonce.
+                let (lowest_viable, highest_viable) = admission
+                    .viable_nonce
+                    .map_or((i64::MIN, i64::MAX), |viable| {
+                        (viable as i64, viable as i64)
+                    });
+                let viable = delta_proposals::table
+                    .filter(delta_proposals::account_id.eq(&proposal.account_id))
+                    .filter(delta_proposals::prev_commitment.eq(&proposal.prev_commitment))
+                    .filter(delta_proposals::nonce.between(lowest_viable, highest_viable))
+                    .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                        "status->>'status' = 'pending'",
+                    ));
+                let viable_count: i64 = viable.clone().count().get_result(conn).await?;
+                if viable_count as usize >= admission.max_viable_proposals {
+                    return Ok(ProposalWrite::PendingLimit {
+                        limit: admission.max_viable_proposals,
+                    });
+                }
+                let used: i64 = viable
+                    .select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                        "COALESCE(SUM(request_bytes), 0)::BIGINT",
+                    ))
+                    .first(conn)
+                    .await?;
+                let used = u64::try_from(used).unwrap_or(0);
+                if used.saturating_add(admission.request_bytes)
+                    > admission.max_account_request_bytes
+                {
+                    return Ok(ProposalWrite::AccountRequestBytesLimit {
+                        limit: admission.max_account_request_bytes,
+                        used,
+                    });
+                }
+
+                diesel::insert_into(delta_proposals::table)
+                    .values(&NewProposal {
+                        account_id: &proposal.account_id,
+                        commitment: &admission.commitment,
+                        nonce: proposal.nonce as i64,
+                        prev_commitment: &proposal.prev_commitment,
+                        new_commitment: proposal.new_commitment.as_deref(),
+                        delta_payload: &proposal.delta_payload,
+                        ack_sig: Some(proposal.ack_sig.as_str()),
+                        status: status_json,
+                        status_kind,
+                        status_timestamp,
+                        request_bytes,
+                    })
+                    .execute(conn)
+                    .await?;
+                Ok(ProposalWrite::Stored)
+            }
+            .scope_boxed()
+        })
+        .await
+        .map_err(|e| format!("Failed to admit delta proposal: {e}"))
+    }
+
+    async fn viable_request_bytes(
+        &self,
+        account_id: &str,
+        prev_commitment: &str,
+        viable_nonce: Option<u64>,
+    ) -> Result<u64, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        let (lowest_viable, highest_viable) = viable_nonce.map_or((i64::MIN, i64::MAX), |viable| {
+            (viable as i64, viable as i64)
+        });
+        let used: i64 = delta_proposals::table
+            .filter(delta_proposals::account_id.eq(account_id))
+            .filter(delta_proposals::prev_commitment.eq(prev_commitment))
+            .filter(delta_proposals::nonce.between(lowest_viable, highest_viable))
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "status->>'status' = 'pending'",
+            ))
+            .select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "COALESCE(SUM(request_bytes), 0)::BIGINT",
+            ))
+            .first(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to read viable proposal bytes: {e}"))?;
+        Ok(u64::try_from(used).unwrap_or(0))
+    }
+
     async fn pull_delta_proposal(
         &self,
         account_id: &str,
@@ -1418,7 +2026,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<DeltaObject, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1439,7 +2047,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<ProposalRecord>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1460,7 +2068,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<ProposalRecord>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1485,7 +2093,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1513,6 +2121,48 @@ impl StorageBackend for PostgresService {
         Ok(())
     }
 
+    async fn update_delta_proposal_if_status(
+        &self,
+        commitment: &str,
+        proposal: &DeltaObject,
+        expected: &DeltaStatus,
+    ) -> Result<bool, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+
+        let expected_json = serde_json::to_value(expected)
+            .map_err(|e| format!("Failed to serialize expected status: {e}"))?;
+        let status_json = serde_json::to_value(&proposal.status)
+            .map_err(|e| format!("Failed to serialize status: {e}"))?;
+        let (status_kind, status_timestamp) = derive_status_columns(&proposal.status)?;
+
+        // One statement, so the status comparison and the write are atomic:
+        // a concurrent signing that committed first changed the status and
+        // this update matches no row.
+        let updated = diesel::update(delta_proposals::table)
+            .filter(delta_proposals::account_id.eq(&proposal.account_id))
+            .filter(delta_proposals::commitment.eq(commitment))
+            .filter(delta_proposals::status.eq(&expected_json))
+            .set((
+                delta_proposals::nonce.eq(proposal.nonce as i64),
+                delta_proposals::prev_commitment.eq(&proposal.prev_commitment),
+                delta_proposals::new_commitment.eq(&proposal.new_commitment),
+                delta_proposals::delta_payload.eq(&proposal.delta_payload),
+                delta_proposals::ack_sig.eq(Some(&proposal.ack_sig)),
+                delta_proposals::status.eq(&status_json),
+                delta_proposals::status_kind.eq(status_kind),
+                delta_proposals::status_timestamp.eq(status_timestamp),
+            ))
+            .execute(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to update delta proposal: {e}"))?;
+
+        Ok(updated == 1)
+    }
+
     async fn delete_delta_proposal(
         &self,
         account_id: &str,
@@ -1520,7 +2170,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1537,7 +2187,7 @@ impl StorageBackend for PostgresService {
     async fn delete_delta(&self, account_id: &str, nonce: u64) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1555,17 +2205,19 @@ impl StorageBackend for PostgresService {
         &self,
         account_id: &str,
         nonce: u64,
+        new_commitment: &str,
         now: &str,
     ) -> Result<AbandonIntent, String> {
         use diesel::OptionalExtension;
 
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
         let account_id = account_id.to_string();
+        let new_commitment = new_commitment.to_string();
         let now = now.to_string();
 
         // Row-locked read + conditional in-place JSONB update: the intent
@@ -1575,10 +2227,17 @@ impl StorageBackend for PostgresService {
         // discarded delta is left untouched.
         conn.transaction::<AbandonIntent, diesel::result::Error, _>(|conn| {
             async move {
+                lock_account_metadata(conn, &account_id).await?;
+                if let Some(proposal_id) =
+                    execution::candidate_owner(conn, &account_id, nonce).await?
+                {
+                    return Ok(AbandonIntent::OwnedByExecution { proposal_id });
+                }
                 let existing: Option<Option<String>> = deltas::table
                     .filter(deltas::account_id.eq(&account_id))
                     .filter(deltas::nonce.eq(nonce as i64))
                     .filter(deltas::status_kind.eq("candidate"))
+                    .filter(deltas::new_commitment.eq(&new_commitment))
                     .select(diesel::dsl::sql::<
                         diesel::sql_types::Nullable<diesel::sql_types::Text>,
                     >("status->>'abandon_requested_at'"))
@@ -1597,6 +2256,7 @@ impl StorageBackend for PostgresService {
                             .filter(deltas::account_id.eq(&account_id))
                             .filter(deltas::nonce.eq(nonce as i64))
                             .filter(deltas::status_kind.eq("candidate"))
+                            .filter(deltas::new_commitment.eq(&new_commitment))
                             .set(
                                 deltas::status.eq(diesel::dsl::sql::<diesel::sql_types::Jsonb>(
                                     "jsonb_set(status, '{abandon_requested_at}', to_jsonb(",
@@ -1624,7 +2284,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1652,10 +2312,11 @@ impl StorageBackend for PostgresService {
         _metadata: &dyn MetadataStore,
         delta: &DeltaObject,
         now: &str,
+        policy: crate::storage::CandidatePolicy,
     ) -> Result<CandidateSubmission, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1673,33 +2334,83 @@ impl StorageBackend for PostgresService {
 
         conn.transaction::<CandidateSubmission, diesel::result::Error, _>(|conn| {
             async move {
-                lock_account_metadata(conn, &delta.account_id).await?;
+                // The account lock, reading the lifecycle columns it guards:
+                // set_pause and set_released_if_state write this row, so a
+                // pause or release either commits before this read (and
+                // refuses the submission) or waits for it to commit.
+                let (paused_at, paused_reason, released_at) = account_metadata::table
+                    .filter(account_metadata::account_id.eq(&delta.account_id))
+                    .select((
+                        account_metadata::paused_at,
+                        account_metadata::paused_reason,
+                        account_metadata::released_at,
+                    ))
+                    .for_update()
+                    .first::<(Option<DateTime<Utc>>, Option<String>, Option<DateTime<Utc>>)>(conn)
+                    .await?;
+                if let Some(refused) = CandidateSubmission::refused_while_inactive(
+                    released_at,
+                    paused_at,
+                    paused_reason,
+                ) {
+                    return Ok(refused);
+                }
 
                 let current_commitment = states::table
                     .filter(states::account_id.eq(&delta.account_id))
                     .select(states::commitment)
                     .first::<String>(conn)
                     .await?;
-                if current_commitment != delta.prev_commitment {
-                    return Ok(CandidateSubmission::CommitmentMismatch {
-                        expected: current_commitment,
-                    });
+
+                if let Some(proposal_id) =
+                    execution::reserving_proposal(conn, &delta.account_id).await?
+                {
+                    return Ok(CandidateSubmission::ExecutionReserved { proposal_id });
                 }
 
                 // Race-proof twin of the service-layer admission gate:
                 // two submissions that both passed the pre-commit scan
                 // serialize on the account lock, and the loser sees the
-                // winner's candidate here.
-                let pending: bool = diesel::select(diesel::dsl::exists(
-                    deltas::table
-                        .filter(deltas::account_id.eq(&delta.account_id))
-                        .filter(deltas::status_kind.eq("candidate")),
-                ))
-                .get_result(conn)
-                .await?;
-                if pending {
-                    return Ok(CandidateSubmission::Conflict);
+                // winner's candidate in the queue read here. The depth,
+                // chain, and tail rules (issue #17) are evaluated on the
+                // committed queue, in nonce order.
+                let queue: Vec<crate::storage::QueuedCandidate> = deltas::table
+                    .filter(deltas::account_id.eq(&delta.account_id))
+                    .filter(deltas::status_kind.eq("candidate"))
+                    .order(deltas::nonce.asc())
+                    .select((
+                        deltas::nonce,
+                        deltas::prev_commitment,
+                        deltas::new_commitment,
+                    ))
+                    .load::<(i64, String, Option<String>)>(conn)
+                    .await?
+                    .into_iter()
+                    .map(|(nonce, prev_commitment, new_commitment)| {
+                        crate::storage::QueuedCandidate {
+                            nonce: nonce as u64,
+                            prev_commitment,
+                            new_commitment,
+                        }
+                    })
+                    .collect();
+                if let Some(refused) = crate::storage::gate_candidate_submission(
+                    &current_commitment,
+                    &queue,
+                    &delta,
+                    policy.max_pending_candidates,
+                ) {
+                    return Ok(refused);
                 }
+
+                // The superseded row is the only record of its transaction:
+                // archive it first so the reconcile pass can still promote
+                // it if that transaction lands after all.
+                let archived = if policy.archive_superseded {
+                    archive_parked_delta(conn, &delta.account_id, delta.nonce, updated_at).await?
+                } else {
+                    0
+                };
 
                 // A retained row (issue #345) or client-abandoned
                 // discard (issue #319) at this nonce is a best-effort
@@ -1725,6 +2436,7 @@ impl StorageBackend for PostgresService {
                         event = "reconcile_superseded",
                         account_id = %crate::account_address::display(&delta.account_id),
                         nonce = delta.nonce,
+                        archived = archived > 0,
                         "Recoverable row superseded by a new candidate at its nonce"
                     );
                 }
@@ -1777,7 +2489,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<PromoteWrite, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1805,6 +2517,10 @@ impl StorageBackend for PostgresService {
             .transpose()
             .map_err(|e| format!("Failed to serialize auth: {e}"))?;
         let fence = fence.ok_or_else(|| unfenced_write_error("promote_candidate"))?;
+        let metadata_json = delta
+            .metadata
+            .as_ref()
+            .map(crate::delta_summary::metadata_to_value);
 
         let result = conn
             .transaction::<PromoteWrite, diesel::result::Error, _>(|conn| {
@@ -1823,48 +2539,80 @@ impl StorageBackend for PostgresService {
                     // read and this write, and a union gate would stamp
                     // the client's fresh candidate canonical with the
                     // old delta's commitment. The exact gate turns a
-                    // superseded promotion into a no-op instead.
-                    let source_gate: Box<
-                        dyn diesel::BoxableExpression<
-                                deltas::table,
-                                diesel::pg::Pg,
-                                SqlType = diesel::sql_types::Bool,
-                            >,
-                    > = match source {
-                        PromotableKind::Candidate => Box::new(deltas::status_kind.eq("candidate")),
-                        PromotableKind::Retained => Box::new(deltas::status_kind.eq("retained")),
-                        PromotableKind::ClientAbandoned => Box::new(
-                            deltas::status_kind
-                                .eq("discarded")
-                                .and(client_abandoned_reason()),
-                        ),
+                    // superseded promotion into a no-op instead. An
+                    // archived row is written back instead of flipped.
+                    let written = match source {
+                        PromotableKind::Candidate => {
+                            flip_to_canonical(
+                                conn,
+                                &delta,
+                                deltas::status_kind.eq("candidate"),
+                                &status_json,
+                                status_kind,
+                                status_timestamp,
+                            )
+                            .await?
+                        }
+                        PromotableKind::Retained => {
+                            flip_to_canonical(
+                                conn,
+                                &delta,
+                                deltas::status_kind.eq("retained"),
+                                &status_json,
+                                status_kind,
+                                status_timestamp,
+                            )
+                            .await?
+                        }
+                        PromotableKind::ClientAbandoned => {
+                            flip_to_canonical(
+                                conn,
+                                &delta,
+                                deltas::status_kind
+                                    .eq("discarded")
+                                    .and(client_abandoned_reason()),
+                                &status_json,
+                                status_kind,
+                                status_timestamp,
+                            )
+                            .await?
+                        }
+                        PromotableKind::Superseded => {
+                            restore_superseded(
+                                conn,
+                                &delta,
+                                &status_json,
+                                status_kind,
+                                status_timestamp,
+                                metadata_json.as_ref(),
+                                metadata_updated_at,
+                            )
+                            .await?
+                        }
                     };
-                    let flipped = diesel::update(deltas::table)
-                        .filter(deltas::account_id.eq(&delta.account_id))
-                        .filter(deltas::nonce.eq(delta.nonce as i64))
-                        .filter(source_gate)
-                        .set((
-                            deltas::status.eq(&status_json),
-                            deltas::status_kind.eq(status_kind),
-                            deltas::status_timestamp.eq(status_timestamp),
-                            deltas::new_commitment.eq(&delta.new_commitment),
-                        ))
-                        .execute(conn)
-                        .await?;
-                    if flipped == 0 {
+                    if !written {
                         return Ok(PromoteWrite::NotCandidate);
                     }
 
                     // The base gate lives in the UPDATE predicate itself, not
                     // a prior read: `submit_state` writers take no account
                     // lock, so only the row-level write lock makes the
-                    // comparison race-proof. Zero rows means the state moved
-                    // (or vanished) since this pass read it — the delta flip
-                    // above must not survive that, hence the explicit
-                    // rollback mapped to `StaleBase` below.
+                    // comparison race-proof. A state already at this
+                    // promotion's target (a `/configure` re-onboarding to the
+                    // chain's state before promotion) is a resumed promotion,
+                    // as on the filesystem backend: refusing it would leave a
+                    // candidate no pass can ever promote, and an execution
+                    // owning it reserved for good. Zero rows means the state
+                    // moved elsewhere (or vanished) since this pass read it,
+                    // and the delta flip above must not survive that, hence
+                    // the explicit rollback mapped to `StaleBase` below.
                     let advanced = diesel::update(states::table)
                         .filter(states::account_id.eq(&state.account_id))
-                        .filter(states::commitment.eq(&delta.prev_commitment))
+                        .filter(
+                            states::commitment
+                                .eq(&delta.prev_commitment)
+                                .or(states::commitment.eq(&state.commitment)),
+                        )
                         .set((
                             states::state_json.eq(&state.state_json),
                             states::commitment.eq(&state.commitment),
@@ -1888,9 +2636,17 @@ impl StorageBackend for PostgresService {
                             .await?;
                     }
 
+                    let settled_execution = execution::commit_promoted_execution(
+                        conn,
+                        &state.account_id,
+                        delta.nonce,
+                        &state.commitment,
+                        metadata_updated_at,
+                    )
+                    .await?;
                     clear_pending_flag_if_none(conn, &state.account_id, metadata_updated_at)
                         .await?;
-                    Ok(PromoteWrite::Applied)
+                    Ok(PromoteWrite::Applied { settled_execution })
                 }
                 .scope_boxed()
             })
@@ -1914,7 +2670,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<CanonicalWrite, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1931,6 +2687,11 @@ impl StorageBackend for PostgresService {
                 lock_account_metadata(conn, &account_id).await?;
                 if !lease_fence_is_current(conn, &fence).await? {
                     return Ok(CanonicalWrite::StaleLease);
+                }
+                if kind == DeltaStatusKind::Candidate
+                    && execution::execution_owns_candidate(conn, &account_id, nonce).await?
+                {
+                    return Ok(CanonicalWrite::ProtectedByExecution);
                 }
 
                 let deleted = diesel::delete(deltas::table)
@@ -1961,7 +2722,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<CanonicalWrite, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -1978,6 +2739,11 @@ impl StorageBackend for PostgresService {
                 lock_account_metadata(conn, &account_id).await?;
                 if !lease_fence_is_current(conn, &fence).await? {
                     return Ok(CanonicalWrite::StaleLease);
+                }
+                if status_kind != "candidate"
+                    && execution::execution_owns_candidate(conn, &account_id, nonce).await?
+                {
+                    return Ok(CanonicalWrite::ProtectedByExecution);
                 }
 
                 // Row-locked read of the stored abandon request: the new
@@ -2043,6 +2809,95 @@ impl StorageBackend for PostgresService {
         .map_err(|e| format!("Failed to update candidate status: {e}"))
     }
 
+    async fn create_execution_reservation(
+        &self,
+        reservation: crate::storage::NewExecutionReservation,
+    ) -> Result<crate::storage::ReservationWrite, String> {
+        self.create_execution_reservation_tx(reservation).await
+    }
+
+    async fn renew_execution_reservation(
+        &self,
+        account_id: &str,
+        fence: &LeaseFence,
+        lease_expires_at: DateTime<Utc>,
+        phase: crate::storage::ExecutionPhase,
+    ) -> Result<crate::storage::ReservationUpdate, String> {
+        self.renew_execution_reservation_tx(account_id, fence, lease_expires_at, phase)
+            .await
+    }
+
+    async fn claim_execution_reservation(
+        &self,
+        account_id: &str,
+        expected: &LeaseFence,
+        claimant: &LeaseFence,
+        lease_expires_at: DateTime<Utc>,
+    ) -> Result<crate::storage::ClaimWrite, String> {
+        self.claim_execution_reservation_tx(account_id, expected, claimant, lease_expires_at)
+            .await
+    }
+
+    async fn load_active_execution(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<crate::storage::ExecutionRecord>, String> {
+        self.load_active_execution_tx(account_id).await
+    }
+
+    async fn load_latest_execution(
+        &self,
+        account_id: &str,
+        proposal_id: &str,
+    ) -> Result<Option<crate::storage::ExecutionRecord>, String> {
+        self.load_latest_execution_tx(account_id, proposal_id).await
+    }
+
+    async fn admit_execution_candidate(
+        &self,
+        _metadata: &dyn MetadataStore,
+        admission: crate::storage::CandidateAdmission,
+    ) -> Result<crate::storage::AdmissionWrite, String> {
+        self.admit_execution_candidate_tx(admission).await
+    }
+
+    async fn resolve_execution(
+        &self,
+        _metadata: &dyn MetadataStore,
+        resolution: crate::storage::ExecutionResolution,
+    ) -> Result<crate::storage::ResolveWrite, String> {
+        self.resolve_execution_tx(resolution, true).await
+    }
+
+    async fn fail_execution(
+        &self,
+        resolution: crate::storage::ExecutionResolution,
+    ) -> Result<crate::storage::ResolveWrite, String> {
+        self.resolve_execution_tx(resolution, false).await
+    }
+
+    async fn settle_promoted_execution(
+        &self,
+        account_id: &str,
+        fence: &crate::storage::LeaseFence,
+        now: DateTime<Utc>,
+    ) -> Result<crate::storage::SettleWrite, String> {
+        self.settle_promoted_execution_tx(account_id, fence, now)
+            .await
+    }
+
+    async fn list_active_executions(&self) -> Result<Vec<crate::storage::ExecutionRecord>, String> {
+        self.list_active_executions_tx().await
+    }
+
+    async fn prune_execution_records(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<usize, String> {
+        self.prune_execution_records_tx(cutoff, limit).await
+    }
+
     // ----------------------------------------------------------------------
     // Dashboard read APIs (feature `005-operator-dashboard-metrics`).
     //
@@ -2059,7 +2914,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<DeltaObject>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -2092,7 +2947,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<DeltaObject>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -2124,7 +2979,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<ProposalRecord>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -2177,7 +3032,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<GlobalDeltaRow>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -2240,7 +3095,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Vec<ProposalRecord>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -2297,7 +3152,7 @@ impl StorageBackend for PostgresService {
     async fn count_deltas_by_status(&self) -> Result<DeltaStatusCounts, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -2338,7 +3193,7 @@ impl StorageBackend for PostgresService {
     async fn count_in_flight_proposals(&self) -> Result<u64, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -2357,7 +3212,7 @@ impl StorageBackend for PostgresService {
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -2384,6 +3239,85 @@ impl StorageBackend for PostgresService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_with(signers: &[&str]) -> DeltaStatus {
+        DeltaStatus::Pending {
+            timestamp: "2026-10-19T00:00:00Z".to_string(),
+            proposer_id: "0xproposer".to_string(),
+            cosigner_sigs: signers
+                .iter()
+                .map(|signer| crate::delta_object::CosignerSignature {
+                    signature: crate::delta_object::ProposalSignature::Falcon {
+                        signature: format!("0xsig-{signer}"),
+                    },
+                    timestamp: "2026-10-19T00:00:00Z".to_string(),
+                    signer_id: signer.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    fn proposal_with(account_id: &str, status: DeltaStatus) -> DeltaObject {
+        DeltaObject {
+            account_id: account_id.to_string(),
+            nonce: 1,
+            prev_commitment: "0xprev".to_string(),
+            new_commitment: None,
+            delta_payload: serde_json::json!({"tx_summary": {}, "signatures": []}),
+            ack_sig: String::new(),
+            ack_pubkey: String::new(),
+            ack_scheme: String::new(),
+            status,
+            metadata: None,
+        }
+    }
+
+    /// Two signings commit concurrently from the same read: exactly one
+    /// write lands and the other is refused, so neither silently replaces
+    /// the approval the other added.
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn update_delta_proposal_if_status_admits_one_write_per_read() {
+        let url = crate::testing::pg::test_database_url().await;
+        let storage = PostgresService::new(&url, 4).await.expect("storage");
+        let account_id = format!("0xcas{}", Utc::now().timestamp_micros());
+        let commitment = "0xcas";
+        storage
+            .submit_delta_proposal(
+                commitment,
+                &proposal_with(&account_id, pending_with(&["0xc1"])),
+            )
+            .await
+            .expect("submit");
+        let read = pending_with(&["0xc1"]);
+
+        let with_c2 = proposal_with(&account_id, pending_with(&["0xc1", "0xc2"]));
+        let with_c4 = proposal_with(&account_id, pending_with(&["0xc1", "0xc4"]));
+        let (c2, c4) = tokio::join!(
+            storage.update_delta_proposal_if_status(commitment, &with_c2, &read),
+            storage.update_delta_proposal_if_status(commitment, &with_c4, &read),
+        );
+        let (c2, c4) = (c2.expect("c2 write"), c4.expect("c4 write"));
+        assert!(
+            c2 ^ c4,
+            "exactly one write from the same read commits: {c2} {c4}"
+        );
+
+        let stored = storage
+            .pull_delta_proposal(&account_id, commitment)
+            .await
+            .expect("pull")
+            .status;
+        let winner = if c2 { &with_c2 } else { &with_c4 };
+        assert_eq!(stored, winner.status);
+        assert!(
+            !storage
+                .update_delta_proposal_if_status(commitment, &with_c2, &read)
+                .await
+                .expect("stale write"),
+            "a write from a stale read is refused"
+        );
+    }
 
     #[test]
     fn postgres_timestamp_precision_truncates_sub_microseconds() {
@@ -2941,7 +3875,11 @@ mod tests {
         let url = crate::testing::pg::test_database_url().await;
         let service = PostgresService::new(&url, 4).await.expect("storage");
         let account_id = format!("0xack{}", chrono::Utc::now().timestamp_micros());
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -3032,6 +3970,164 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn replace_state_writes_only_over_the_expected_commitment() {
+        let url = crate::testing::pg::test_database_url().await;
+        let service = PostgresService::new(&url, 4).await.expect("storage");
+        let account_id = format!("0xreplace{}", chrono::Utc::now().timestamp_micros());
+
+        let mut state = create_test_state(&account_id);
+        state.nonce = Some(2);
+        service.submit_state(&state).await.expect("submit");
+
+        let mut older = state.clone();
+        older.commitment = "0xolder".to_string();
+        older.nonce = Some(1);
+        assert_eq!(
+            service.replace_state(&older, "0xstale").await.unwrap(),
+            StateReplace::StateMoved {
+                current: "0x789".to_string()
+            }
+        );
+        assert_eq!(
+            service.pull_state_head(&account_id).await.unwrap(),
+            head("0x789", Some(2)),
+            "a refused replace writes nothing"
+        );
+
+        assert_eq!(
+            service.replace_state(&older, "0x789").await.unwrap(),
+            StateReplace::Replaced
+        );
+        assert_eq!(
+            service.pull_state_head(&account_id).await.unwrap(),
+            head("0xolder", Some(1))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn canonical_post_states_are_matched_in_sql_for_canonical_deltas_only() {
+        use crate::delta_object::DeltaStatus;
+        let url = crate::testing::pg::test_database_url().await;
+        let service = PostgresService::new(&url, 4).await.expect("storage");
+        let account_id = format!("0xownhist{}", chrono::Utc::now().timestamp_micros());
+        let other = format!("{account_id}-other");
+        for nonce in 1..=3 {
+            let mut delta = create_test_delta(&account_id, nonce);
+            delta.new_commitment = Some(format!("0xpost{nonce}"));
+            service.submit_delta(&delta).await.expect("canonical delta");
+        }
+        let mut candidate = create_test_delta(&account_id, 4);
+        candidate.new_commitment = Some("0xpost4".to_string());
+        candidate.status = DeltaStatus::candidate("2024-11-14T12:00:00Z".to_string());
+        service.submit_delta(&candidate).await.expect("candidate");
+
+        let found = service
+            .filter_canonical_post_states(&[
+                (account_id.as_str(), "0xpost1"),
+                (account_id.as_str(), "0xpost3"),
+                (account_id.as_str(), "0xpost4"),
+                (account_id.as_str(), "0xunknown"),
+                // Another account's commitment never matches this one's.
+                (other.as_str(), "0xpost2"),
+            ])
+            .await
+            .expect("lookup");
+        let mut found: Vec<(String, String)> = found.into_iter().collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                (account_id.clone(), "0xpost1".to_string()),
+                (account_id.clone(), "0xpost3".to_string()),
+            ]
+        );
+        assert!(
+            service
+                .filter_canonical_post_states(&[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn candidate_post_states_are_matched_in_sql_for_candidates_only() {
+        use crate::delta_object::DeltaStatus;
+        let url = crate::testing::pg::test_database_url().await;
+        let service = PostgresService::new(&url, 4).await.expect("storage");
+        let account_id = format!("0xcandpost{}", chrono::Utc::now().timestamp_micros());
+        let other = format!("{account_id}-other");
+        let mut canonical = create_test_delta(&account_id, 1);
+        canonical.new_commitment = Some("0xpost1".to_string());
+        service.submit_delta(&canonical).await.expect("canonical");
+        for nonce in 2..=3 {
+            let mut candidate = create_test_delta(&account_id, nonce);
+            candidate.new_commitment = Some(format!("0xpost{nonce}"));
+            candidate.status = DeltaStatus::candidate("2024-11-14T12:00:00Z".to_string());
+            service.submit_delta(&candidate).await.expect("candidate");
+        }
+
+        let found = service
+            .filter_candidate_post_states(&[
+                (account_id.as_str(), "0xpost1"),
+                (account_id.as_str(), "0xpost3"),
+                (account_id.as_str(), "0xunknown"),
+                (other.as_str(), "0xpost2"),
+            ])
+            .await
+            .expect("lookup");
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            vec![(account_id.clone(), "0xpost3".to_string())],
+            "candidates only, of the account asked about"
+        );
+        assert!(
+            service
+                .filter_candidate_post_states(&[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn state_commitments_are_batch_read_across_chunks_and_missing_rows_omitted() {
+        // Block watch (issue #585) reads the stored commitment of every
+        // guarded account a block updated, in chunks of 1,000 ids.
+        let url = crate::testing::pg::test_database_url().await;
+        let service = PostgresService::new(&url, 4).await.expect("storage");
+        let prefix = format!("0xbatch{}", chrono::Utc::now().timestamp_micros());
+        let id = |n: usize| format!("{prefix}-{n:05}");
+        let stored = [0, 999, 1_000, 1_500];
+        for n in stored {
+            let mut state = create_test_state(&id(n));
+            state.commitment = format!("0xc{n}");
+            service.submit_state(&state).await.expect("submit");
+        }
+        let ids: Vec<String> = (0..1_501).map(id).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let commitments = service
+            .pull_state_commitments_batch(&refs)
+            .await
+            .expect("batch read");
+        assert_eq!(commitments.len(), stored.len(), "missing rows are omitted");
+        for n in stored {
+            assert_eq!(commitments[&id(n)], format!("0xc{n}"));
+        }
+        assert!(
+            service
+                .pull_state_commitments_batch(&[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
     async fn state_nonce_is_stored_and_backfilled_only_at_its_own_commitment() {
         let url = crate::testing::pg::test_database_url().await;
         let service = PostgresService::new(&url, 4).await.expect("storage");
@@ -3098,6 +4194,12 @@ mod tests {
 
         // A missing account: the head read is not-found, the backfill a no-op.
         let missing = format!("{account_id}missing");
+        let heads = service
+            .pull_state_heads_batch(&[account_id.as_str(), missing.as_str()])
+            .await
+            .unwrap();
+        assert_eq!(heads.len(), 1, "missing accounts are absent from the batch");
+        assert_eq!(heads[&account_id], head("0xlegacy", Some(7)));
         let err = service.pull_state_head(&missing).await.unwrap_err();
         assert!(crate::storage::is_storage_not_found(&err), "got {err}");
         assert!(
@@ -3134,7 +4236,11 @@ mod tests {
              ON CONFLICT (account_id) DO UPDATE SET \
              state_json = EXCLUDED.state_json, commitment = EXCLUDED.commitment, \
              updated_at = EXCLUDED.updated_at";
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query(previous_upsert)
             .bind::<Text, _>(&account_id)
             .bind::<Text, _>("0xc2")
@@ -3204,7 +4310,11 @@ mod tests {
         let account_id = format!("0xpromotenonce{stamp}");
         let now = chrono::Utc::now().to_rfc3339();
 
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -3259,7 +4369,12 @@ mod tests {
             )
             .await
             .expect("promotion resolves");
-        assert_eq!(outcome, PromoteWrite::Applied);
+        assert_eq!(
+            outcome,
+            PromoteWrite::Applied {
+                settled_execution: false
+            }
+        );
         assert_eq!(
             service.pull_state_head(&account_id).await.unwrap(),
             head("0xpromoted", Some(4))
@@ -3280,7 +4395,11 @@ mod tests {
         let account_id = format!("0xhist{stamp}");
         let now = chrono::Utc::now().to_rfc3339();
 
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -3339,7 +4458,11 @@ mod tests {
 
         // Suite hygiene: the database is shared across tests in this
         // run, so remove this test's rows once assertions pass.
-        let mut conn = service.pool.get().await.expect("cleanup conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("cleanup conn");
         diesel::sql_query("DELETE FROM deltas WHERE account_id = $1")
             .bind::<Text, _>(&account_id)
             .execute(&mut conn)
@@ -3366,7 +4489,11 @@ mod tests {
         let now_at = chrono::Utc::now();
         let now = now_at.to_rfc3339();
 
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -3423,10 +4550,14 @@ mod tests {
             .pull_recent_candidate_deltas(now_at - chrono::TimeDelta::seconds(30), None, 1)
             .await
             .expect("first recent page");
+        assert_eq!(first_page.len(), 1, "the limit is applied in the store");
+        // The feed spans every account in the shared test database, so the
+        // cursor is anchored at this account's first candidate rather than
+        // at whichever row the global first page returned.
         let cursor = crate::storage::RecentCandidateCursor {
             last_status_timestamp: now_at,
             last_account_id: account_id.clone(),
-            last_nonce: first_page[0].nonce,
+            last_nonce: 2,
         };
         let second_page = service
             .pull_recent_candidate_deltas(now_at - chrono::TimeDelta::seconds(30), Some(&cursor), 1)
@@ -3462,7 +4593,7 @@ mod tests {
         let measurement_result: Result<_, String> = async {
             let mut conn = service
                 .pool
-                .get()
+                .get_timed(crate::metrics::labels::PoolKind::Storage)
                 .await
                 .map_err(|error| error.to_string())?;
             diesel::sql_query(
@@ -3532,7 +4663,7 @@ mod tests {
         let cleanup_result: Result<(), String> = async {
             let mut conn = service
                 .pool
-                .get()
+                .get_timed(crate::metrics::labels::PoolKind::Storage)
                 .await
                 .map_err(|error| error.to_string())?;
             diesel::sql_query("DELETE FROM deltas WHERE account_id = $1")
@@ -3599,7 +4730,11 @@ mod tests {
         let now_dt = chrono::Utc::now();
         let now = now_dt.to_rfc3339();
 
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -3733,7 +4868,12 @@ mod tests {
             )
             .await
             .expect("retained-source promotion resolves");
-        assert_eq!(promoted, PromoteWrite::Applied);
+        assert_eq!(
+            promoted,
+            PromoteWrite::Applied {
+                settled_execution: false
+            }
+        );
         assert!(
             service
                 .pull_delta(&account_id, 10)
@@ -3794,7 +4934,12 @@ mod tests {
         resubmission.prev_commitment = "0xreconciled".to_string();
         resubmission.status = DeltaStatus::candidate(now.clone());
         let superseded = service
-            .submit_candidate(&metadata_store, &resubmission, &now)
+            .submit_candidate(
+                &metadata_store,
+                &resubmission,
+                &now,
+                crate::storage::CandidatePolicy::new(4, true),
+            )
             .await
             .expect("resubmission resolves");
         assert_eq!(superseded, CandidateSubmission::Submitted);
@@ -3820,7 +4965,16 @@ mod tests {
         // Retained-over-intent refusal: once an abandon intent is
         // recorded, the retained flip must refuse rather than wipe it.
         let intent = service
-            .request_candidate_abandon(&account_id, 11, &now)
+            .request_candidate_abandon(&account_id, 11, "0xother", &now)
+            .await
+            .expect("intent resolves");
+        assert_eq!(
+            intent,
+            AbandonIntent::NotCandidate,
+            "a candidate with another commitment is never marked"
+        );
+        let intent = service
+            .request_candidate_abandon(&account_id, 11, "0x456", &now)
             .await
             .expect("intent resolves");
         assert_eq!(intent, AbandonIntent::Recorded);
@@ -3845,7 +4999,11 @@ mod tests {
         );
 
         // Best-effort cleanup.
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         let _ = diesel::sql_query("DELETE FROM deltas WHERE account_id = $1")
             .bind::<Text, _>(&account_id)
             .execute(&mut conn)
@@ -3862,6 +5020,593 @@ mod tests {
             .bind::<Text, _>(&lease_name)
             .execute(&mut conn)
             .await;
+    }
+
+    /// A resubmission at a parked row's nonce archives that row instead of
+    /// deleting it, and the archived delta can be written back as the
+    /// canonical row once its transaction is found to have landed: only
+    /// while the row now at its nonce is parked, never over a live
+    /// candidate. The row it replaces is archived in turn, and expired
+    /// archived rows are pruned.
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn superseded_delta_is_archived_and_restored_when_it_lands_late() {
+        use crate::coordination::LeaderElector;
+        use crate::coordination::postgres::PgLeaseElector;
+        use crate::delta_object::{DeltaStatus, RetainReason};
+        use crate::storage::{CandidatePolicy, CandidatePromotion};
+        use diesel::sql_types::Text;
+        use std::time::Duration;
+
+        let url = crate::testing::pg::test_database_url().await;
+        let service = PostgresService::new(&url, 4).await.expect("storage");
+        let metadata_store = crate::metadata::postgres::PostgresMetadataStore::new(&url, 2)
+            .await
+            .expect("metadata store");
+        let stamp = chrono::Utc::now().timestamp_micros();
+        let account_id = format!("0xsupersede{stamp}");
+        let lease_name = format!("supersede-fence-{stamp}");
+        let now_dt = chrono::Utc::now();
+        let now = now_dt.to_rfc3339();
+        let cutoff = now_dt - chrono::Duration::days(1);
+
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
+        diesel::sql_query(
+            "INSERT INTO account_metadata \
+             (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
+             VALUES ($1, '{}'::jsonb, '{}'::jsonb, now(), now(), false)",
+        )
+        .bind::<Text, _>(&account_id)
+        .execute(&mut conn)
+        .await
+        .expect("insert metadata row");
+        drop(conn);
+
+        let base = create_test_state(&account_id);
+        let base_commitment = base.commitment.clone();
+        service.submit_state(&base).await.expect("base state");
+
+        // A: the client abandoned it, but its transaction is still in flight.
+        let mut abandoned = create_test_delta(&account_id, 1);
+        abandoned.prev_commitment = base_commitment.clone();
+        abandoned.new_commitment = Some("0xa1".to_string());
+        abandoned.delta_payload = serde_json::json!({"intent": "A"});
+        abandoned.status = DeltaStatus::discarded_client_abandoned(now.clone());
+        service
+            .submit_delta(&abandoned)
+            .await
+            .expect("abandoned row");
+
+        // B: the resubmission at the same nonce archives A.
+        let mut resubmission = create_test_delta(&account_id, 1);
+        resubmission.prev_commitment = base_commitment.clone();
+        resubmission.new_commitment = Some("0xb1".to_string());
+        resubmission.delta_payload = serde_json::json!({"intent": "B"});
+        resubmission.status = DeltaStatus::candidate(now.clone());
+        assert_eq!(
+            service
+                .submit_candidate(
+                    &metadata_store,
+                    &resubmission,
+                    &now,
+                    CandidatePolicy::new(1, true),
+                )
+                .await
+                .expect("resubmission resolves"),
+            CandidateSubmission::Submitted
+        );
+        let archived = service
+            .pull_superseded_deltas(&account_id, cutoff)
+            .await
+            .expect("archive read");
+        assert_eq!(
+            archived.len(),
+            1,
+            "the superseded row is archived, not deleted"
+        );
+        assert_eq!(archived[0].delta.new_commitment.as_deref(), Some("0xa1"));
+        assert_eq!(
+            archived[0].delta.delta_payload,
+            serde_json::json!({"intent": "A"})
+        );
+        assert!(archived[0].delta.status.is_client_abandoned());
+        assert_eq!(
+            service
+                .pull_superseded_deltas(&account_id, crate::storage::EVERY_ARCHIVED_DELTA)
+                .await
+                .expect("archive read with no cutoff")
+                .len(),
+            1,
+            "the abandon service reads the whole archive"
+        );
+        assert!(
+            service
+                .list_accounts_with_recoverable_deltas(now_dt + chrono::Duration::days(1))
+                .await
+                .expect("account scan")
+                .contains(&account_id),
+            "an account with archived rows is visited by the reconcile pass"
+        );
+
+        let elector = PgLeaseElector::new(
+            build_postgres_pool_lazy(&url, 2).unwrap(),
+            &lease_name,
+            "holder",
+        );
+        let lease = elector
+            .try_acquire(Duration::from_secs(60))
+            .await
+            .expect("acquire")
+            .expect("holder owns the lease");
+        let fence = LeaseFence {
+            lease_name: lease.name.clone(),
+            holder_id: lease.holder_id.clone(),
+            fence_token: lease.fence_token,
+        };
+
+        // A's transaction landed: the chain is at 0xa1.
+        let mut landed_state = create_test_state(&account_id);
+        landed_state.commitment = "0xa1".to_string();
+        let mut canonical_a = archived[0].delta.clone();
+        canonical_a.status = DeltaStatus::canonical(now.clone());
+        let restore = || CandidatePromotion {
+            state: landed_state.clone(),
+            delta: canonical_a.clone(),
+            new_auth: None,
+            now: now.clone(),
+            fence: Some(fence.clone()),
+            source: PromotableKind::Superseded,
+        };
+
+        assert_eq!(
+            service
+                .promote_candidate(&metadata_store, restore())
+                .await
+                .expect("restore over a candidate resolves"),
+            PromoteWrite::NotCandidate,
+            "an archived row never replaces a live candidate",
+        );
+        assert!(
+            service
+                .pull_delta(&account_id, 1)
+                .await
+                .expect("row readable")
+                .status
+                .is_candidate()
+        );
+
+        // B can never land now; the worker parks it.
+        assert_eq!(
+            service
+                .update_candidate_status(
+                    &account_id,
+                    1,
+                    DeltaStatus::retained(now.clone(), RetainReason::Diverged),
+                    Some(&fence),
+                )
+                .await
+                .expect("park B"),
+            CanonicalWrite::Applied
+        );
+        assert_eq!(
+            service
+                .promote_candidate(&metadata_store, restore())
+                .await
+                .expect("restore resolves"),
+            PromoteWrite::Applied {
+                settled_execution: false
+            }
+        );
+        let row = service
+            .pull_delta(&account_id, 1)
+            .await
+            .expect("row readable");
+        assert!(row.status.is_canonical());
+        assert_eq!(row.new_commitment.as_deref(), Some("0xa1"));
+        assert_eq!(row.delta_payload, serde_json::json!({"intent": "A"}));
+        assert_eq!(
+            service
+                .pull_state(&account_id)
+                .await
+                .expect("state")
+                .commitment,
+            "0xa1",
+            "the stored state caught up with the chain"
+        );
+        let archived = service
+            .pull_superseded_deltas(&account_id, cutoff)
+            .await
+            .expect("archive read");
+        assert_eq!(
+            archived
+                .iter()
+                .map(|archived| archived.delta.new_commitment.clone())
+                .collect::<Vec<_>>(),
+            vec![Some("0xb1".to_string())],
+            "the restored row left the archive and the replaced one entered it"
+        );
+        assert_eq!(
+            service
+                .promote_candidate(&metadata_store, restore())
+                .await
+                .expect("second restore resolves"),
+            PromoteWrite::NotCandidate,
+            "a restored row cannot be restored again",
+        );
+
+        assert_eq!(
+            service
+                .prune_superseded_deltas(&account_id, now_dt + chrono::Duration::minutes(1))
+                .await
+                .expect("prune"),
+            1
+        );
+        assert!(
+            service
+                .pull_superseded_deltas(&account_id, cutoff)
+                .await
+                .expect("archive read")
+                .is_empty()
+        );
+
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
+        for table in ["deltas", "states", "account_metadata"] {
+            let _ = diesel::sql_query(format!("DELETE FROM {table} WHERE account_id = $1"))
+                .bind::<Text, _>(&account_id)
+                .execute(&mut conn)
+                .await;
+        }
+        let _ = diesel::sql_query("DELETE FROM worker_leases WHERE lease_name = $1")
+            .bind::<Text, _>(&lease_name)
+            .execute(&mut conn)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn submit_candidate_refuses_a_paused_or_released_account_under_the_account_lock() {
+        use diesel::sql_types::Text;
+
+        let url = crate::testing::pg::test_database_url().await;
+        let service = std::sync::Arc::new(PostgresService::new(&url, 4).await.expect("storage"));
+        let metadata_store = std::sync::Arc::new(
+            crate::metadata::postgres::PostgresMetadataStore::new(&url, 2)
+                .await
+                .expect("metadata store"),
+        );
+        let stamp = chrono::Utc::now().timestamp_micros();
+        let account_id = format!("0xpaused{stamp}");
+        let now = chrono::Utc::now().to_rfc3339();
+
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
+        diesel::sql_query(
+            "INSERT INTO account_metadata \
+             (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
+             VALUES ($1, '{}'::jsonb, '{}'::jsonb, now(), now(), false)",
+        )
+        .bind::<Text, _>(&account_id)
+        .execute(&mut conn)
+        .await
+        .expect("insert metadata row");
+
+        let initial_state = create_test_state(&account_id);
+        service
+            .submit_state(&initial_state)
+            .await
+            .expect("insert initial state");
+        let mut delta = create_test_delta(&account_id, 1);
+        delta.status = DeltaStatus::candidate(now.clone());
+        delta.prev_commitment = initial_state.commitment.clone();
+        delta.new_commitment = Some("0xc1".to_string());
+
+        // A pause whose transaction holds the row while the submission
+        // starts: the submission waits on the account lock and then sees
+        // the committed pause.
+        diesel::sql_query("BEGIN")
+            .execute(&mut conn)
+            .await
+            .expect("begin");
+        diesel::sql_query(
+            "UPDATE account_metadata SET paused_at = now(), paused_reason = 'compliance' \
+             WHERE account_id = $1",
+        )
+        .bind::<Text, _>(&account_id)
+        .execute(&mut conn)
+        .await
+        .expect("pause");
+        let submission = {
+            let service = service.clone();
+            let metadata_store = metadata_store.clone();
+            let delta = delta.clone();
+            let now = now.clone();
+            tokio::spawn(async move {
+                service
+                    .submit_candidate(
+                        metadata_store.as_ref(),
+                        &delta,
+                        &now,
+                        crate::storage::CandidatePolicy::new(1, true),
+                    )
+                    .await
+                    .expect("submission resolves")
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !submission.is_finished(),
+            "the submission waits for the pause's row lock"
+        );
+        diesel::sql_query("COMMIT")
+            .execute(&mut conn)
+            .await
+            .expect("commit");
+        match submission.await.expect("join") {
+            CandidateSubmission::Paused { paused_reason, .. } => {
+                assert_eq!(paused_reason.as_deref(), Some("compliance"))
+            }
+            other => panic!("expected Paused, got {other:?}"),
+        }
+
+        diesel::sql_query("UPDATE account_metadata SET released_at = now() WHERE account_id = $1")
+            .bind::<Text, _>(&account_id)
+            .execute(&mut conn)
+            .await
+            .expect("release");
+        assert!(
+            matches!(
+                service
+                    .submit_candidate(
+                        metadata_store.as_ref(),
+                        &delta,
+                        &now,
+                        crate::storage::CandidatePolicy::new(1, true)
+                    )
+                    .await
+                    .expect("submission resolves"),
+                CandidateSubmission::Released { .. }
+            ),
+            "released wins over paused"
+        );
+
+        diesel::sql_query(
+            "UPDATE account_metadata SET paused_at = NULL, paused_reason = NULL, \
+             released_at = NULL WHERE account_id = $1",
+        )
+        .bind::<Text, _>(&account_id)
+        .execute(&mut conn)
+        .await
+        .expect("reactivate");
+        assert_eq!(
+            service
+                .submit_candidate(
+                    metadata_store.as_ref(),
+                    &delta,
+                    &now,
+                    crate::storage::CandidatePolicy::new(1, true)
+                )
+                .await
+                .expect("submission resolves"),
+            CandidateSubmission::Submitted
+        );
+    }
+
+    /// Issue #17: the in-transaction admission gate queues chained
+    /// candidates up to the configured depth, in nonce order, refuses a
+    /// submission competing for a claimed base, reports an unknown base
+    /// against the canonical commitment, and serializes two racing
+    /// extensions of the same tail so exactly one commits.
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn submit_candidate_queues_chained_candidates_under_the_account_lock() {
+        use diesel::sql_types::Text;
+
+        let url = crate::testing::pg::test_database_url().await;
+        let service = PostgresService::new(&url, 4).await.expect("storage");
+        let metadata_store = crate::metadata::postgres::PostgresMetadataStore::new(&url, 2)
+            .await
+            .expect("metadata store");
+        let stamp = chrono::Utc::now().timestamp_micros();
+        let account_id = format!("0xqueue{stamp}");
+        let now = chrono::Utc::now().to_rfc3339();
+
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
+        diesel::sql_query(
+            "INSERT INTO account_metadata \
+             (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
+             VALUES ($1, '{}'::jsonb, '{}'::jsonb, now(), now(), false)",
+        )
+        .bind::<Text, _>(&account_id)
+        .execute(&mut conn)
+        .await
+        .expect("insert metadata row");
+        drop(conn);
+
+        let initial_state = create_test_state(&account_id);
+        let base = initial_state.commitment.clone();
+        service
+            .submit_state(&initial_state)
+            .await
+            .expect("insert initial state");
+
+        let chained = |nonce: u64, prev: &str, new: &str| {
+            let mut delta = create_test_delta(&account_id, nonce);
+            delta.status = DeltaStatus::candidate(now.clone());
+            delta.prev_commitment = prev.to_string();
+            delta.new_commitment = Some(new.to_string());
+            delta
+        };
+
+        let submit = |delta: DeltaObject, depth: usize| {
+            let service = &service;
+            let metadata_store = &metadata_store;
+            let now = now.clone();
+            async move {
+                service
+                    .submit_candidate(
+                        metadata_store,
+                        &delta,
+                        &now,
+                        crate::storage::CandidatePolicy::new(depth, true),
+                    )
+                    .await
+                    .expect("submission resolves")
+            }
+        };
+
+        assert_eq!(
+            submit(chained(1, &base, "0xc1"), 2).await,
+            CandidateSubmission::Submitted
+        );
+        assert_eq!(
+            submit(chained(2, &base, "0xother"), 2).await,
+            CandidateSubmission::Conflict,
+            "the canonical base is claimed by nonce 1"
+        );
+        assert_eq!(
+            submit(chained(2, "0xc1", "0xc2"), 2).await,
+            CandidateSubmission::Submitted,
+            "a delta chained from the tail extends the queue"
+        );
+        assert_eq!(
+            submit(chained(3, "0xc2", "0xc3"), 2).await,
+            CandidateSubmission::Conflict,
+            "depth 2 is full"
+        );
+        assert_eq!(
+            submit(chained(2, "0xc2", "0xc3"), 4).await,
+            CandidateSubmission::Conflict,
+            "a chained delta must extend the queue in nonce order"
+        );
+        assert_eq!(
+            submit(chained(3, "0xzzz", "0xc3"), 4).await,
+            CandidateSubmission::CommitmentMismatch {
+                expected: base.clone()
+            },
+            "an unknown base is reported against the canonical commitment"
+        );
+        assert_eq!(
+            submit(chained(3, "0xc2", "0xc3"), 3).await,
+            CandidateSubmission::Submitted
+        );
+
+        // Two racing extensions of the same tail: exactly one commits,
+        // the other sees the winner in the locked queue read.
+        let (left, right) = tokio::join!(
+            submit(chained(4, "0xc3", "0xc4"), 8),
+            submit(chained(5, "0xc3", "0xc5"), 8),
+        );
+        let outcomes = [left, right];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| **o == CandidateSubmission::Submitted)
+                .count(),
+            1,
+            "exactly one tail extension wins: {outcomes:?}"
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| **o == CandidateSubmission::Conflict)
+                .count(),
+            1,
+            "the loser is refused: {outcomes:?}"
+        );
+
+        let queue = service
+            .pull_candidate_deltas(&account_id)
+            .await
+            .expect("queue readable");
+        assert_eq!(queue.len(), 4);
+        assert_eq!(
+            queue.iter().map(|d| d.nonce).take(3).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let tail = queue.last().expect("tail").clone();
+        let tail_post_state = tail.new_commitment.clone().expect("tail post-state");
+
+        // A full queue refuses every base, an unknown one included: depth 1
+        // with a candidate in flight is the historical single-candidate gate.
+        assert_eq!(
+            submit(chained(tail.nonce + 1, "0xzzz", "0xc6"), 4).await,
+            CandidateSubmission::Conflict
+        );
+
+        // The head is parked: the rest of the queue no longer chains from
+        // the stored state, so nothing is admitted behind the orphans — a
+        // delta extending the orphaned tail would be acknowledged and then
+        // orphaned on the next pass.
+        service
+            .update_delta_status(
+                &account_id,
+                1,
+                DeltaStatus::retained(
+                    now.clone(),
+                    crate::delta_object::RetainReason::RetryExhausted,
+                ),
+            )
+            .await
+            .expect("the head is parked");
+        assert_eq!(
+            submit(chained(tail.nonce + 1, &tail_post_state, "0xc6"), 8).await,
+            CandidateSubmission::Conflict,
+            "the orphaned tail admits nothing"
+        );
+        assert_eq!(
+            submit(chained(tail.nonce + 1, &base, "0xc6"), 8).await,
+            CandidateSubmission::Conflict,
+            "the stored base admits nothing until the orphans are swept"
+        );
+        assert_eq!(
+            service
+                .pull_candidate_deltas(&account_id)
+                .await
+                .expect("queue readable")
+                .len(),
+            3
+        );
+        let flag = {
+            let mut conn = service
+                .pool
+                .get_timed(crate::metrics::labels::PoolKind::Storage)
+                .await
+                .expect("conn");
+            account_metadata::table
+                .filter(account_metadata::account_id.eq(&account_id))
+                .select(account_metadata::has_pending_candidate)
+                .first::<bool>(&mut conn)
+                .await
+                .expect("flag read")
+        };
+        assert!(flag, "queued candidates keep the pending flag set");
+
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
+        for table in ["deltas", "states", "account_metadata"] {
+            let _ = diesel::sql_query(format!("DELETE FROM {table} WHERE account_id = $1"))
+                .bind::<Text, _>(&account_id)
+                .execute(&mut conn)
+                .await;
+        }
     }
 
     /// End-to-end proof of the transactional fence: a superseded lease
@@ -3888,7 +5633,11 @@ mod tests {
         let lease_name = format!("canon-fence-{stamp}");
         let now = chrono::Utc::now().to_rfc3339();
 
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -3911,13 +5660,23 @@ mod tests {
         candidate.prev_commitment = initial_commitment.clone();
         candidate.status = DeltaStatus::candidate(now.clone());
         let submitted = service
-            .submit_candidate(&metadata_store, &candidate, &now)
+            .submit_candidate(
+                &metadata_store,
+                &candidate,
+                &now,
+                crate::storage::CandidatePolicy::new(4, true),
+            )
             .await
             .expect("candidate insert + flag set commit together");
         assert_eq!(submitted, CandidateSubmission::Submitted);
 
         let racing_duplicate = service
-            .submit_candidate(&metadata_store, &candidate, &now)
+            .submit_candidate(
+                &metadata_store,
+                &candidate,
+                &now,
+                crate::storage::CandidatePolicy::new(4, true),
+            )
             .await
             .expect("duplicate submission resolves");
         assert_eq!(
@@ -3930,7 +5689,12 @@ mod tests {
         second_nonce.status = DeltaStatus::candidate(now.clone());
         assert_eq!(
             service
-                .submit_candidate(&metadata_store, &second_nonce, &now)
+                .submit_candidate(
+                    &metadata_store,
+                    &second_nonce,
+                    &now,
+                    crate::storage::CandidatePolicy::new(4, true)
+                )
                 .await
                 .expect("second-nonce submission resolves"),
             CandidateSubmission::Conflict,
@@ -4085,7 +5849,12 @@ mod tests {
             .promote_candidate(&metadata_store, promotion.clone())
             .await
             .expect("current owner promotes");
-        assert_eq!(promoted, PromoteWrite::Applied);
+        assert_eq!(
+            promoted,
+            PromoteWrite::Applied {
+                settled_execution: false
+            }
+        );
         assert!(
             service
                 .pull_delta(&account_id, 1)
@@ -4110,7 +5879,12 @@ mod tests {
         stale_state_candidate.status = DeltaStatus::candidate(now.clone());
         assert_eq!(
             service
-                .submit_candidate(&metadata_store, &stale_state_candidate, &now)
+                .submit_candidate(
+                    &metadata_store,
+                    &stale_state_candidate,
+                    &now,
+                    crate::storage::CandidatePolicy::new(4, true)
+                )
                 .await
                 .expect("stale-state submission resolves"),
             CandidateSubmission::CommitmentMismatch {
@@ -4148,7 +5922,11 @@ mod tests {
         assert!(service.pull_delta(&account_id, 1).await.is_ok());
 
         elector_b.release(lease_b).await.expect("release");
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query("DELETE FROM deltas WHERE account_id = $1")
             .bind::<Text, _>(&account_id)
             .execute(&mut conn)
@@ -4200,7 +5978,11 @@ mod tests {
         let lease_name = format!("canon-overlap-{stamp}");
         let now = chrono::Utc::now().to_rfc3339();
 
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -4222,7 +6004,12 @@ mod tests {
         candidate.prev_commitment = initial_commitment.clone();
         candidate.status = DeltaStatus::candidate(now.clone());
         service
-            .submit_candidate(&metadata_store, &candidate, &now)
+            .submit_candidate(
+                &metadata_store,
+                &candidate,
+                &now,
+                crate::storage::CandidatePolicy::new(4, true),
+            )
             .await
             .expect("candidate insert");
 
@@ -4348,7 +6135,11 @@ mod tests {
         );
 
         elector_b.release(lease_b).await.expect("cleanup lease");
-        let mut conn = service.pool.get().await.expect("conn");
+        let mut conn = service
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Storage)
+            .await
+            .expect("conn");
         for stmt in [
             "DELETE FROM deltas WHERE account_id = $1",
             "DELETE FROM states WHERE account_id = $1",

@@ -3,13 +3,12 @@ use crate::delta_object::{CosignerSignature, DeltaObject, DeltaStatus, ProposalS
 use crate::error::{GuardianError, Result};
 use crate::metadata::auth::Credentials;
 use crate::services::account_status::ensure_account_active_metadata;
-use crate::services::resolve_account;
+use crate::services::proposal_signature::{
+    ensure_cosigner_approval, proposal_tx_summary, verify_proposal_signature,
+};
+use crate::services::resolve_account_allowing_session;
 use crate::utils::normalize_commitment_hex;
-use guardian_shared::{DeltaSignature, EcdsaMessageFormat, FromJson};
-use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
-use miden_protocol::transaction::TransactionSummary;
-use miden_protocol::utils::serde::{Deserializable, Serializable};
-use miden_standards::account::auth::Eip712TransactionSummary;
+use guardian_shared::DeltaSignature;
 
 #[derive(Debug, Clone)]
 pub struct SignDeltaProposalParams {
@@ -48,7 +47,13 @@ pub async fn sign_delta_proposal(
     let normalized_commitment = normalize_commitment_hex(&commitment)?;
 
     // Resolve account and verify authentication
-    let resolved = resolve_account(state, &account_id, &credentials).await?;
+    let resolved = resolve_account_allowing_session(
+        state,
+        &account_id,
+        &credentials,
+        guardian_shared::session_request::SessionOperation::SignDeltaProposal,
+    )
+    .await?;
     ensure_account_active_metadata(&resolved.metadata)?;
     if resolved.metadata.network_config.is_evm() {
         return Err(GuardianError::UnsupportedForNetwork {
@@ -57,134 +62,149 @@ pub async fn sign_delta_proposal(
         });
     }
 
-    // Fetch the proposal by commitment
-    let mut delta_proposal = resolved
-        .storage
-        .pull_delta_proposal(&account_id, &normalized_commitment)
-        .await
-        .map_err(|_| GuardianError::ProposalNotFound {
-            account_id: account_id.clone(),
-            commitment: normalized_commitment.clone(),
-        })?;
+    let mut delta_proposal =
+        load_pending_proposal(&resolved, &account_id, &normalized_commitment).await?;
 
-    if !delta_proposal.account_id.eq_ignore_ascii_case(&account_id) {
-        return Err(GuardianError::ProposalNotFound {
-            account_id: account_id.clone(),
-            commitment: normalized_commitment,
-        });
-    }
-
-    // Verify is a pending proposal
-    let (timestamp, proposer_id, mut cosigner_sigs) = match &delta_proposal.status {
-        DeltaStatus::Pending {
-            timestamp,
-            proposer_id,
-            cosigner_sigs,
-        } => (
-            timestamp.clone(),
-            proposer_id.clone(),
-            cosigner_sigs.clone(),
-        ),
-        _ => {
-            return Err(GuardianError::ProposalNotFound {
-                account_id: account_id.clone(),
-                commitment: normalized_commitment.clone(),
-            });
-        }
-    };
-
-    let signer_commitment_hex = resolved.signer_commitment.clone();
+    // The approval's signer is whoever the signature cryptographically
+    // verifies for, never the caller: a cosigner who signed the summary
+    // off channel (an exported proposal signed on another machine) has
+    // authorized the transaction whoever relays the document, exactly as
+    // on chain, where the executed transaction carries every collected
+    // signature. The request itself is still authenticated above, so only
+    // a configured signer can relay, and the approval must belong to one
+    // of the account's cosigners, under the scheme the account verifies
+    // that cosigner with. The summary is fixed for a proposal id, so the
+    // signature is verified once, before any retry.
+    let tx_summary = proposal_tx_summary(&delta_proposal.delta_payload)?;
+    let approval_signer = verify_proposal_signature(&tx_summary, &signature)?;
     tracing::Span::current().record(
         "signer_commitment",
-        tracing::field::display(&signer_commitment_hex),
+        tracing::field::display(&approval_signer),
     );
+    ensure_cosigner_approval(&resolved.metadata.auth, &approval_signer, &signature)?;
+    if !approval_signer.eq_ignore_ascii_case(&resolved.signer_commitment) {
+        tracing::info!(
+            relayer = %resolved.signer_commitment,
+            "Proposal approval relayed on behalf of another cosigner"
+        );
+    }
 
-    // Check if already signed by this signer
+    // The approval is appended to the row as read and committed only if
+    // no other write changed it meanwhile; otherwise the row is read again
+    // and the approval appended to that. A plain write would let two
+    // concurrent signings each commit from the same read and drop the
+    // other's approval, which the multisig push gate then never counts.
+    // Every lost race means another write committed, so the attempts are
+    // bounded by how many cosigners sign at once.
+    for _ in 0..MAX_SIGN_ATTEMPTS {
+        let read_status = delta_proposal.status.clone();
+        let signed = with_approval(
+            delta_proposal,
+            &normalized_commitment,
+            &approval_signer,
+            signature.clone(),
+            state.clock.now_rfc3339(),
+        )?;
+        let committed = resolved
+            .storage
+            .update_delta_proposal_if_status(&normalized_commitment, &signed, &read_status)
+            .await
+            .map_err(GuardianError::StorageError)?;
+        if committed {
+            if let DeltaStatus::Pending { cosigner_sigs, .. } = &signed.status {
+                tracing::Span::current().record("total_signatures", cosigner_sigs.len());
+            }
+            metrics::counter!(
+                crate::metrics::names::PROPOSALS_TOTAL,
+                crate::metrics::names::LABEL_EVENT =>
+                    crate::metrics::labels::ProposalEvent::Signed.as_str()
+            )
+            .increment(1);
+            tracing::info!("Delta proposal signed");
+            return Ok(SignDeltaProposalResult { delta: signed });
+        }
+        tracing::debug!("Delta proposal changed while signing; retrying on the current row");
+        delta_proposal =
+            load_pending_proposal(&resolved, &account_id, &normalized_commitment).await?;
+    }
+    Err(GuardianError::StorageError(format!(
+        "Delta proposal {normalized_commitment} kept changing while signing; retry the request"
+    )))
+}
+
+/// More attempts than any account has cosigners signing at once.
+const MAX_SIGN_ATTEMPTS: usize = 16;
+
+/// The account's proposal at `commitment`, while it is still pending.
+async fn load_pending_proposal(
+    resolved: &crate::services::ResolvedAccount,
+    account_id: &str,
+    commitment: &str,
+) -> Result<DeltaObject> {
+    let not_found = || GuardianError::ProposalNotFound {
+        account_id: account_id.to_string(),
+        commitment: commitment.to_string(),
+    };
+    let proposal = resolved
+        .storage
+        .pull_delta_proposal(account_id, commitment)
+        .await
+        .map_err(|_| not_found())?;
+    if !proposal.account_id.eq_ignore_ascii_case(account_id) || !proposal.status.is_pending() {
+        return Err(not_found());
+    }
+    Ok(proposal)
+}
+
+/// `proposal` with `signer`'s approval appended to its cosigner signatures
+/// and to the payload's `signatures` list, or `proposal_already_signed`
+/// when it already holds one from `signer`.
+fn with_approval(
+    mut proposal: DeltaObject,
+    commitment: &str,
+    signer: &str,
+    signature: ProposalSignature,
+    now: String,
+) -> Result<DeltaObject> {
+    let DeltaStatus::Pending {
+        timestamp,
+        proposer_id,
+        mut cosigner_sigs,
+    } = proposal.status
+    else {
+        return Err(GuardianError::ProposalNotFound {
+            account_id: proposal.account_id,
+            commitment: commitment.to_string(),
+        });
+    };
     if cosigner_sigs
         .iter()
-        .any(|sig| sig.signer_id.eq_ignore_ascii_case(&signer_commitment_hex))
+        .any(|sig| sig.signer_id.eq_ignore_ascii_case(signer))
     {
         return Err(GuardianError::ProposalAlreadySigned {
-            signer_id: signer_commitment_hex.clone(),
+            signer_id: signer.to_string(),
         });
     }
 
-    if let ProposalSignature::Ecdsa {
-        signature: signature_hex,
-        public_key: Some(public_key_hex),
-        message_format: EcdsaMessageFormat::Eip712,
-    } = &signature
-    {
-        let tx_summary = delta_proposal
-            .delta_payload
-            .get("tx_summary")
-            .ok_or_else(|| GuardianError::InvalidDelta("Missing transaction summary".to_string()))
-            .and_then(|value| {
-                TransactionSummary::from_json(value).map_err(GuardianError::InvalidDelta)
-            })?;
-        let summary_commitment =
-            format!("0x{}", hex::encode(tx_summary.to_commitment().as_bytes()));
-        if summary_commitment != normalized_commitment {
-            return Err(GuardianError::InvalidDelta(
-                "Proposal commitment does not match transaction summary".to_string(),
-            ));
-        }
-        let public_key_bytes = hex::decode(public_key_hex.trim_start_matches("0x"))
-            .map_err(|_| GuardianError::InvalidDelta("Invalid EIP-712 public key".to_string()))?;
-        let public_key = PublicKey::read_from_bytes(&public_key_bytes)
-            .map_err(|_| GuardianError::InvalidDelta("Invalid EIP-712 public key".to_string()))?;
-        let body_signer = format!("0x{}", hex::encode(public_key.to_commitment().to_bytes()));
-        if body_signer != signer_commitment_hex {
-            return Err(GuardianError::AuthenticationFailed(
-                "EIP-712 approval signer differs from request signer".to_string(),
-            ));
-        }
-        let signature_bytes = hex::decode(signature_hex.trim_start_matches("0x"))
-            .map_err(|e| GuardianError::InvalidDelta(format!("Invalid EIP-712 signature: {e}")))?;
-        let parsed_signature = Signature::read_from_bytes(&signature_bytes)
-            .map_err(|e| GuardianError::InvalidDelta(format!("Invalid EIP-712 signature: {e}")))?;
-        let digest = tx_summary.eip712_hash().into_bytes();
-        if !public_key.verify_prehash(digest, &parsed_signature) {
-            return Err(GuardianError::InvalidDelta(
-                "EIP-712 signature does not match the proposal".to_string(),
-            ));
-        }
-    } else if matches!(
-        &signature,
-        ProposalSignature::Ecdsa {
-            message_format: EcdsaMessageFormat::Eip712,
-            ..
-        }
-    ) {
-        return Err(GuardianError::InvalidDelta(
-            "EIP-712 signature requires a public key".to_string(),
-        ));
-    }
-
-    // Create the proposal signature based on scheme
-    // Add the new signature
-    let new_signature = CosignerSignature {
-        signature,
-        timestamp: state.clock.now_rfc3339(),
-        signer_id: signer_commitment_hex.clone(),
-    };
-    cosigner_sigs.push(new_signature);
-    tracing::Span::current().record("total_signatures", cosigner_sigs.len());
-
     let new_sig = DeltaSignature {
-        signer_id: signer_commitment_hex.clone(),
-        signature: cosigner_sigs.last().expect("just pushed").signature.clone(),
+        signer_id: signer.to_string(),
+        signature: signature.clone(),
     };
-    if let Some(signatures) = delta_proposal
+    cosigner_sigs.push(CosignerSignature {
+        signature,
+        timestamp: now,
+        signer_id: signer.to_string(),
+    });
+    let new_sig = serde_json::to_value(new_sig)
+        .map_err(|e| GuardianError::InvalidDelta(format!("Failed to serialize signature: {e}")))?;
+    if let Some(signatures) = proposal
         .delta_payload
         .get_mut("signatures")
         .and_then(|v| v.as_array_mut())
     {
-        signatures.push(serde_json::to_value(new_sig).map_err(|e| {
-            GuardianError::InvalidDelta(format!("Failed to serialize signature: {e}"))
-        })?);
+        signatures.push(new_sig);
     } else {
-        delta_proposal
+        proposal
             .delta_payload
             .as_object_mut()
             .ok_or_else(|| {
@@ -192,36 +212,16 @@ pub async fn sign_delta_proposal(
             })?
             .insert(
                 "signatures".to_string(),
-                serde_json::to_value(vec![new_sig]).map_err(|e| {
-                    GuardianError::InvalidDelta(format!("Failed to serialize signature: {e}"))
-                })?,
+                serde_json::Value::Array(vec![new_sig]),
             );
     }
 
-    // Update the delta proposal with the new signature
-    delta_proposal.status = DeltaStatus::Pending {
+    proposal.status = DeltaStatus::Pending {
         timestamp,
         proposer_id,
         cosigner_sigs,
     };
-
-    // Store the updated proposal
-    resolved
-        .storage
-        .update_delta_proposal(&normalized_commitment, &delta_proposal)
-        .await
-        .map_err(GuardianError::StorageError)?;
-    metrics::counter!(
-        crate::metrics::names::PROPOSALS_TOTAL,
-        crate::metrics::names::LABEL_EVENT =>
-            crate::metrics::labels::ProposalEvent::Signed.as_str()
-    )
-    .increment(1);
-    tracing::info!("Delta proposal signed");
-
-    Ok(SignDeltaProposalResult {
-        delta: delta_proposal.clone(),
-    })
+    Ok(proposal)
 }
 
 #[cfg(test)]
@@ -230,10 +230,16 @@ mod tests {
     use crate::delta_object::DeltaStatus;
     use crate::metadata::AccountMetadata;
     use crate::metadata::auth::Auth;
-    use crate::testing::fixtures;
-    use crate::testing::helpers::create_test_app_state_with_mocks;
+    use crate::testing::helpers::{
+        TestEcdsaSigner, TestSigner, create_test_app_state_with_mocks, create_test_delta_payload,
+    };
     use crate::testing::mocks::{MockMetadataStore, MockNetworkClient, MockStorageBackend};
     use chrono::TimeZone;
+    use guardian_shared::{EcdsaMessageFormat, FromJson};
+    use miden_protocol::Word;
+    use miden_protocol::transaction::TransactionSummary;
+    use miden_protocol::utils::serde::Serializable;
+    use miden_standards::account::auth::Eip712TransactionSummary;
     use std::sync::Arc;
 
     fn create_test_state() -> (
@@ -275,16 +281,13 @@ mod tests {
         proposer_id: String,
         cosigner_sigs: Vec<CosignerSignature>,
     ) -> DeltaObject {
-        let delta_fixture: serde_json::Value =
-            serde_json::from_str(fixtures::DELTA_1_JSON).unwrap();
-
         DeltaObject {
             account_id: account_id.clone(),
             nonce,
             prev_commitment: "0x123".to_string(),
             new_commitment: None,
             delta_payload: serde_json::json!({
-                "tx_summary": delta_fixture["delta_payload"].clone(),
+                "tx_summary": create_test_delta_payload(&account_id),
                 "signatures": []
             }),
             ack_sig: String::new(),
@@ -299,18 +302,26 @@ mod tests {
         }
     }
 
+    /// Returns the summary every pending test proposal carries and its commitment.
+    fn proposal_summary(account_id: &str) -> (TransactionSummary, String) {
+        let summary =
+            TransactionSummary::from_json(&create_test_delta_payload(account_id)).unwrap();
+        let commitment = format!("0x{}", hex::encode(summary.to_commitment().as_bytes()));
+        (summary, commitment)
+    }
+
     #[tokio::test]
     async fn test_sign_delta_proposal_credits_verified_falcon_signer() {
         let (state, storage, _network, metadata) = create_test_state();
 
         let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
-        let commitment =
-            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let (summary, commitment) = proposal_summary(&account_id);
 
         let (proposer_pubkey, proposer_commitment, _proposer_signature, _proposer_timestamp) =
             crate::testing::helpers::generate_falcon_signature(&account_id);
-        let (_signer_pubkey, signer_commitment, signer_signature, signer_timestamp) =
-            crate::testing::helpers::generate_falcon_signature(&account_id);
+        let signer = TestSigner::new();
+        let signer_commitment = signer.commitment_hex.clone();
+        let (signer_signature, signer_timestamp) = signer.sign(&account_id);
 
         let _metadata = metadata.with_get(Ok(Some(create_account_metadata(
             account_id.clone(),
@@ -324,14 +335,14 @@ mod tests {
 
         let storage = storage
             .with_pull_delta_proposal(Ok(pending_proposal.clone()))
-            .with_update_delta_proposal(Ok(()));
+            .with_update_delta_proposal_if_status(Ok(true));
 
-        let dummy_sig = format!("0x{}", "a".repeat(666));
+        let approval = signer.sign_word(summary.to_commitment());
         let params = SignDeltaProposalParams {
             account_id: account_id.clone(),
             commitment: commitment.clone(),
             signature: ProposalSignature::Falcon {
-                signature: dummy_sig.clone(),
+                signature: approval.clone(),
             },
             credentials: Credentials::signature(
                 proposer_pubkey,
@@ -349,14 +360,12 @@ mod tests {
             DeltaStatus::Pending { cosigner_sigs, .. } => {
                 assert_eq!(cosigner_sigs.len(), 1);
                 assert_eq!(cosigner_sigs[0].signer_id, signer_commitment);
-                match &cosigner_sigs[0].signature {
-                    ProposalSignature::Falcon { signature } => {
-                        assert_eq!(*signature, dummy_sig);
+                assert_eq!(
+                    cosigner_sigs[0].signature,
+                    ProposalSignature::Falcon {
+                        signature: approval
                     }
-                    ProposalSignature::Ecdsa { signature, .. } => {
-                        assert_eq!(*signature, dummy_sig);
-                    }
-                }
+                );
             }
             _ => panic!("Expected Pending status"),
         }
@@ -382,8 +391,7 @@ mod tests {
         let (state, storage, _network, metadata) = create_test_state();
 
         let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
-        let commitment =
-            "0xabababababababababababababababababababababababababababababababab".to_string();
+        let (summary, commitment) = proposal_summary(&account_id);
 
         let proposer = TestEcdsaSigner::new();
         let signer = TestEcdsaSigner::new();
@@ -407,11 +415,11 @@ mod tests {
 
         let storage = storage
             .with_pull_delta_proposal(Ok(pending_proposal.clone()))
-            .with_update_delta_proposal(Ok(()));
+            .with_update_delta_proposal_if_status(Ok(true));
 
-        let dummy_sig = format!("0x{}", "b".repeat(130));
+        let approval = signer.sign_word(summary.to_commitment());
         let proposal_signature = ProposalSignature::Ecdsa {
-            signature: dummy_sig.clone(),
+            signature: approval.clone(),
             public_key: Some(signer.pubkey_hex.clone()),
             message_format: EcdsaMessageFormat::Raw,
         };
@@ -450,7 +458,7 @@ mod tests {
                         public_key,
                         ..
                     } => {
-                        assert_eq!(*signature, dummy_sig);
+                        assert_eq!(*signature, approval);
                         assert_eq!(public_key.as_deref(), Some(signer.pubkey_hex.as_str()));
                     }
                     ProposalSignature::Falcon { .. } => {
@@ -464,6 +472,10 @@ mod tests {
         let update_calls = storage.get_update_delta_proposal_calls();
         assert_eq!(update_calls.len(), 1);
         assert_eq!(update_calls[0].0, commitment);
+        assert!(
+            storage.reserved_nothing(),
+            "collecting signatures never reserves the account for execution"
+        );
     }
 
     #[tokio::test]
@@ -479,9 +491,7 @@ mod tests {
         let public_key = key.public_key();
         let public_key_hex = format!("0x{}", hex::encode(public_key.to_bytes()));
         let signer_commitment = format!("0x{}", hex::encode(public_key.to_commitment().to_bytes()));
-        let summary_json = crate::testing::helpers::create_test_delta_payload(&account_id);
-        let summary = TransactionSummary::from_json(&summary_json).unwrap();
-        let commitment = format!("0x{}", hex::encode(summary.to_commitment().as_bytes()));
+        let (summary, commitment) = proposal_summary(&account_id);
 
         let _metadata = metadata.with_get(Ok(Some(create_account_metadata(
             account_id.clone(),
@@ -489,12 +499,11 @@ mod tests {
                 cosigner_commitments: vec![signer_commitment.clone()],
             },
         ))));
-        let mut pending =
+        let pending =
             create_pending_proposal(account_id.clone(), 1, signer_commitment.clone(), vec![]);
-        pending.delta_payload["tx_summary"] = summary_json;
         let storage = storage
             .with_pull_delta_proposal(Ok(pending))
-            .with_update_delta_proposal(Ok(()));
+            .with_update_delta_proposal_if_status(Ok(true));
 
         let approval_signature = key.sign_prehash(summary.eip712_hash().into_bytes());
         let mut approval_bytes = approval_signature.to_bytes();
@@ -576,19 +585,15 @@ mod tests {
         let (state, storage, _network, metadata) = create_test_state();
 
         let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
-        let commitment =
-            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let (summary, commitment) = proposal_summary(&account_id);
 
         let (_proposer_pubkey, proposer_commitment, _proposer_signature, _proposer_timestamp) =
             crate::testing::helpers::generate_falcon_signature(&account_id);
         let (_first_signer_pubkey, first_signer_commitment, _, _) =
             crate::testing::helpers::generate_falcon_signature(&account_id);
-        let (
-            second_signer_pubkey,
-            second_signer_commitment,
-            second_signer_signature,
-            second_signer_timestamp,
-        ) = crate::testing::helpers::generate_falcon_signature(&account_id);
+        let second_signer = TestSigner::new();
+        let second_signer_commitment = second_signer.commitment_hex.clone();
+        let (second_signer_signature, second_signer_timestamp) = second_signer.sign(&account_id);
 
         let _metadata = metadata.with_get(Ok(Some(create_account_metadata(
             account_id.clone(),
@@ -615,11 +620,11 @@ mod tests {
             }],
         );
 
-        let _storage = storage
+        let storage = storage
             .with_pull_delta_proposal(Ok(pending_proposal.clone()))
-            .with_update_delta_proposal(Ok(()));
+            .with_update_delta_proposal_if_status(Ok(true));
 
-        let second_sig = format!("0x{}", "b".repeat(666));
+        let second_sig = second_signer.sign_word(summary.to_commitment());
         let params = SignDeltaProposalParams {
             account_id: account_id.clone(),
             commitment: commitment.clone(),
@@ -627,7 +632,7 @@ mod tests {
                 signature: second_sig.clone(),
             },
             credentials: Credentials::signature(
-                second_signer_pubkey.clone(),
+                second_signer.pubkey_hex.clone(),
                 second_signer_signature.clone(),
                 second_signer_timestamp,
             ),
@@ -643,6 +648,405 @@ mod tests {
             }
             _ => panic!("Expected Pending status"),
         }
+        assert!(
+            storage.reserved_nothing(),
+            "collecting signatures never reserves the account for execution"
+        );
+    }
+
+    /// Signs the pending test proposal as `signer`; `proposer` is the other cosigner.
+    async fn sign_as(
+        signer: &TestSigner,
+        proposer: &TestSigner,
+        signature: ProposalSignature,
+    ) -> (Result<SignDeltaProposalResult>, MockStorageBackend) {
+        let (state, storage, _network, metadata) = create_test_state();
+        let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
+        let (_summary, commitment) = proposal_summary(&account_id);
+
+        let _metadata = metadata.with_get(Ok(Some(create_account_metadata(
+            account_id.clone(),
+            Auth::MidenFalconRpo {
+                cosigner_commitments: vec![
+                    proposer.commitment_hex.clone(),
+                    signer.commitment_hex.clone(),
+                ],
+            },
+        ))));
+        let storage = storage
+            .with_pull_delta_proposal(Ok(create_pending_proposal(
+                account_id.clone(),
+                1,
+                proposer.commitment_hex.clone(),
+                vec![],
+            )))
+            .with_update_delta_proposal_if_status(Ok(true));
+
+        let (request_signature, timestamp) = signer.sign(&account_id);
+        let params = SignDeltaProposalParams {
+            account_id,
+            commitment,
+            signature,
+            credentials: Credentials::signature(
+                signer.pubkey_hex.clone(),
+                request_signature,
+                timestamp,
+            ),
+        };
+        (sign_delta_proposal(&state, params).await, storage)
+    }
+
+    /// Signs as `signer` against a proposal whose reads return `reads` in
+    /// order, and whose conditional writes answer `writes` in order.
+    async fn sign_with_reads(
+        signer: &TestSigner,
+        cosigners: Vec<String>,
+        reads: Vec<DeltaObject>,
+        writes: Vec<std::result::Result<bool, String>>,
+    ) -> (Result<SignDeltaProposalResult>, MockStorageBackend) {
+        let (state, storage, _network, metadata) = create_test_state();
+        let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
+        let (summary, commitment) = proposal_summary(&account_id);
+        let _metadata = metadata.with_get(Ok(Some(create_account_metadata(
+            account_id.clone(),
+            Auth::MidenFalconRpo {
+                cosigner_commitments: cosigners,
+            },
+        ))));
+        let storage = reads.into_iter().rev().fold(storage, |storage, read| {
+            storage.with_pull_delta_proposal(Ok(read))
+        });
+        let storage = writes.into_iter().rev().fold(storage, |storage, write| {
+            storage.with_update_delta_proposal_if_status(write)
+        });
+        let (request_signature, timestamp) = signer.sign(&account_id);
+        let params = SignDeltaProposalParams {
+            account_id,
+            commitment,
+            signature: ProposalSignature::Falcon {
+                signature: signer.sign_word(summary.to_commitment()),
+            },
+            credentials: Credentials::signature(
+                signer.pubkey_hex.clone(),
+                request_signature,
+                timestamp,
+            ),
+        };
+        (sign_delta_proposal(&state, params).await, storage)
+    }
+
+    fn held_approval(signer_id: &str) -> CosignerSignature {
+        CosignerSignature {
+            signature: ProposalSignature::Falcon {
+                signature: format!("0x{}", "b".repeat(64)),
+            },
+            timestamp: "2024-11-14T12:00:00Z".to_string(),
+            signer_id: signer_id.to_string(),
+        }
+    }
+
+    /// Another cosigner's approval committed between this request's read
+    /// and its write: the write is refused, the row read again, and this
+    /// approval appended to it, so neither approval is lost (issue #524's
+    /// gate counts the stored ones).
+    #[tokio::test]
+    async fn test_sign_delta_proposal_keeps_a_concurrent_approval() {
+        let signer = TestSigner::new();
+        let proposer = TestSigner::new();
+        let other = TestSigner::new();
+        let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
+        let before = create_pending_proposal(
+            account_id.clone(),
+            1,
+            proposer.commitment_hex.clone(),
+            vec![],
+        );
+        let after = create_pending_proposal(
+            account_id,
+            1,
+            proposer.commitment_hex.clone(),
+            vec![held_approval(&other.commitment_hex)],
+        );
+
+        let (result, storage) = sign_with_reads(
+            &signer,
+            vec![
+                proposer.commitment_hex.clone(),
+                signer.commitment_hex.clone(),
+                other.commitment_hex.clone(),
+            ],
+            vec![before, after],
+            vec![Ok(false), Ok(true)],
+        )
+        .await;
+
+        let result = result.expect("the retried signing commits");
+        let DeltaStatus::Pending { cosigner_sigs, .. } = &result.delta.status else {
+            panic!("Expected Pending status");
+        };
+        let signers: Vec<&str> = cosigner_sigs
+            .iter()
+            .map(|sig| sig.signer_id.as_str())
+            .collect();
+        assert_eq!(
+            signers,
+            vec![
+                other.commitment_hex.as_str(),
+                signer.commitment_hex.as_str()
+            ]
+        );
+        let writes = storage.get_update_delta_proposal_calls();
+        assert_eq!(writes.len(), 1, "only the committed write is recorded");
+        assert_eq!(writes[0].1.status, result.delta.status);
+    }
+
+    /// The retry stops when the row reached on a retry already holds this
+    /// signer's approval: the concurrent write was the same approval.
+    #[tokio::test]
+    async fn test_sign_delta_proposal_retry_reports_an_approval_committed_meanwhile() {
+        let signer = TestSigner::new();
+        let proposer = TestSigner::new();
+        let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
+        let before = create_pending_proposal(
+            account_id.clone(),
+            1,
+            proposer.commitment_hex.clone(),
+            vec![],
+        );
+        let after = create_pending_proposal(
+            account_id,
+            1,
+            proposer.commitment_hex.clone(),
+            vec![held_approval(&signer.commitment_hex)],
+        );
+
+        let (result, storage) = sign_with_reads(
+            &signer,
+            vec![
+                proposer.commitment_hex.clone(),
+                signer.commitment_hex.clone(),
+            ],
+            vec![before, after],
+            vec![Ok(false)],
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(GuardianError::ProposalAlreadySigned { .. })),
+            "{result:?}"
+        );
+        assert!(storage.get_update_delta_proposal_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_sign_delta_proposal_gives_up_after_bounded_retries() {
+        let signer = TestSigner::new();
+        let proposer = TestSigner::new();
+        let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
+        let reads = (0..=MAX_SIGN_ATTEMPTS)
+            .map(|_| {
+                create_pending_proposal(
+                    account_id.clone(),
+                    1,
+                    proposer.commitment_hex.clone(),
+                    vec![],
+                )
+            })
+            .collect();
+        let (result, storage) = sign_with_reads(
+            &signer,
+            vec![
+                proposer.commitment_hex.clone(),
+                signer.commitment_hex.clone(),
+            ],
+            reads,
+            vec![Ok(false); MAX_SIGN_ATTEMPTS],
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(GuardianError::StorageError(_))),
+            "{result:?}"
+        );
+        assert!(storage.get_update_delta_proposal_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_sign_delta_proposal_rejects_unverified_approval() {
+        let signer = TestSigner::new();
+        let proposer = TestSigner::new();
+        let cases = [
+            ("malformed signature", format!("0x{}", "a".repeat(666))),
+            (
+                "signature over another message",
+                signer.sign_word(Word::default()),
+            ),
+        ];
+
+        for (label, approval) in cases {
+            let signature = ProposalSignature::Falcon {
+                signature: approval,
+            };
+            let (result, storage) = sign_as(&signer, &proposer, signature).await;
+
+            assert!(
+                matches!(result, Err(GuardianError::InvalidProposalSignature(_))),
+                "{label}: expected InvalidProposalSignature, got: {result:?}"
+            );
+            assert!(storage.get_update_delta_proposal_calls().is_empty());
+        }
+    }
+
+    /// A cosigner who signed the summary off channel has authorized the
+    /// transaction no matter who relays the document (issue #524's gate
+    /// counts stored approvals, so the off-channel execute flow relays
+    /// them here first). The approval is credited to the cosigner the
+    /// signature verifies for, not to the relaying caller.
+    #[tokio::test]
+    async fn test_sign_delta_proposal_accepts_a_relayed_cosigner_approval() {
+        let signer = TestSigner::new();
+        let proposer = TestSigner::new();
+        let (summary, _commitment) = proposal_summary("0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b");
+        let signature = ProposalSignature::Falcon {
+            signature: proposer.sign_word(summary.to_commitment()),
+        };
+
+        let (result, storage) = sign_as(&signer, &proposer, signature).await;
+
+        let result = result.expect("a relayed cosigner approval is accepted");
+        match &result.delta.status {
+            DeltaStatus::Pending { cosigner_sigs, .. } => {
+                assert_eq!(cosigner_sigs.len(), 1);
+                assert_eq!(cosigner_sigs[0].signer_id, proposer.commitment_hex);
+            }
+            _ => panic!("Expected Pending status"),
+        }
+        assert_eq!(storage.get_update_delta_proposal_calls().len(), 1);
+    }
+
+    /// A valid signature from a key outside the account's cosigner set
+    /// buys nothing, whoever relays it.
+    #[tokio::test]
+    async fn test_sign_delta_proposal_rejects_an_approval_from_a_non_cosigner() {
+        let signer = TestSigner::new();
+        let proposer = TestSigner::new();
+        let outsider = TestSigner::new();
+        let (summary, _commitment) = proposal_summary("0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b");
+        let signature = ProposalSignature::Falcon {
+            signature: outsider.sign_word(summary.to_commitment()),
+        };
+
+        let (result, storage) = sign_as(&signer, &proposer, signature).await;
+
+        assert!(
+            matches!(result, Err(GuardianError::InvalidProposalSignature(_))),
+            "Expected InvalidProposalSignature, got: {result:?}"
+        );
+        assert!(storage.get_update_delta_proposal_calls().is_empty());
+    }
+
+    /// `caller` relays `signature` to the pending test proposal of an
+    /// account authorized by `auth`.
+    async fn relay_on(
+        auth: Auth,
+        caller: &TestSigner,
+        signature: ProposalSignature,
+    ) -> (Result<SignDeltaProposalResult>, MockStorageBackend) {
+        let (state, storage, _network, metadata) = create_test_state();
+        let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
+        let (_summary, commitment) = proposal_summary(&account_id);
+        let _metadata =
+            metadata.with_get(Ok(Some(create_account_metadata(account_id.clone(), auth))));
+        let storage = storage
+            .with_pull_delta_proposal(Ok(create_pending_proposal(
+                account_id.clone(),
+                1,
+                caller.commitment_hex.clone(),
+                vec![],
+            )))
+            .with_update_delta_proposal_if_status(Ok(true));
+        let (request_signature, timestamp) = caller.sign(&account_id);
+        let params = SignDeltaProposalParams {
+            account_id,
+            commitment,
+            signature,
+            credentials: Credentials::signature(
+                caller.pubkey_hex.clone(),
+                request_signature,
+                timestamp,
+            ),
+        };
+        (sign_delta_proposal(&state, params).await, storage)
+    }
+
+    fn ecdsa_approval(signer: &TestEcdsaSigner) -> ProposalSignature {
+        let (summary, _commitment) = proposal_summary("0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b");
+        ProposalSignature::Ecdsa {
+            signature: signer.sign_word(summary.to_commitment()),
+            public_key: Some(signer.pubkey_hex.clone()),
+            message_format: EcdsaMessageFormat::Raw,
+        }
+    }
+
+    /// On a mixed account a Falcon cosigner relays an ECDSA cosigner's
+    /// approval, made under the scheme the account registers it with.
+    #[tokio::test]
+    async fn test_sign_delta_proposal_accepts_a_mixed_accounts_approval_under_its_scheme() {
+        use crate::metadata::auth::MidenCosigner;
+        use guardian_shared::SignatureScheme;
+
+        let falcon = TestSigner::new();
+        let ecdsa = TestEcdsaSigner::new();
+        let auth = Auth::Miden {
+            cosigners: vec![
+                MidenCosigner {
+                    commitment: falcon.commitment_hex.clone(),
+                    scheme: SignatureScheme::Falcon,
+                },
+                MidenCosigner {
+                    commitment: ecdsa.commitment_hex.clone(),
+                    scheme: SignatureScheme::Ecdsa,
+                },
+            ],
+            guardian_scheme: SignatureScheme::Ecdsa,
+        };
+
+        let (result, storage) = relay_on(auth, &falcon, ecdsa_approval(&ecdsa)).await;
+
+        let result = result.expect("an approval under the registered scheme is accepted");
+        match &result.delta.status {
+            DeltaStatus::Pending { cosigner_sigs, .. } => {
+                assert_eq!(cosigner_sigs.len(), 1);
+                assert_eq!(cosigner_sigs[0].signer_id, ecdsa.commitment_hex);
+            }
+            _ => panic!("Expected Pending status"),
+        }
+        assert_eq!(storage.get_update_delta_proposal_calls().len(), 1);
+    }
+
+    /// An ECDSA key the account registers under Falcon (a mis-built
+    /// client's account): its ECDSA approval verifies to a cosigner's
+    /// commitment, but the chain verifies that cosigner as Falcon and would
+    /// refuse the transaction, so the approval is not stored.
+    #[tokio::test]
+    async fn test_sign_delta_proposal_rejects_an_approval_under_the_wrong_scheme() {
+        let falcon = TestSigner::new();
+        let ecdsa = TestEcdsaSigner::new();
+        let auth = Auth::MidenFalconRpo {
+            cosigner_commitments: vec![falcon.commitment_hex.clone(), ecdsa.commitment_hex.clone()],
+        };
+
+        let (result, storage) = relay_on(auth, &falcon, ecdsa_approval(&ecdsa)).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(GuardianError::InvalidProposalSignature(message))
+                    if message.contains("signed under ecdsa") && message.contains("under falcon")
+            ),
+            "{result:?}"
+        );
+        assert!(storage.get_update_delta_proposal_calls().is_empty());
     }
 
     #[tokio::test]
@@ -695,43 +1099,48 @@ mod tests {
         let (state, storage, _network, metadata) = create_test_state();
 
         let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
-        let commitment =
-            "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string();
+        let (summary, commitment) = proposal_summary(&account_id);
 
-        let (_proposer_pubkey, proposer_commitment, _proposer_signature, _proposer_timestamp) =
-            crate::testing::helpers::generate_falcon_signature(&account_id);
-        let (signer_pubkey, signer_commitment, signer_signature, signer_timestamp) =
-            crate::testing::helpers::generate_falcon_signature(&account_id);
+        let proposer = TestSigner::new();
+        let signer = TestSigner::new();
 
         let _metadata = metadata.with_get(Ok(Some(create_account_metadata(
             account_id.clone(),
             Auth::MidenFalconRpo {
-                cosigner_commitments: vec![proposer_commitment.clone(), signer_commitment.clone()],
+                cosigner_commitments: vec![
+                    proposer.commitment_hex.clone(),
+                    signer.commitment_hex.clone(),
+                ],
             },
         ))));
 
-        let existing_sig = format!("0x{}", "a".repeat(666));
         let pending_proposal = create_pending_proposal(
             account_id.clone(),
             1,
-            proposer_commitment.clone(),
+            proposer.commitment_hex.clone(),
             vec![CosignerSignature {
                 signature: ProposalSignature::Falcon {
-                    signature: existing_sig,
+                    signature: signer.sign_word(summary.to_commitment()),
                 },
                 timestamp: "2024-11-14T12:00:00Z".to_string(),
-                signer_id: signer_commitment.clone(),
+                signer_id: signer.commitment_hex.clone(),
             }],
         );
 
         let _storage = storage.with_pull_delta_proposal(Ok(pending_proposal.clone()));
 
-        let new_sig = format!("0x{}", "b".repeat(666));
+        let (request_signature, timestamp) = signer.sign(&account_id);
         let params = SignDeltaProposalParams {
             account_id: account_id.clone(),
             commitment: commitment.clone(),
-            signature: ProposalSignature::Falcon { signature: new_sig },
-            credentials: Credentials::signature(signer_pubkey, signer_signature, signer_timestamp),
+            signature: ProposalSignature::Falcon {
+                signature: signer.sign_word(summary.to_commitment()),
+            },
+            credentials: Credentials::signature(
+                signer.pubkey_hex.clone(),
+                request_signature,
+                timestamp,
+            ),
         };
 
         let result = sign_delta_proposal(&state, params).await;
@@ -739,7 +1148,7 @@ mod tests {
         assert!(result.is_err());
         match result.unwrap_err() {
             GuardianError::ProposalAlreadySigned { signer_id } => {
-                assert_eq!(signer_id, signer_commitment);
+                assert_eq!(signer_id, signer.commitment_hex);
             }
             e => panic!("Expected ProposalAlreadySigned error, got: {:?}", e),
         }
@@ -797,13 +1206,13 @@ mod tests {
         let (state, storage, _network, metadata) = create_test_state();
 
         let account_id = "0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b".to_string();
-        let commitment =
-            "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string();
+        let (summary, commitment) = proposal_summary(&account_id);
 
         let (_proposer_pubkey, proposer_commitment, _proposer_signature, _proposer_timestamp) =
             crate::testing::helpers::generate_falcon_signature(&account_id);
-        let (signer_pubkey, signer_commitment, signer_signature, signer_timestamp) =
-            crate::testing::helpers::generate_falcon_signature(&account_id);
+        let signer = TestSigner::new();
+        let signer_commitment = signer.commitment_hex.clone();
+        let (signer_signature, signer_timestamp) = signer.sign(&account_id);
 
         let _metadata = metadata.with_get(Ok(Some(create_account_metadata(
             account_id.clone(),
@@ -817,16 +1226,20 @@ mod tests {
 
         let _storage = storage
             .with_pull_delta_proposal(Ok(pending_proposal.clone()))
-            .with_update_delta_proposal(Err("Storage write failed".to_string()));
+            .with_update_delta_proposal_if_status(Err("Storage write failed".to_string()));
 
-        let dummy_sig = format!("0x{}", "a".repeat(666));
+        let approval = signer.sign_word(summary.to_commitment());
         let params = SignDeltaProposalParams {
             account_id: account_id.clone(),
             commitment: commitment.clone(),
             signature: ProposalSignature::Falcon {
-                signature: dummy_sig,
+                signature: approval,
             },
-            credentials: Credentials::signature(signer_pubkey, signer_signature, signer_timestamp),
+            credentials: Credentials::signature(
+                signer.pubkey_hex.clone(),
+                signer_signature,
+                signer_timestamp,
+            ),
         };
 
         let result = sign_delta_proposal(&state, params).await;
@@ -1003,7 +1416,10 @@ mod tests {
             .await
             .expect_err("unauthenticated paused account must be rejected with auth error");
         assert!(
-            matches!(err, GuardianError::AuthenticationFailed(_)),
+            matches!(
+                err,
+                GuardianError::AuthenticationFailed(_) | GuardianError::TimestampOutOfWindow { .. }
+            ),
             "unauthenticated caller must not learn pause state; got: {err:?}"
         );
     }

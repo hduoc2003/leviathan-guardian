@@ -19,6 +19,13 @@ service Guardian {
   // Get account state
   rpc GetState(GetStateRequest) returns (GetStateResponse);
 
+  // The state a new delta or proposal must build on (issue #517): the
+  // canonical state with every queued candidate replayed onto it, and the
+  // queued candidates that lead there, oldest first. With nothing queued it
+  // is the canonical state and the queue is empty. Each read replays the
+  // queue, so read it before building on the account, not to poll it.
+  rpc GetStateTail(GetStateTailRequest) returns (GetStateTailResponse);
+
   // Get server's public key
   rpc GetPubkey(GetPubkeyRequest) returns (GetPubkeyResponse);
 
@@ -48,12 +55,49 @@ service Guardian {
   // newest-first by nonce with decoded input/output note summaries.
   rpc GetDeltaHistory(GetDeltaHistoryRequest) returns (GetDeltaHistoryResponse);
 
+  // Ask Guardian to prove and submit a threshold-met proposal (issue #254).
+  rpc ExecuteDeltaProposal(ExecuteDeltaProposalRequest) returns (ExecuteDeltaProposalResponse);
+
+  // Report the latest execution of a proposal.
+  rpc GetDeltaProposalExecution(GetDeltaProposalExecutionRequest) returns (GetDeltaProposalExecutionResponse);
+
+  // Report the account's in-flight execution, if any.
+  rpc GetCurrentExecution(GetCurrentExecutionRequest) returns (GetCurrentExecutionResponse);
+
   // Nonce and commitment of the latest canonical state (issue #191), served
   // from the values stored with the state, without the state blob. A client
   // can skip the full GetState fetch when the nonce is below its local
   // nonce, or equal to it with the commitment matching its local commitment.
   // An equal nonce at a different commitment is divergence: fetch the state.
   rpc GetCanonicalNonce(GetCanonicalNonceRequest) returns (GetCanonicalNonceResponse);
+
+  // Register a wallet-authorized P-256 session key (issue #219). The wallet
+  // signs a session grant once; afterwards the session key signs per-account
+  // requests with `x-auth-format: session` metadata. Mirror of HTTP
+  // POST /session.
+  rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
+
+  // Revoke the session whose key signs this call: `x-pubkey` is the session
+  // public key and `x-signature` signs SessionLogoutMessage(x-pubkey,
+  // x-timestamp). Mirror of HTTP POST /session/logout.
+  rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
+
+  // Revoke every session of the wallet key signing this call: `x-signature`
+  // is the wallet's signature over SessionRevokeAllMessage(signer_commitment,
+  // x-timestamp), raw or as EIP-712 typed data (`x-auth-format: eip712`).
+  // Wallet-only. Mirror of HTTP POST /session/revoke-all.
+  rpc RevokeAllSessions(RevokeAllSessionsRequest) returns (RevokeAllSessionsResponse);
+
+  // The policy modules that apply to the account, as far as each instance's
+  // catalog entry discloses them (RFC 0002 section 2.7). Mirror of HTTP
+  // GET /policies.
+  rpc GetPolicies(GetPoliciesRequest) returns (GetPoliciesResponse);
+
+  // Dry run of PushDeltaProposal: the same checks and proposal-creation
+  // modules, nothing stored, no proposal slot taken. Advisory; approval still
+  // decides. Rate limited per account and signer. Mirror of HTTP
+  // POST /delta/proposal/check.
+  rpc CheckDeltaProposal(CheckDeltaProposalRequest) returns (CheckDeltaProposalResponse);
 }
 
 // Auth configuration - one of the auth types
@@ -61,6 +105,7 @@ message AuthConfig {
   oneof auth_type {
     MidenFalconRpoAuth miden_falcon_rpo = 1;
     MidenEcdsaAuth miden_ecdsa = 2;
+    MidenAuth miden = 4;
   }
 }
 
@@ -72,6 +117,22 @@ message MidenFalconRpoAuth {
 // Miden ECDSA secp256k1 authentication config
 message MidenEcdsaAuth {
   repeated string cosigner_commitments = 1;
+}
+
+// One cosigner of a MidenAuth account and the scheme its signatures are
+// verified under.
+message MidenCosigner {
+  string commitment = 1;
+  string scheme = 2; // "falcon" or "ecdsa"
+}
+
+// Miden authentication config whose cosigners each carry their own signature
+// scheme, with the GUARDIAN's scheme set independently. Clients send it only
+// when the cosigners and the GUARDIAN do not all share one scheme; the
+// single-scheme configs above serve the accounts that do.
+message MidenAuth {
+  repeated MidenCosigner cosigners = 1;
+  string guardian_scheme = 2; // "falcon" or "ecdsa"
 }
 
 // Configure request
@@ -153,8 +214,8 @@ message DeltaStatus {
   // Why a discarded delta was discarded ("client_abandoned"); empty for
   // other statuses and for discards without a recorded reason.
   string discard_reason = 5;
-  // Why a retained delta was retained ("retry_exhausted" / "diverged");
-  // empty for other statuses.
+  // Why a retained delta was retained ("retry_exhausted" / "diverged" /
+  // "orphaned"); empty for other statuses.
   string retain_reason = 7;
 }
 
@@ -205,6 +266,35 @@ message AccountState {
   string updated_at = 5;
 }
 
+// Queue tail request (issue #517)
+message GetStateTailRequest {
+  string account_id = 1;
+}
+
+// A queued candidate the tail replays.
+message QueuedCandidate {
+  uint64 nonce = 1;
+  string prev_commitment = 2;
+  string new_commitment = 3;
+}
+
+message GetStateTailResponse {
+  bool success = 1;
+  string message = 2;
+  // The tail: its state_json and commitment are the replayed state.
+  AccountState state = 3;
+  // Oldest first. The first builds on the canonical state, each later one
+  // on the one before it, and the last one's new_commitment is the tail's.
+  repeated QueuedCandidate queue = 4;
+  string error_code = 5;
+  // Whether the queue takes a delta or proposal built on this tail now:
+  // false while the queue is full, while the tail changes the account's
+  // signers or guardian key, or while its newest candidate carries a label
+  // other than its nonce (queued before 0.19.0). Wait for the queue to drain
+  // and read again. True does not hold past this read.
+  bool accepts_submissions = 6;
+}
+
 // Canonical nonce request (issue #191)
 message GetCanonicalNonceRequest {
   string account_id = 1;
@@ -244,6 +334,40 @@ message PushDeltaProposalResponse {
   string message = 2;
   DeltaObject delta = 3;
   string commitment = 4;
+}
+
+message CheckDeltaProposalRequest {
+  string account_id = 1;
+  uint64 nonce = 2;
+  string delta_payload = 3; // JSON string, as for PushDeltaProposal
+}
+
+message CheckDeltaProposalResponse {
+  bool success = 1;
+  string message = 2;
+  bool allowed = 3;  // true on success; a refusal is returned as an error status
+  bool complete = 4; // false when an instance that opts out of dry runs was skipped
+  string error_code = 5;
+}
+
+message GetPoliciesRequest {
+  string account_id = 1;
+}
+
+message PolicyEntry {
+  string module_id = 1;
+  repeated string hooks = 2;
+  string description = 3;
+  optional string params = 4;        // JSON object; only where the instance discloses params
+  optional string account_layer = 5; // JSON object; this account's layer, where disclosed
+}
+
+message GetPoliciesResponse {
+  bool success = 1;
+  string message = 2;
+  string account_id = 3;
+  repeated PolicyEntry policies = 4; // evaluation order
+  string error_code = 5;
 }
 
 // Get delta proposals request
@@ -309,6 +433,11 @@ message AccountRef {
 message AbandonDeltaCandidateRequest {
   string account_id = 1;
   uint64 nonce = 2;
+  // The transaction to abandon: its summary's commitment, which is the proposal id of a
+  // multisig proposal. A Guardian execution can archive the delta and take its nonce, and the
+  // abandon then answers for the archived delta. Empty from a client up to 0.18.3, which names
+  // only the nonce.
+  string proposal_id = 3;
 }
 
 message AbandonDeltaCandidateResponse {
@@ -328,6 +457,10 @@ message AbandonDeltaCandidateResponse {
   // return the original timestamp; empty once resolved.
   string abandon_requested_at = 6;
   string error_code = 7;
+  // The `new_commitment` of the delta this request abandoned. Another
+  // delta can later take the same nonce (a Guardian execution archives
+  // the abandoned one), so a poll of the nonce compares against this.
+  string commitment = 8;
 }
 
 // History request (issue #413). `limit` defaults to 50, max 500;
@@ -390,4 +523,105 @@ message GetDeltaHistoryResponse {
   repeated HistoryEntry entries = 3;
   // Opaque resume token; absent when no further pages exist.
   optional string next_cursor = 4;
+}
+
+// Why a Guardian execution failed. `meta_json` carries the code's structured
+// meta (`reason`, `bound`) as JSON, the same object the HTTP body carries.
+message ExecutionError {
+  string code = 1;
+  string message = 2;
+  optional string meta_json = 3;
+}
+
+// The execution envelope, identical in meaning to the HTTP body.
+message ExecutionEnvelope {
+  string account_id = 1;
+  string proposal_id = 2;
+  // One of "pending", "proving", "submitted", "committed", "failed".
+  string state = 3;
+  optional ExecutionError error = 4;
+  optional uint64 delta_nonce = 5;
+  bool newly_accepted = 6;
+  bool proposal_exists = 7;
+  uint32 ignored_signatures = 8;
+  string updated_at = 9;
+}
+
+// Signed as the payload tagged with "guardian.ExecuteDeltaProposal\0" followed by the encoded
+// message, so a signed read of the same proposal never authenticates an execute.
+message ExecuteDeltaProposalRequest {
+  string account_id = 1;
+  string proposal_id = 2;
+  reserved 3;
+  reserved "allow_private_note";
+}
+
+message ExecuteDeltaProposalResponse {
+  ExecutionEnvelope execution = 1;
+}
+
+message GetDeltaProposalExecutionRequest {
+  string account_id = 1;
+  string proposal_id = 2;
+}
+
+message GetDeltaProposalExecutionResponse {
+  ExecutionEnvelope execution = 1;
+}
+
+message GetCurrentExecutionRequest {
+  string account_id = 1;
+}
+
+message GetCurrentExecutionResponse {
+  optional ExecutionEnvelope execution = 1;
+}
+
+// Session grant fields. The readable expiry and the scope are not sent:
+// Guardian derives both, so a wallet that displayed other values signed a
+// different digest.
+message SessionGrantFields {
+  string signer_commitment = 1;
+  // Hex SEC1-compressed P-256 delegated-signer public key (33 bytes).
+  string session_public_key = 2;
+  // Unix seconds.
+  uint64 issued_at = 3;
+  // Unix seconds.
+  uint64 expires_at = 4;
+  // This Guardian's ACK key commitment for `scheme` (GetPubkey).
+  string guardian_commitment = 5;
+  string network = 6;
+  // The website that asked for the grant, shown to the user by the wallet;
+  // empty outside a browser. Guardian does not check it against requests.
+  string origin = 7;
+}
+
+message CreateSessionRequest {
+  string scheme = 1; // "falcon" or "ecdsa"
+  optional string auth_format = 2; // "raw" (default) or "eip712"
+  optional string public_key = 3; // required for ECDSA
+  string signature = 4;
+  SessionGrantFields grant = 5;
+}
+
+message CreateSessionResponse {
+  string signer_commitment = 1;
+  string expires_at = 2; // RFC 3339 UTC
+  uint32 request_auth_version = 3; // 2; 0 means the server does not report it
+}
+
+message RevokeSessionRequest {}
+
+message RevokeSessionResponse {
+  bool revoked = 1;
+}
+
+message RevokeAllSessionsRequest {
+  // Hex commitment of the wallet key whose sessions end; must be the signing key.
+  string signer_commitment = 1;
+}
+
+message RevokeAllSessionsResponse {
+  // How many active sessions were revoked.
+  uint64 revoked = 1;
 }

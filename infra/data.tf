@@ -21,9 +21,43 @@ data "aws_secretsmanager_secret" "dashboard_cursor" {
   name  = local.dashboard_cursor_secret_name
 }
 
+# The stack's managed prover URL secret as Secrets Manager holds it now, read so a plan that
+# would delete it can be refused (see guardian_execution_enabled). A secret already scheduled
+# for deletion is not listed.
+data "aws_secretsmanager_secrets" "managed_tx_prover_url" {
+  filter {
+    name   = "name"
+    values = [local.tx_prover_url_secret_name]
+  }
+}
+
 data "aws_kms_key" "dashboard_cursor" {
   count  = local.is_prod && data.aws_secretsmanager_secret.dashboard_cursor[0].kms_key_id != "" ? 1 : 0
   key_id = data.aws_secretsmanager_secret.dashboard_cursor[0].kms_key_id
+}
+
+# An operator-supplied prover URL secret, read so a customer-managed KMS key on it can be
+# granted to the task execution role.
+data "aws_secretsmanager_secret" "tx_prover_url" {
+  count = var.guardian_tx_prover_url_secret_arn != "" ? 1 : 0
+  arn   = var.guardian_tx_prover_url_secret_arn
+}
+
+data "aws_kms_key" "tx_prover_url" {
+  count  = var.guardian_tx_prover_url_secret_arn != "" && try(data.aws_secretsmanager_secret.tx_prover_url[0].kms_key_id, "") != "" ? 1 : 0
+  key_id = data.aws_secretsmanager_secret.tx_prover_url[0].kms_key_id
+}
+
+# The policy module secrets, read so a customer-managed KMS key on any of them can be granted to
+# the task runtime role that reads them.
+data "aws_secretsmanager_secret" "module" {
+  for_each = toset(var.guardian_module_secret_names)
+  name     = each.key
+}
+
+data "aws_kms_key" "module_secret" {
+  for_each = toset(compact([for secret in data.aws_secretsmanager_secret.module : secret.kms_key_id]))
+  key_id   = each.key
 }
 
 # Get default VPC if vpc_id is not specified
@@ -88,45 +122,71 @@ locals {
     for subnet_id in local.effective_rds_proxy_subnet_ids : data.aws_subnet.rds_proxy_candidate[subnet_id].availability_zone_id
   ])
 
-  cluster_name                               = var.cluster_name != "" ? var.cluster_name : "${var.stack_name}-cluster"
-  server_service_name                        = var.server_service_name != "" ? var.server_service_name : "${var.stack_name}-server"
-  alb_name                                   = var.alb_name != "" ? var.alb_name : "${var.stack_name}-alb"
-  target_group_name                          = var.target_group_name != "" ? var.target_group_name : "${var.stack_name}-server-tg"
-  grpc_target_group_name                     = "${var.stack_name}-grpc-tg"
-  alb_security_group_name                    = var.alb_security_group_name != "" ? var.alb_security_group_name : "${var.stack_name}-alb-sg"
-  server_security_group_name                 = var.server_security_group_name != "" ? var.server_security_group_name : "${var.stack_name}-server-sg"
-  postgres_security_group_name               = var.postgres_security_group_name != "" ? var.postgres_security_group_name : "${var.stack_name}-postgres-sg"
-  task_execution_role_name                   = var.task_execution_role_name != "" ? var.task_execution_role_name : "${var.stack_name}-ecs-task-execution"
-  task_role_name                             = var.task_role_name != "" ? var.task_role_name : "${var.stack_name}-ecs-task"
-  server_task_family                         = var.server_task_family != "" ? var.server_task_family : "${var.stack_name}-server"
-  server_container_name                      = var.server_container_name != "" ? var.server_container_name : "${var.stack_name}-server"
-  server_log_group_name                      = var.server_log_group_name != "" ? var.server_log_group_name : "/ecs/${local.server_service_name}"
-  cluster_log_group_name                     = "/aws/ecs/${local.cluster_name}/cluster"
-  postgres_identifier_seed                   = lower(replace(var.stack_name, "/[^0-9A-Za-z]/", ""))
-  postgres_identifier_base                   = local.postgres_identifier_seed != "" ? local.postgres_identifier_seed : "guardian"
-  postgres_identifier_default                = substr(can(regex("^[a-z]", local.postgres_identifier_base)) ? local.postgres_identifier_base : "g${local.postgres_identifier_base}", 0, 63)
-  postgres_db                                = var.postgres_db != "" ? var.postgres_db : local.postgres_identifier_default
-  postgres_user                              = var.postgres_user != "" ? var.postgres_user : local.postgres_identifier_default
-  postgres_password                          = var.postgres_password != "" ? var.postgres_password : "${var.stack_name}_dev_password"
-  postgres_port                              = 5432
-  rds_instance_identifier                    = "${var.stack_name}-postgres"
-  rds_subnet_group_name                      = "${var.stack_name}-postgres-subnets"
-  database_secret_name                       = "${var.stack_name}/server/database-url"
-  database_credentials_secret_name           = "${var.stack_name}/server/database-credentials"
-  operator_public_keys_secret_name           = "${var.stack_name}/server/operator-public-keys"
-  evm_allowed_chain_ids_secret_name          = "${var.stack_name}/server/evm-allowed-chain-ids"
-  evm_rpc_urls_secret_name                   = "${var.stack_name}/server/evm-rpc-urls"
-  ack_falcon_secret_name                     = var.guardian_ack_falcon_secret_name != "" ? var.guardian_ack_falcon_secret_name : "${var.stack_name}/server/ack-falcon-secret-key"
-  ack_ecdsa_secret_name                      = var.guardian_ack_ecdsa_secret_name != "" ? var.guardian_ack_ecdsa_secret_name : "${var.stack_name}/server/ack-ecdsa-secret-key"
-  managed_storage_encryption_enabled         = local.is_prod && var.guardian_storage_encryption_secret_name != ""
-  storage_encryption_secret_name             = local.managed_storage_encryption_enabled ? var.guardian_storage_encryption_secret_name : ""
-  dashboard_cursor_secret_name               = var.guardian_dashboard_cursor_secret_name != "" ? var.guardian_dashboard_cursor_secret_name : "${var.stack_name}/server/dashboard-cursor-secret"
-  rds_proxy_name                             = "${var.stack_name}-postgres-proxy"
-  rds_proxy_role_name                        = "${var.stack_name}-rds-proxy"
-  rds_proxy_security_group_name              = "${var.stack_name}-rds-proxy-sg"
-  rds_master_password                        = var.postgres_password != "" ? var.postgres_password : random_password.postgres[0].result
-  effective_rds_instance_class               = var.rds_instance_class != "" ? var.rds_instance_class : (local.is_prod ? "db.r6g.large" : "db.t3.micro")
-  effective_rds_allocated_storage            = var.rds_allocated_storage != null ? var.rds_allocated_storage : (local.is_prod ? 50 : 20)
+  cluster_name                       = var.cluster_name != "" ? var.cluster_name : "${var.stack_name}-cluster"
+  server_service_name                = var.server_service_name != "" ? var.server_service_name : "${var.stack_name}-server"
+  alb_name                           = var.alb_name != "" ? var.alb_name : "${var.stack_name}-alb"
+  target_group_name                  = var.target_group_name != "" ? var.target_group_name : "${var.stack_name}-server-tg"
+  grpc_target_group_name             = "${var.stack_name}-grpc-tg"
+  alb_security_group_name            = var.alb_security_group_name != "" ? var.alb_security_group_name : "${var.stack_name}-alb-sg"
+  server_security_group_name         = var.server_security_group_name != "" ? var.server_security_group_name : "${var.stack_name}-server-sg"
+  postgres_security_group_name       = var.postgres_security_group_name != "" ? var.postgres_security_group_name : "${var.stack_name}-postgres-sg"
+  task_execution_role_name           = var.task_execution_role_name != "" ? var.task_execution_role_name : "${var.stack_name}-ecs-task-execution"
+  task_role_name                     = var.task_role_name != "" ? var.task_role_name : "${var.stack_name}-ecs-task"
+  server_task_family                 = var.server_task_family != "" ? var.server_task_family : "${var.stack_name}-server"
+  server_container_name              = var.server_container_name != "" ? var.server_container_name : "${var.stack_name}-server"
+  server_log_group_name              = var.server_log_group_name != "" ? var.server_log_group_name : "/ecs/${local.server_service_name}"
+  cluster_log_group_name             = "/aws/ecs/${local.cluster_name}/cluster"
+  postgres_identifier_seed           = lower(replace(var.stack_name, "/[^0-9A-Za-z]/", ""))
+  postgres_identifier_base           = local.postgres_identifier_seed != "" ? local.postgres_identifier_seed : "guardian"
+  postgres_identifier_default        = substr(can(regex("^[a-z]", local.postgres_identifier_base)) ? local.postgres_identifier_base : "g${local.postgres_identifier_base}", 0, 63)
+  postgres_db                        = var.postgres_db != "" ? var.postgres_db : local.postgres_identifier_default
+  postgres_user                      = var.postgres_user != "" ? var.postgres_user : local.postgres_identifier_default
+  postgres_password                  = var.postgres_password != "" ? var.postgres_password : "${var.stack_name}_dev_password"
+  postgres_port                      = 5432
+  rds_instance_identifier            = "${var.stack_name}-postgres"
+  rds_subnet_group_name              = "${var.stack_name}-postgres-subnets"
+  database_secret_name               = "${var.stack_name}/server/database-url"
+  database_credentials_secret_name   = "${var.stack_name}/server/database-credentials"
+  operator_public_keys_secret_name   = "${var.stack_name}/server/operator-public-keys"
+  evm_allowed_chain_ids_secret_name  = "${var.stack_name}/server/evm-allowed-chain-ids"
+  evm_rpc_urls_secret_name           = "${var.stack_name}/server/evm-rpc-urls"
+  tx_prover_url_secret_name          = "${var.stack_name}/server/tx-prover-url"
+  ack_falcon_secret_name             = var.guardian_ack_falcon_secret_name != "" ? var.guardian_ack_falcon_secret_name : "${var.stack_name}/server/ack-falcon-secret-key"
+  ack_ecdsa_secret_name              = var.guardian_ack_ecdsa_secret_name != "" ? var.guardian_ack_ecdsa_secret_name : "${var.stack_name}/server/ack-ecdsa-secret-key"
+  managed_storage_encryption_enabled = local.is_prod && var.guardian_storage_encryption_secret_name != ""
+  storage_encryption_secret_name     = local.managed_storage_encryption_enabled ? var.guardian_storage_encryption_secret_name : ""
+  dashboard_cursor_secret_name       = var.guardian_dashboard_cursor_secret_name != "" ? var.guardian_dashboard_cursor_secret_name : "${var.stack_name}/server/dashboard-cursor-secret"
+  rds_proxy_name                     = "${var.stack_name}-postgres-proxy"
+  rds_proxy_role_name                = "${var.stack_name}-rds-proxy"
+  rds_proxy_security_group_name      = "${var.stack_name}-rds-proxy-sg"
+  rds_master_password                = var.postgres_password != "" ? var.postgres_password : random_password.postgres[0].result
+  effective_rds_instance_class       = var.rds_instance_class != "" ? var.rds_instance_class : (local.is_prod ? "db.r6g.large" : "db.t3.micro")
+  effective_rds_allocated_storage    = var.rds_allocated_storage != null ? var.rds_allocated_storage : (local.is_prod ? 50 : 20)
+  effective_server_cpu               = var.server_cpu != null ? var.server_cpu : (local.is_prod ? 2048 : 512)
+  effective_server_memory            = var.server_memory != null ? var.server_memory : local.effective_server_cpu * 2
+  fargate_memory_by_cpu = {
+    "512"   = { min = 1024, max = 4096, step = 1024 }
+    "1024"  = { min = 2048, max = 8192, step = 1024 }
+    "2048"  = { min = 4096, max = 16384, step = 1024 }
+    "4096"  = { min = 8192, max = 30720, step = 1024 }
+    "8192"  = { min = 16384, max = 61440, step = 4096 }
+    "16384" = { min = 32768, max = 122880, step = 8192 }
+  }
+  server_task_size_supported = local.effective_server_cpu == 256 ? contains([512, 1024, 2048], local.effective_server_memory) : try(
+    local.effective_server_memory >= local.fargate_memory_by_cpu[tostring(local.effective_server_cpu)].min &&
+    local.effective_server_memory <= local.fargate_memory_by_cpu[tostring(local.effective_server_cpu)].max &&
+    (local.effective_server_memory - local.fargate_memory_by_cpu[tostring(local.effective_server_cpu)].min) % local.fargate_memory_by_cpu[tostring(local.effective_server_cpu)].step == 0,
+    false
+  )
+  # Account recovery keeps the listeners closed for about 6 minutes at most:
+  # a 5-minute scan budget, up to 35 seconds waiting for a lease a stopped
+  # task left behind, and the writes in progress when the budget ends. 300 is
+  # the longest container start period ECS accepts; five health check retries
+  # at 30 seconds cover the remainder with a margin.
+  server_health_check_start_period_seconds = var.guardian_startup_account_recovery == "off" ? 10 : 300
+  server_health_check_retries              = var.guardian_startup_account_recovery == "off" ? 3 : 5
+  server_health_check_grace_period_seconds = var.guardian_startup_account_recovery == "off" ? 30 : 420
+
   effective_server_desired_count             = var.server_desired_count != null ? var.server_desired_count : (local.is_prod ? 2 : 1)
   effective_server_autoscaling_enabled       = var.server_autoscaling_enabled != null ? var.server_autoscaling_enabled : local.is_prod
   effective_server_autoscaling_min_capacity  = var.server_autoscaling_min_capacity != null ? var.server_autoscaling_min_capacity : local.effective_server_desired_count
@@ -158,6 +218,11 @@ locals {
   evm_allowed_chain_ids_secret_arn                            = var.guardian_evm_allowed_chain_ids_secret_arn != "" ? var.guardian_evm_allowed_chain_ids_secret_arn : (local.managed_evm_allowed_chain_ids_secret_enabled ? aws_secretsmanager_secret.evm_allowed_chain_ids[0].arn : "")
   managed_evm_rpc_urls_secret_enabled                         = var.guardian_evm_rpc_urls_secret_arn == "" && var.guardian_evm_rpc_urls != ""
   evm_rpc_urls_secret_arn                                     = var.guardian_evm_rpc_urls_secret_arn != "" ? var.guardian_evm_rpc_urls_secret_arn : (local.managed_evm_rpc_urls_secret_enabled ? aws_secretsmanager_secret.evm_rpc_urls[0].arn : "")
+  tx_prover_configured                                        = var.guardian_tx_prover_url_secret_arn != "" || var.guardian_tx_prover_url != ""
+  managed_tx_prover_url_secret_exists                         = contains(data.aws_secretsmanager_secrets.managed_tx_prover_url.names, local.tx_prover_url_secret_name)
+  managed_tx_prover_url_secret_enabled                        = var.guardian_tx_prover_url_secret_arn == "" && var.guardian_tx_prover_url != ""
+  tx_prover_url_secret_arn                                    = var.guardian_tx_prover_url_secret_arn != "" ? var.guardian_tx_prover_url_secret_arn : (local.managed_tx_prover_url_secret_enabled ? aws_secretsmanager_secret.tx_prover_url[0].arn : "")
+  tx_prover_url_secret_value_from                             = local.managed_tx_prover_url_secret_enabled ? "${aws_secretsmanager_secret.tx_prover_url[0].arn}:::${aws_secretsmanager_secret_version.tx_prover_url[0].version_id}" : local.tx_prover_url_secret_arn
   managed_operator_public_keys_secret_enabled                 = var.guardian_operator_public_keys_secret_arn == "" && length(var.guardian_operator_public_keys) > 0
   operator_public_keys_secret_arn                             = var.guardian_operator_public_keys_secret_arn != "" ? var.guardian_operator_public_keys_secret_arn : (local.managed_operator_public_keys_secret_enabled ? aws_secretsmanager_secret.operator_public_keys[0].arn : "")
 

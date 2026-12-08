@@ -1,6 +1,3 @@
-// diesel_derives 2.2 QueryableByName emits `field: field`; drop when diesel moves to 2.3.
-#![allow(clippy::redundant_field_names)]
-
 use diesel::sql_types::Text;
 use diesel::{Connection, PgConnection, QueryableByName, RunQueryDsl};
 use std::time::{Duration, Instant};

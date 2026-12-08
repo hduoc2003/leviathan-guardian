@@ -74,6 +74,27 @@ describe('MidenWalletSigner', () => {
     // miden-wallet.ecdsa-recovery.test.ts, which runs the WASM SDK.
   });
 
+  describe('requestAuthFormat', () => {
+    it('follows the localAuthSigner, which signs request auth', () => {
+      const delegate = (requestAuthFormat?: 'eip712'): Signer => ({
+        commitment: '0xlocal',
+        publicKey: '0xlocal',
+        scheme: 'falcon',
+        requestAuthFormat,
+        signAccountIdWithTimestamp: vi.fn(),
+        signCommitment: vi.fn(),
+      });
+
+      expect(new MidenWalletSigner(mockWallet, '0xc', 'falcon').requestAuthFormat).toBeUndefined();
+      expect(
+        new MidenWalletSigner(mockWallet, '0xc', 'falcon', delegate()).requestAuthFormat,
+      ).toBeUndefined();
+      expect(
+        new MidenWalletSigner(mockWallet, '0xc', 'falcon', delegate('eip712')).requestAuthFormat,
+      ).toBe('eip712');
+    });
+  });
+
   describe('signAccountIdWithTimestamp', () => {
     it('should delegate to localAuthSigner when present', async () => {
       const localSigner: Signer = {
@@ -205,6 +226,38 @@ describe('MidenWalletSigner', () => {
       const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'falcon');
       const result = await signer.signCommitment('0x' + 'cc'.repeat(32));
       expect(result).toBe('0xaabbcc');
+    });
+  });
+
+  describe('scheme tag check', () => {
+    const signWith = (scheme: 'ecdsa' | 'falcon', tag: number) => {
+      (mockWallet.signBytes as ReturnType<typeof vi.fn>).mockResolvedValue(
+        new Uint8Array([tag, 0xaa, 0xbb]),
+      );
+      return new MidenWalletSigner(mockWallet, '0xcommitment', scheme).signCommitment(
+        '0x' + 'cc'.repeat(32),
+      );
+    };
+
+    it('rejects an ECDSA signature for a Falcon signer and names the wallet scheme', async () => {
+      await expect(signWith('falcon', 1)).rejects.toThrow(
+        /signed with ecdsa \(3 bytes\) but this signer is configured for falcon; select ecdsa/,
+      );
+    });
+
+    it('rejects a Falcon signature for an ECDSA signer', async () => {
+      await expect(signWith('ecdsa', 2)).rejects.toThrow(
+        /signed with falcon .* configured for ecdsa; select falcon/,
+      );
+    });
+
+    it('accepts a signature whose tag matches the scheme', async () => {
+      await expect(signWith('ecdsa', 1)).resolves.toBe('0xaabb');
+      await expect(signWith('falcon', 2)).resolves.toBe('0xaabb');
+    });
+
+    it('accepts a signature with an unknown tag', async () => {
+      await expect(signWith('falcon', 0)).resolves.toBe('0xaabb');
     });
   });
 });

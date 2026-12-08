@@ -15,7 +15,6 @@ import { createRequire } from 'node:module';
 import { describe, it, expect } from 'vitest';
 import {
   NODE_RPC_FRAGMENT,
-  NOTE_TRANSPORT_COVERED_TAGS_KEY,
   PAGINATION_GUARD_FRAGMENT,
   STORE_ERROR_FRAGMENT,
   TRANSPORT_CONNECTION_FRAGMENT,
@@ -29,7 +28,7 @@ const require = createRequire(import.meta.url);
 describe('recovery classification fragments', () => {
   it('match the error text shipped in the WASM binary', () => {
     const sdkRootDir = dirname(require.resolve('@miden-sdk/miden-sdk/package.json'));
-    const wasm = readFileSync(join(sdkRootDir, 'dist', 'mt', 'assets', 'miden_client_web.wasm'));
+    const wasm = readFileSync(join(sdkRootDir, 'dist', 'st', 'assets', 'miden_client_web.wasm'));
 
     const binaryText = wasm.toString('latin1');
     expect(binaryText).toContain(TRANSPORT_DISABLED_FRAGMENT);
@@ -39,13 +38,5 @@ describe('recovery classification fragments', () => {
     expect(binaryText).toContain(TRANSPORT_NETWORK_FRAGMENT);
     expect(binaryText).toContain(TRANSPORT_CONNECTION_FRAGMENT);
     expect(binaryText).toContain(NODE_RPC_FRAGMENT);
-  });
-
-  // Known gap: client 0.17.1+ dropped this key, so the drain reads only one sync's page budget;
-  // the SDK exposes no transport paging to port the Rust drain.
-  it.fails('still carries the covered-tags key the drain clears', () => {
-    const sdkRootDir = dirname(require.resolve('@miden-sdk/miden-sdk/package.json'));
-    const wasm = readFileSync(join(sdkRootDir, 'dist', 'mt', 'assets', 'miden_client_web.wasm'));
-    expect(wasm.toString('latin1')).toContain(NOTE_TRANSPORT_COVERED_TAGS_KEY);
   });
 });

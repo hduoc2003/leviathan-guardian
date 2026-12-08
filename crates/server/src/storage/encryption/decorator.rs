@@ -7,6 +7,9 @@ use chrono::{DateTime, Utc};
 use super::cipher::StorageCipher;
 use super::envelope::RecordAad;
 use crate::delta_object::{DeltaObject, DeltaStatus};
+use crate::delta_summary::{
+    StoredDeltaMetadata, plain_metadata_from_value, plain_metadata_to_value,
+};
 use crate::state_object::{StateHead, StateObject};
 use crate::storage::{
     AbandonIntent, AccountDeltaCursor, AccountProposalCursor, CandidatePromotion,
@@ -72,10 +75,64 @@ impl EncryptedStorage {
             .cipher
             .encrypt(&aad, &delta.delta_payload)
             .map_err(|e| e.to_string())?;
+        let metadata = match &delta.metadata {
+            Some(StoredDeltaMetadata::Plain(metadata)) => Some(self.seal_metadata(
+                &delta.account_id,
+                delta.nonce,
+                &plain_metadata_to_value(metadata),
+            )?),
+            Some(StoredDeltaMetadata::Sealed(envelope)) => {
+                Some(StoredDeltaMetadata::Sealed(envelope.clone()))
+            }
+            None => None,
+        };
         Ok(DeltaObject {
             delta_payload: payload,
+            metadata,
             ..delta.clone()
         })
+    }
+
+    fn seal_metadata(
+        &self,
+        account_id: &str,
+        nonce: u64,
+        metadata: &serde_json::Value,
+    ) -> Result<StoredDeltaMetadata, String> {
+        let aad = RecordAad::DeltaMetadata { account_id, nonce };
+        self.cipher
+            .encrypt(&aad, metadata)
+            .map(StoredDeltaMetadata::Sealed)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Metadata written before this layer sealed it is still plain in the
+    /// store and is returned as stored. A sealed value that does not open is
+    /// reported and left out, so the delta is still served with its payload.
+    fn open_metadata(
+        &self,
+        account_id: &str,
+        nonce: u64,
+        metadata: Option<StoredDeltaMetadata>,
+    ) -> Option<StoredDeltaMetadata> {
+        match metadata {
+            Some(StoredDeltaMetadata::Sealed(envelope)) => {
+                let aad = RecordAad::DeltaMetadata { account_id, nonce };
+                match self.cipher.decrypt(&aad, &envelope) {
+                    Ok(value) => plain_metadata_from_value(value).map(Into::into),
+                    Err(error) => {
+                        tracing::error!(
+                            account_id,
+                            nonce,
+                            %error,
+                            "Stored delta metadata does not open; serving the delta without it"
+                        );
+                        None
+                    }
+                }
+            }
+            plain => plain,
+        }
     }
 
     fn decrypt_delta(&self, mut delta: DeltaObject) -> Result<DeltaObject, String> {
@@ -89,6 +146,7 @@ impl EncryptedStorage {
                 .map_err(|e| e.to_string())?
         };
         delta.delta_payload = payload;
+        delta.metadata = self.open_metadata(&delta.account_id, delta.nonce, delta.metadata.take());
         Ok(delta)
     }
 
@@ -167,6 +225,39 @@ impl StorageBackend for EncryptedStorage {
         self.inner.pull_state_commitment(account_id).await
     }
 
+    async fn pull_state_commitments_batch(
+        &self,
+        account_ids: &[&str],
+    ) -> Result<HashMap<String, String>, String> {
+        self.inner.pull_state_commitments_batch(account_ids).await
+    }
+
+    // Delta commitments are stored in the clear (only payloads are
+    // encrypted).
+    async fn filter_canonical_post_states(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<std::collections::HashSet<(String, String)>, String> {
+        self.inner.filter_canonical_post_states(pairs).await
+    }
+
+    async fn filter_candidate_post_states(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<std::collections::HashSet<(String, String)>, String> {
+        self.inner.filter_candidate_post_states(pairs).await
+    }
+
+    async fn replace_state(
+        &self,
+        state: &StateObject,
+        expected_commitment: &str,
+    ) -> Result<crate::storage::StateReplace, String> {
+        self.inner
+            .replace_state(&self.encrypt_state(state)?, expected_commitment)
+            .await
+    }
+
     // The nonce is stored in the clear next to the commitment, so the
     // head read and the backfill both pass through without decrypting.
     async fn pull_state_head(&self, account_id: &str) -> Result<StateHead, String> {
@@ -195,6 +286,13 @@ impl StorageBackend for EncryptedStorage {
             .collect()
     }
 
+    async fn pull_state_heads_batch(
+        &self,
+        account_ids: &[&str],
+    ) -> Result<HashMap<String, StateHead>, String> {
+        self.inner.pull_state_heads_batch(account_ids).await
+    }
+
     async fn pull_delta(&self, account_id: &str, nonce: u64) -> Result<DeltaObject, String> {
         let delta = self.inner.pull_delta(account_id, nonce).await?;
         self.decrypt_delta(delta)
@@ -211,6 +309,14 @@ impl StorageBackend for EncryptedStorage {
             .into_iter()
             .map(|delta| self.decrypt_delta(delta))
             .collect()
+    }
+
+    // Forwarded explicitly: the trait default loads and decrypts the full
+    // delta history to answer a yes/no question the status column (kept
+    // in the clear) answers on its own. The worker asks it on every
+    // retain and abandon.
+    async fn has_pending_candidate(&self, account_id: &str) -> Result<bool, String> {
+        self.inner.has_pending_candidate(account_id).await
     }
 
     // Forwarded explicitly: the trait default would route through
@@ -252,6 +358,32 @@ impl StorageBackend for EncryptedStorage {
             .collect()
     }
 
+    async fn pull_superseded_deltas(
+        &self,
+        account_id: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<crate::storage::SupersededDelta>, String> {
+        self.inner
+            .pull_superseded_deltas(account_id, since)
+            .await?
+            .into_iter()
+            .map(|archived| {
+                Ok(crate::storage::SupersededDelta {
+                    delta: self.decrypt_delta(archived.delta)?,
+                    superseded_at: archived.superseded_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn prune_superseded_deltas(
+        &self,
+        account_id: &str,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, String> {
+        self.inner.prune_superseded_deltas(account_id, before).await
+    }
+
     async fn list_accounts_with_recoverable_deltas(
         &self,
         abandoned_since: chrono::DateTime<chrono::Utc>,
@@ -268,6 +400,30 @@ impl StorageBackend for EncryptedStorage {
     ) -> Result<(), String> {
         self.inner
             .submit_delta_proposal(commitment, &self.encrypt_proposal(commitment, proposal)?)
+            .await
+    }
+
+    async fn admit_delta_proposal(
+        &self,
+        admission: crate::storage::ProposalAdmission,
+    ) -> Result<crate::storage::ProposalWrite, String> {
+        let proposal = self.encrypt_proposal(&admission.commitment, &admission.proposal)?;
+        self.inner
+            .admit_delta_proposal(crate::storage::ProposalAdmission {
+                proposal,
+                ..admission
+            })
+            .await
+    }
+
+    async fn viable_request_bytes(
+        &self,
+        account_id: &str,
+        prev_commitment: &str,
+        viable_nonce: Option<u64>,
+    ) -> Result<u64, String> {
+        self.inner
+            .viable_request_bytes(account_id, prev_commitment, viable_nonce)
             .await
     }
 
@@ -305,6 +461,21 @@ impl StorageBackend for EncryptedStorage {
             .await
     }
 
+    async fn update_delta_proposal_if_status(
+        &self,
+        commitment: &str,
+        proposal: &DeltaObject,
+        expected: &DeltaStatus,
+    ) -> Result<bool, String> {
+        self.inner
+            .update_delta_proposal_if_status(
+                commitment,
+                &self.encrypt_proposal(commitment, proposal)?,
+                expected,
+            )
+            .await
+    }
+
     async fn delete_delta_proposal(
         &self,
         account_id: &str,
@@ -323,10 +494,11 @@ impl StorageBackend for EncryptedStorage {
         &self,
         account_id: &str,
         nonce: u64,
+        new_commitment: &str,
         now: &str,
     ) -> Result<AbandonIntent, String> {
         self.inner
-            .request_candidate_abandon(account_id, nonce, now)
+            .request_candidate_abandon(account_id, nonce, new_commitment, now)
             .await
     }
 
@@ -346,9 +518,10 @@ impl StorageBackend for EncryptedStorage {
         metadata: &dyn crate::metadata::MetadataStore,
         delta: &DeltaObject,
         now: &str,
+        policy: crate::storage::CandidatePolicy,
     ) -> Result<CandidateSubmission, String> {
         self.inner
-            .submit_candidate(metadata, &self.encrypt_delta(delta)?, now)
+            .submit_candidate(metadata, &self.encrypt_delta(delta)?, now, policy)
             .await
     }
 
@@ -389,6 +562,106 @@ impl StorageBackend for EncryptedStorage {
         self.inner
             .update_candidate_status(account_id, nonce, status, fence)
             .await
+    }
+
+    async fn create_execution_reservation(
+        &self,
+        reservation: crate::storage::NewExecutionReservation,
+    ) -> Result<crate::storage::ReservationWrite, String> {
+        self.inner.create_execution_reservation(reservation).await
+    }
+
+    async fn renew_execution_reservation(
+        &self,
+        account_id: &str,
+        fence: &LeaseFence,
+        lease_expires_at: DateTime<Utc>,
+        phase: crate::storage::ExecutionPhase,
+    ) -> Result<crate::storage::ReservationUpdate, String> {
+        self.inner
+            .renew_execution_reservation(account_id, fence, lease_expires_at, phase)
+            .await
+    }
+
+    async fn claim_execution_reservation(
+        &self,
+        account_id: &str,
+        expected: &LeaseFence,
+        claimant: &LeaseFence,
+        lease_expires_at: DateTime<Utc>,
+    ) -> Result<crate::storage::ClaimWrite, String> {
+        self.inner
+            .claim_execution_reservation(account_id, expected, claimant, lease_expires_at)
+            .await
+    }
+
+    async fn load_active_execution(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<crate::storage::ExecutionRecord>, String> {
+        self.inner.load_active_execution(account_id).await
+    }
+
+    async fn load_latest_execution(
+        &self,
+        account_id: &str,
+        proposal_id: &str,
+    ) -> Result<Option<crate::storage::ExecutionRecord>, String> {
+        self.inner
+            .load_latest_execution(account_id, proposal_id)
+            .await
+    }
+
+    async fn admit_execution_candidate(
+        &self,
+        metadata: &dyn crate::metadata::MetadataStore,
+        admission: crate::storage::CandidateAdmission,
+    ) -> Result<crate::storage::AdmissionWrite, String> {
+        let admission = crate::storage::CandidateAdmission {
+            delta: self.encrypt_delta(&admission.delta)?,
+            ..admission
+        };
+        self.inner
+            .admit_execution_candidate(metadata, admission)
+            .await
+    }
+
+    async fn resolve_execution(
+        &self,
+        metadata: &dyn crate::metadata::MetadataStore,
+        resolution: crate::storage::ExecutionResolution,
+    ) -> Result<crate::storage::ResolveWrite, String> {
+        self.inner.resolve_execution(metadata, resolution).await
+    }
+
+    async fn fail_execution(
+        &self,
+        resolution: crate::storage::ExecutionResolution,
+    ) -> Result<crate::storage::ResolveWrite, String> {
+        self.inner.fail_execution(resolution).await
+    }
+
+    async fn settle_promoted_execution(
+        &self,
+        account_id: &str,
+        fence: &crate::storage::LeaseFence,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::storage::SettleWrite, String> {
+        self.inner
+            .settle_promoted_execution(account_id, fence, now)
+            .await
+    }
+
+    async fn list_active_executions(&self) -> Result<Vec<crate::storage::ExecutionRecord>, String> {
+        self.inner.list_active_executions().await
+    }
+
+    async fn prune_execution_records(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<usize, String> {
+        self.inner.prune_execution_records(cutoff, limit).await
     }
 
     async fn list_account_deltas_paged(
@@ -481,6 +754,7 @@ impl StorageBackend for EncryptedStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delta_summary::DeltaMetadata;
     use crate::storage::encryption::cipher::Aes256GcmCipher;
     use crate::storage::encryption::key_provider::{InMemoryKeyProvider, StorageKeyProvider};
     use crate::storage::encryption::marker::{EncryptionMarker, MarkerStore, apply_startup_guard};
@@ -552,6 +826,42 @@ mod tests {
         assert_eq!(
             enc.pull_delta("acct1", 1).await.unwrap().delta_payload,
             json!({ "move": 7 })
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_state_seals_the_payload_and_compares_the_plain_commitment() {
+        let (_dir, fs) = fs_backend().await;
+        let inner: Arc<dyn StorageBackend> = Arc::new(fs);
+        let enc = encrypted(inner.clone());
+
+        let mut stored = state("acct1", "first-secret");
+        stored.commitment = "0xstored".to_string();
+        enc.submit_state(&stored).await.unwrap();
+
+        let mut next = state("acct1", "second-secret");
+        next.commitment = "0xnext".to_string();
+        assert_eq!(
+            enc.replace_state(&next, "0xother").await.unwrap(),
+            crate::storage::StateReplace::StateMoved {
+                current: "0xstored".to_string()
+            }
+        );
+        assert_eq!(
+            enc.replace_state(&next, "0xstored").await.unwrap(),
+            crate::storage::StateReplace::Replaced
+        );
+
+        let raw = inner.pull_state("acct1").await.unwrap();
+        assert_eq!(raw.commitment, "0xnext");
+        assert!(
+            raw.state_json.get("ct").is_some(),
+            "payload must be an envelope"
+        );
+        assert!(!raw.state_json.to_string().contains("second-secret"));
+        assert_eq!(
+            enc.pull_state("acct1").await.unwrap().state_json,
+            json!({ "secret": "second-secret" })
         );
     }
 
@@ -644,6 +954,43 @@ mod tests {
             .unwrap();
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].delta_payload, json!({ "move": 2 }));
+    }
+
+    #[tokio::test]
+    async fn has_pending_candidate_never_decrypts() {
+        let (_dir, fs) = fs_backend().await;
+        let inner: Arc<dyn StorageBackend> = Arc::new(fs);
+        let enc = encrypted(inner.clone());
+
+        enc.submit_delta(&DeltaObject {
+            account_id: "acct1".to_string(),
+            nonce: 1,
+            delta_payload: json!({ "move": 1 }),
+            status: DeltaStatus::canonical("2024-01-01T00:00:00Z".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        enc.submit_delta(&DeltaObject {
+            account_id: "acct1".to_string(),
+            nonce: 2,
+            delta_payload: json!({ "move": 2 }),
+            status: DeltaStatus::candidate("2024-01-01T00:00:00Z".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // A decorator holding another key cannot open a single payload, yet
+        // answers from the status the store keeps in the clear: the check
+        // reaches the backend instead of decrypting the history.
+        let other_key = EncryptedStorage::new(
+            inner.clone(),
+            Arc::new(Aes256GcmCipher::new(provider_with(9, "k1"))),
+        );
+        assert!(other_key.pull_deltas_after("acct1", 0).await.is_err());
+        assert!(other_key.has_pending_candidate("acct1").await.unwrap());
+        assert!(!other_key.has_pending_candidate("acct2").await.unwrap());
     }
 
     #[tokio::test]
@@ -776,5 +1123,251 @@ mod tests {
 
         assert!(fs.pull_all_delta_proposals("acct1").await.is_err());
         assert!(fs.pull_pending_proposals("acct1").await.is_err());
+    }
+
+    fn delta_metadata() -> DeltaMetadata {
+        plain_metadata_from_value(json!({
+            "category": "asset_transfer",
+            "assets": [{ "asset_id": "0xfaucet", "kind": "fungible", "amount": "-250000" }],
+            "counterparty": { "account_id": "0xrecipient", "direction": "out" },
+            "note_counts": { "input": 0, "output": 1 },
+            "proposal": { "proposal_type": "p2id", "description": "quarterly transfer" }
+        }))
+        .expect("metadata parses")
+    }
+
+    fn delta_with_metadata(account: &str, nonce: u64) -> DeltaObject {
+        DeltaObject {
+            account_id: account.to_string(),
+            nonce,
+            delta_payload: json!({ "move": nonce }),
+            status: DeltaStatus::canonical("2026-11-19T10:00:00Z".to_string()),
+            metadata: Some(delta_metadata().into()),
+            ..Default::default()
+        }
+    }
+
+    fn is_sealed(delta: &DeltaObject) -> bool {
+        matches!(delta.metadata, Some(StoredDeltaMetadata::Sealed(_)))
+    }
+
+    #[tokio::test]
+    async fn delta_metadata_is_sealed_at_rest_and_roundtrips() {
+        let (_dir, fs) = fs_backend().await;
+        let inner: Arc<dyn StorageBackend> = Arc::new(fs);
+        let enc = encrypted(inner.clone());
+
+        enc.submit_delta(&delta_with_metadata("acct1", 1))
+            .await
+            .unwrap();
+
+        let raw = inner.pull_delta("acct1", 1).await.unwrap();
+        assert!(is_sealed(&raw));
+        let stored = serde_json::to_string(&raw).unwrap();
+        for plain in [
+            "0xrecipient",
+            "-250000",
+            "quarterly transfer",
+            "asset_transfer",
+        ] {
+            assert!(!stored.contains(plain), "{plain} is stored in the clear");
+        }
+        assert_eq!(
+            enc.pull_delta("acct1", 1).await.unwrap().plain_metadata(),
+            Some(&delta_metadata())
+        );
+    }
+
+    #[tokio::test]
+    async fn sealed_delta_metadata_is_served_only_for_its_own_delta() {
+        let (_dir, fs) = fs_backend().await;
+        let inner: Arc<dyn StorageBackend> = Arc::new(fs);
+        let enc = encrypted(inner.clone());
+
+        enc.submit_delta(&delta_with_metadata("acct1", 1))
+            .await
+            .unwrap();
+        enc.submit_delta(&delta_with_metadata("acct1", 2))
+            .await
+            .unwrap();
+
+        let first = inner.pull_delta("acct1", 1).await.unwrap();
+        let mut second = inner.pull_delta("acct1", 2).await.unwrap();
+        for foreign in [
+            first.metadata.clone().expect("sealed metadata"),
+            StoredDeltaMetadata::Sealed(first.delta_payload.clone()),
+        ] {
+            second.metadata = Some(foreign);
+            inner.submit_delta(&second).await.unwrap();
+
+            let served = enc.pull_delta("acct1", 2).await.unwrap();
+            assert_eq!(served.delta_payload, json!({ "move": 2 }));
+            assert_eq!(served.metadata, None);
+            assert_eq!(enc.pull_deltas_after("acct1", 1).await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn delta_with_incomplete_stored_metadata_is_served_without_it() {
+        let (_dir, fs) = fs_backend().await;
+        let inner: Arc<dyn StorageBackend> = Arc::new(fs);
+        let enc = encrypted(inner.clone());
+
+        enc.submit_delta(&delta_with_metadata("acct1", 1))
+            .await
+            .unwrap();
+        let mut stored = inner.pull_delta("acct1", 1).await.unwrap();
+        let Some(StoredDeltaMetadata::Sealed(mut envelope)) = stored.metadata.take() else {
+            panic!("metadata is stored sealed");
+        };
+        envelope.as_object_mut().unwrap().remove("ct");
+        stored.metadata = Some(StoredDeltaMetadata::Sealed(envelope));
+        inner.submit_delta(&stored).await.unwrap();
+
+        let served = enc.pull_delta("acct1", 1).await.unwrap();
+        assert_eq!(served.delta_payload, json!({ "move": 1 }));
+        assert_eq!(served.metadata, None);
+        assert_eq!(enc.pull_deltas_after("acct1", 1).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stored_plain_delta_metadata_is_read_as_stored() {
+        let (_dir, fs) = fs_backend().await;
+        let inner: Arc<dyn StorageBackend> = Arc::new(fs);
+        let enc = encrypted(inner.clone());
+
+        let mut stored = enc.encrypt_delta(&delta_with_metadata("acct1", 1)).unwrap();
+        stored.metadata = Some(delta_metadata().into());
+        inner.submit_delta(&stored).await.unwrap();
+        enc.submit_delta(&delta_with_metadata("acct1", 2))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            enc.pull_delta("acct1", 1).await.unwrap().plain_metadata(),
+            Some(&delta_metadata())
+        );
+
+        assert!(!is_sealed(&inner.pull_delta("acct1", 1).await.unwrap()));
+        assert!(is_sealed(&inner.pull_delta("acct1", 2).await.unwrap()));
+    }
+
+    #[cfg(feature = "postgres")]
+    mod postgres {
+        use super::*;
+        use crate::storage::EVERY_ARCHIVED_DELTA;
+        use crate::storage::encryption::is_envelope;
+        use crate::storage::postgres::PostgresService;
+        use crate::testing::pg::test_database_url;
+        use diesel::sql_types::{BigInt, Jsonb, Nullable, Text};
+        use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+
+        async fn insert_account(conn: &mut AsyncPgConnection, account_id: &str) {
+            diesel::sql_query(
+                "INSERT INTO account_metadata \
+                 (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
+                 VALUES ($1, '{}'::jsonb, '{}'::jsonb, now(), now(), false)",
+            )
+            .bind::<Text, _>(account_id)
+            .execute(conn)
+            .await
+            .expect("insert metadata row");
+        }
+
+        #[derive(diesel::QueryableByName)]
+        struct StoredMetadata {
+            #[diesel(sql_type = Nullable<Jsonb>)]
+            metadata: Option<serde_json::Value>,
+        }
+
+        async fn stored_metadata(
+            conn: &mut AsyncPgConnection,
+            table: &str,
+            account_id: &str,
+            nonce: i64,
+        ) -> serde_json::Value {
+            diesel::sql_query(format!(
+                "SELECT metadata FROM {table} WHERE account_id = $1 AND nonce = $2"
+            ))
+            .bind::<Text, _>(account_id)
+            .bind::<BigInt, _>(nonce)
+            .get_result::<StoredMetadata>(conn)
+            .await
+            .expect("stored row")
+            .metadata
+            .expect("stored metadata")
+        }
+
+        #[tokio::test]
+        #[ignore]
+        async fn delta_metadata_is_sealed_in_the_column_and_stored_plain_values_are_read() {
+            let url = test_database_url().await;
+            let service = PostgresService::new(&url, 4).await.expect("storage");
+            let account_id = format!("0xsealed{}", Utc::now().timestamp_micros());
+            let mut conn = AsyncPgConnection::establish(&url).await.expect("conn");
+            insert_account(&mut conn, &account_id).await;
+
+            let inner: Arc<dyn StorageBackend> = Arc::new(service);
+            let enc = encrypted(inner.clone());
+            let plain = plain_metadata_to_value(&delta_metadata());
+
+            enc.submit_delta(&delta_with_metadata(&account_id, 1))
+                .await
+                .unwrap();
+            let stored = stored_metadata(&mut conn, "deltas", &account_id, 1).await;
+            assert!(is_envelope(&stored), "{stored}");
+            assert_eq!(
+                enc.pull_delta(&account_id, 1)
+                    .await
+                    .unwrap()
+                    .plain_metadata(),
+                Some(&delta_metadata())
+            );
+
+            let mut legacy = enc
+                .encrypt_delta(&delta_with_metadata(&account_id, 2))
+                .unwrap();
+            legacy.metadata = Some(delta_metadata().into());
+            inner.submit_delta(&legacy).await.unwrap();
+            diesel::sql_query(
+                "INSERT INTO superseded_deltas \
+                 (account_id, nonce, prev_commitment, new_commitment, delta_payload, ack_sig, \
+                  status, status_kind, status_timestamp, metadata, superseded_at) \
+                 SELECT account_id, nonce, prev_commitment, new_commitment, delta_payload, \
+                        ack_sig, status, status_kind, status_timestamp, metadata, now() \
+                 FROM deltas WHERE account_id = $1",
+            )
+            .bind::<Text, _>(&account_id)
+            .execute(&mut conn)
+            .await
+            .expect("archive row");
+            assert_eq!(
+                stored_metadata(&mut conn, "deltas", &account_id, 2).await,
+                plain
+            );
+            assert_eq!(
+                enc.pull_delta(&account_id, 2)
+                    .await
+                    .unwrap()
+                    .plain_metadata(),
+                Some(&delta_metadata())
+            );
+
+            assert!(is_envelope(
+                &stored_metadata(&mut conn, "superseded_deltas", &account_id, 1).await
+            ));
+            assert_eq!(
+                stored_metadata(&mut conn, "superseded_deltas", &account_id, 2).await,
+                plain
+            );
+            let archived = enc
+                .pull_superseded_deltas(&account_id, EVERY_ARCHIVED_DELTA)
+                .await
+                .unwrap();
+            assert_eq!(archived.len(), 2);
+            for archived in &archived {
+                assert_eq!(archived.delta.plain_metadata(), Some(&delta_metadata()));
+            }
+        }
     }
 }

@@ -62,6 +62,10 @@ fn decode_recoverable_reason(status: &DeltaStatus) -> &'static str {
             reason: Some(RetainReason::Diverged),
             ..
         } => "diverged",
+        DeltaStatus::Retained {
+            reason: Some(RetainReason::Orphaned),
+            ..
+        } => "orphaned",
         DeltaStatus::Retained { reason: None, .. } => "unrecorded",
         status if status.is_client_abandoned() => "client_abandoned",
         _ => "unrecorded",
@@ -81,7 +85,190 @@ pub(super) fn reconcile_due(age_seconds: u64, interval_seconds: u64) -> bool {
     age_seconds % backoff < interval_seconds.max(1)
 }
 
+/// A row the reconcile pass may promote: a retained or client-abandoned
+/// `deltas` row, or an archived superseded delta, with the promotion kind
+/// that targets it and its age.
+#[derive(Debug, Clone)]
+struct Recoverable {
+    age_seconds: u64,
+    delta: DeltaObject,
+    source: crate::storage::PromotableKind,
+}
+
+/// Walk the recoverable rows by their stored commitments from the stored
+/// base to the observed on-chain commitment (issue #17). At each hop the
+/// rows whose `prev_commitment` is the running commitment are tried, the one
+/// whose hint is `on_chain` first, then by nonce; a hop that leads nowhere
+/// is backed out and the next one tried. Backing out matters once archived
+/// superseded deltas take part: an archived row and the row that replaced it
+/// share a nonce and a base, and only the one that landed reaches the chain.
+/// Rows that share a nonce and a hint at the same hop (an archived row and
+/// its identical resubmission) lead to the same subtree, so only the first
+/// is walked; retrying each copy would cost copies^depth when the chain head
+/// is unreachable. Returns the rows on the path, base-first, or an empty
+/// path when the hints do not link the base to the chain head. No two rows
+/// on a path share a nonce, and the walk is bounded by the number of rows.
+fn select_recoverable_path(
+    stored_commitment: &str,
+    on_chain: &str,
+    live: &[Recoverable],
+) -> Vec<Recoverable> {
+    fn walk(running: &str, on_chain: &str, live: &[Recoverable], path: &mut Vec<usize>) -> bool {
+        if path.len() >= live.len() {
+            return false;
+        }
+        let mut chaining: Vec<usize> = (0..live.len())
+            .filter(|&index| {
+                let delta = &live[index].delta;
+                delta.prev_commitment == running
+                    && delta.new_commitment.is_some()
+                    && !path
+                        .iter()
+                        .any(|&taken| live[taken].delta.nonce == delta.nonce)
+            })
+            .collect();
+        chaining.sort_by_key(|&index| {
+            let delta = &live[index].delta;
+            (
+                delta.new_commitment.as_deref() != Some(on_chain),
+                delta.nonce,
+            )
+        });
+        let mut tried: Vec<(u64, &str)> = Vec::new();
+        for index in chaining {
+            let delta = &live[index].delta;
+            let next = delta
+                .new_commitment
+                .as_deref()
+                .expect("filtered to rows with a stored hint");
+            if tried.contains(&(delta.nonce, next)) {
+                continue;
+            }
+            tried.push((delta.nonce, next));
+            path.push(index);
+            if next == on_chain || walk(next, on_chain, live, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+
+    let mut path = Vec::new();
+    if walk(stored_commitment, on_chain, live, &mut path) {
+        path.into_iter().map(|index| live[index].clone()).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 impl DeltasProcessorBase {
+    /// Promote a multi-row recoverable path (issue #17): reconstruct hop
+    /// by hop from the stored base, requiring every hop to reproduce its
+    /// row's stored hint and the last to reproduce the on-chain
+    /// commitment, then promote the rows in order through the same
+    /// fenced write the single-row path uses. A hop that fails to
+    /// reproduce defers the whole path — nothing is promoted on a
+    /// partially verified chain.
+    async fn reconcile_recoverable_path(
+        &self,
+        current_state: StateObject,
+        on_chain: &str,
+        path: Vec<Recoverable>,
+    ) -> Result<()> {
+        let account_id = current_state.account_id.clone();
+        let mut reconstructed: Vec<(Recoverable, AppliedState)> = Vec::with_capacity(path.len());
+        let mut base_json = current_state.state_json;
+        for row in path {
+            let delta = &row.delta;
+            let applied = {
+                let client = self.state.network_client.clone();
+                let prev_state_json = base_json.clone();
+                let delta_payload = Arc::new(delta.delta_payload.clone());
+                crate::network::reconstructor()
+                    .run_background(move || client.apply_delta(&prev_state_json, &delta_payload))
+                    .await
+            };
+            let applied = match applied {
+                Ok(applied) => applied,
+                Err(e) => {
+                    tracing::info!(
+                        event = "reconcile_deferred",
+                        reason = "base_no_longer_applies",
+                        account_id = %crate::account_address::display(&account_id),
+                        nonce = delta.nonce,
+                        error = %GuardianError::from(e),
+                        "Recoverable chain hop no longer applies to its base; deferring the path"
+                    );
+                    record_candidate_outcome(
+                        crate::metrics::labels::CandidateOutcome::ReconcileDeferred,
+                    );
+                    return Ok(());
+                }
+            };
+            if delta.new_commitment.as_deref() != Some(applied.commitment.as_str()) {
+                tracing::info!(
+                    event = "reconcile_deferred",
+                    reason = "recomputed_commitment_mismatch",
+                    account_id = %crate::account_address::display(&account_id),
+                    nonce = delta.nonce,
+                    "Recoverable chain hop reconstructs to a commitment other than its \
+                     stored hint; deferring the path"
+                );
+                record_candidate_outcome(
+                    crate::metrics::labels::CandidateOutcome::ReconcileDeferred,
+                );
+                return Ok(());
+            }
+            base_json = applied.state_json.clone();
+            reconstructed.push((row, applied));
+        }
+        let Some((_, final_state)) = reconstructed.last() else {
+            return Ok(());
+        };
+        let final_commitment = &final_state.commitment;
+        if final_commitment != on_chain {
+            tracing::info!(
+                event = "reconcile_deferred",
+                reason = "recomputed_commitment_mismatch",
+                account_id = %crate::account_address::display(&account_id),
+                on_chain = %on_chain,
+                recomputed = %final_commitment,
+                "Recoverable chain reconstructs to a commitment the chain does not show; deferring"
+            );
+            record_candidate_outcome(crate::metrics::labels::CandidateOutcome::ReconcileDeferred);
+            return Ok(());
+        }
+
+        let hops = reconstructed.len();
+        tracing::info!(
+            event = "reconcile_promoted",
+            account_id = %crate::account_address::display(&account_id),
+            hops,
+            on_chain = %on_chain,
+            "Recoverable chain now verifies against the on-chain commitment; \
+             promoting the recovered path in order"
+        );
+        for (row, applied) in reconstructed {
+            tracing::info!(
+                event = "reconcile_promoted",
+                account_id = %crate::account_address::display(&account_id),
+                nonce = row.delta.nonce,
+                retention_reason = decode_recoverable_reason(&row.delta.status),
+                superseded = row.source == crate::storage::PromotableKind::Superseded,
+                "Promoting recoverable chain hop"
+            );
+            self.canonicalize_verified_delta(
+                row.delta,
+                applied,
+                row.source,
+                crate::metrics::labels::CandidateOutcome::Reconciled,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     fn recoverable_age_seconds(&self, delta: &DeltaObject, now: DateTime<Utc>) -> Option<u64> {
         let timestamp = match &delta.status {
             DeltaStatus::Retained { timestamp, .. } => timestamp,
@@ -96,17 +283,9 @@ impl DeltasProcessorBase {
         Some(age.num_seconds().max(0) as u64)
     }
 
-    /// The oldest client-abandoned discard timestamp still in scope for
-    /// reconciliation: abandoned rows are kept as history forever, so
-    /// the TTL bounds the scan, not their lifetime.
+    /// See [`crate::storage::abandoned_cutoff`].
     fn abandoned_cutoff(&self, now: DateTime<Utc>) -> DateTime<Utc> {
-        // An unrepresentable TTL (e.g. the test processor's u64::MAX)
-        // means "no cutoff": everything since the epoch is in scope.
-        i64::try_from(self.retained_ttl_seconds)
-            .ok()
-            .and_then(chrono::Duration::try_seconds)
-            .and_then(|ttl| now.checked_sub_signed(ttl))
-            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+        crate::storage::abandoned_cutoff(self.retained_ttl_seconds, now)
     }
 
     /// One reconcile pass: list accounts with recoverable rows, visit at
@@ -239,7 +418,38 @@ impl DeltasProcessorBase {
             .map_err(|e| {
                 GuardianError::StorageError(format!("Failed to pull recoverable deltas: {e}"))
             })?;
-        if recoverable.is_empty() {
+
+        // Archived superseded deltas (a resubmission replaced them at
+        // their nonce) stay recoverable for the retention TTL, counted from
+        // when they were superseded; older ones are pruned here.
+        match self
+            .state
+            .storage
+            .prune_superseded_deltas(account_id, cutoff)
+            .await
+        {
+            Ok(0) => {}
+            Ok(pruned) => tracing::info!(
+                event = "reconcile_superseded_pruned",
+                account_id = %crate::account_address::display(account_id),
+                pruned,
+                "Pruned superseded deltas past the retention TTL"
+            ),
+            Err(e) => tracing::warn!(
+                account_id = %crate::account_address::display(account_id),
+                error = %e,
+                "Failed to prune expired superseded deltas"
+            ),
+        }
+        let superseded = self
+            .state
+            .storage
+            .pull_superseded_deltas(account_id, cutoff)
+            .await
+            .map_err(|e| {
+                GuardianError::StorageError(format!("Failed to pull superseded deltas: {e}"))
+            })?;
+        if recoverable.is_empty() && superseded.is_empty() {
             return Ok(());
         }
 
@@ -250,7 +460,7 @@ impl DeltasProcessorBase {
         // normally never reach here (the read is cutoff-filtered); if
         // one does, it is skipped, not deleted — abandoned discards are
         // preserved history (issue #319).
-        let mut live: Vec<(u64, DeltaObject)> = Vec::new();
+        let mut live: Vec<Recoverable> = Vec::new();
         let mut first_error: Option<GuardianError> = None;
         for delta in recoverable {
             let age = self.recoverable_age_seconds(&delta, now);
@@ -277,6 +487,9 @@ impl DeltasProcessorBase {
                         );
                     }
                     Ok(CanonicalWrite::StaleLease) => return Err(Self::stale_lease_error(&delta)),
+                    Ok(CanonicalWrite::ProtectedByExecution) => {
+                        Self::log_protected_by_execution(&delta, "reconcile_expiry");
+                    }
                     Ok(CanonicalWrite::NotCandidate) => {
                         Self::log_not_candidate(&delta, "reconcile_expiry");
                     }
@@ -292,9 +505,26 @@ impl DeltasProcessorBase {
                 }
                 continue;
             }
-            live.push((age.unwrap_or(0), delta));
+            live.push(Recoverable {
+                age_seconds: age.unwrap_or(0),
+                source: crate::storage::PromotableKind::of(&delta.status),
+                delta,
+            });
         }
-        let Some(min_age) = live.iter().map(|(age, _)| *age).min() else {
+        // An archived row's age counts from its supersede, not from when it
+        // was parked: a long-parked row that was just superseded gets the
+        // warm-period probe cadence a fresh recoverable row gets.
+        for archived in superseded {
+            live.push(Recoverable {
+                age_seconds: now
+                    .signed_duration_since(archived.superseded_at)
+                    .num_seconds()
+                    .max(0) as u64,
+                source: crate::storage::PromotableKind::Superseded,
+                delta: archived.delta,
+            });
+        }
+        let Some(min_age) = live.iter().map(|row| row.age_seconds).min() else {
             return first_error.map_or(Ok(()), Err);
         };
 
@@ -309,9 +539,9 @@ impl DeltasProcessorBase {
         // deletes the matching proposal after its committed status flip,
         // and a failed delete there would otherwise strand the proposal
         // as `pending` forever once a resubmission supersedes the row.
-        for (_, delta) in &live {
-            if delta.status.is_retained() {
-                let _ = self.delete_matching_proposal(delta).await;
+        for row in &live {
+            if row.source == crate::storage::PromotableKind::Retained {
+                let _ = self.delete_matching_proposal(&row.delta).await;
             }
         }
 
@@ -384,14 +614,33 @@ impl DeltasProcessorBase {
     /// hint alone never promotes: the reconstruction must reproduce the
     /// observed commitment from the stored base. Rows without a stored
     /// hint fall back to reconstruct-and-compare.
+    ///
+    /// Recoverable rows may also form a chain (issue #17): a parked
+    /// predecessor followed by its orphaned successors. When the stored
+    /// hints link the stored base to the on-chain commitment through
+    /// more than one row, the whole path is reconstructed step by step
+    /// and promoted in order — each hop must reproduce its row's hint,
+    /// and the last must reproduce the on-chain commitment.
     async fn reconcile_chain_advance(
         &self,
         account_id: &str,
         current_state: StateObject,
         on_chain: &str,
-        live: Vec<(u64, DeltaObject)>,
+        live: Vec<Recoverable>,
     ) -> Result<()> {
-        for (age_seconds, delta) in live {
+        let path = select_recoverable_path(&current_state.commitment, on_chain, &live);
+        if path.len() > 1 {
+            return self
+                .reconcile_recoverable_path(current_state, on_chain, path)
+                .await;
+        }
+
+        for row in live {
+            let Recoverable {
+                age_seconds,
+                delta,
+                source,
+            } = row;
             // A row that no longer chains from the stored base is
             // structurally obsolete (e.g. the base moved out-of-band via
             // configure): it can never promote and ages out through the
@@ -487,6 +736,7 @@ impl DeltasProcessorBase {
                 .canonicalize_verified_delta(
                     delta,
                     applied,
+                    source,
                     crate::metrics::labels::CandidateOutcome::Reconciled,
                 )
                 .await;
@@ -533,6 +783,136 @@ mod tests {
         assert_eq!(reconcile_backoff_seconds(3600), 600);
         assert_eq!(reconcile_backoff_seconds(86_400), 600);
         assert_eq!(reconcile_backoff_seconds(u64::MAX), 600);
+    }
+
+    fn recoverable(nonce: u64, prev: &str, new: Option<&str>) -> Recoverable {
+        Recoverable {
+            age_seconds: 0,
+            source: crate::storage::PromotableKind::Retained,
+            delta: DeltaObject {
+                account_id: "0xacc".to_string(),
+                nonce,
+                prev_commitment: prev.to_string(),
+                new_commitment: new.map(str::to_string),
+                delta_payload: serde_json::json!({}),
+                ack_sig: String::new(),
+                ack_pubkey: String::new(),
+                ack_scheme: String::new(),
+                status: DeltaStatus::retained(
+                    "2026-01-01T00:00:00Z".to_string(),
+                    crate::delta_object::RetainReason::Orphaned,
+                ),
+                metadata: None,
+            },
+        }
+    }
+
+    fn nonces(path: &[Recoverable]) -> Vec<u64> {
+        path.iter().map(|row| row.delta.nonce).collect()
+    }
+
+    #[test]
+    fn recoverable_path_backs_out_of_a_superseded_branch() {
+        // An archived superseded delta and the row that replaced it share
+        // nonce 1 and the base. Only the archived one leads to the chain
+        // head (through nonce 2), so the walk must back out of the
+        // replacement's dead end instead of giving up.
+        let mut archived = recoverable(1, "0xbase", Some("0xa1"));
+        archived.source = crate::storage::PromotableKind::Superseded;
+        let live = vec![
+            recoverable(1, "0xbase", Some("0xb1")),
+            archived,
+            recoverable(2, "0xa1", Some("0xa2")),
+        ];
+        let path = select_recoverable_path("0xbase", "0xa2", &live);
+        assert_eq!(nonces(&path), vec![1, 2]);
+        assert_eq!(path[0].source, crate::storage::PromotableKind::Superseded);
+        assert_eq!(path[0].delta.new_commitment.as_deref(), Some("0xa1"));
+    }
+
+    #[test]
+    fn recoverable_path_links_base_to_chain_head_through_hints() {
+        let live = vec![
+            recoverable(2, "0xc1", Some("0xc2")),
+            recoverable(1, "0xbase", Some("0xc1")),
+            recoverable(3, "0xc2", Some("0xc3")),
+        ];
+        assert_eq!(
+            nonces(&select_recoverable_path("0xbase", "0xc2", &live)),
+            vec![1, 2]
+        );
+        assert_eq!(
+            nonces(&select_recoverable_path("0xbase", "0xc3", &live)),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            nonces(&select_recoverable_path("0xbase", "0xc1", &live)),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn recoverable_path_prefers_the_hop_that_reaches_the_chain_head() {
+        // Two rows chain from the base; the one whose hint is on-chain
+        // wins over the lower nonce.
+        let live = vec![
+            recoverable(1, "0xbase", Some("0xdead")),
+            recoverable(2, "0xbase", Some("0xc2")),
+        ];
+        assert_eq!(
+            nonces(&select_recoverable_path("0xbase", "0xc2", &live)),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn recoverable_path_is_empty_when_hints_do_not_reach_the_chain() {
+        let live = vec![
+            recoverable(1, "0xbase", Some("0xc1")),
+            recoverable(2, "0xc1", None),
+            recoverable(3, "0xelsewhere", Some("0xc3")),
+        ];
+        assert!(select_recoverable_path("0xbase", "0xc3", &live).is_empty());
+        assert!(select_recoverable_path("0xbase", "0xc9", &live).is_empty());
+        assert!(select_recoverable_path("0xbase", "0xc1", &[]).is_empty());
+    }
+
+    #[test]
+    fn recoverable_path_walks_identical_copies_of_a_hop_once() {
+        // Every hop is held three times (an archived row and identical
+        // resubmissions). Walking each copy would visit 3^16 paths before
+        // giving up on an unreachable head; one walk per (nonce, hint)
+        // returns at once and still promotes the first copy of each hop.
+        let hints: Vec<String> = (0..=16).map(|hop| format!("0xc{hop}")).collect();
+        let live: Vec<Recoverable> = (1..=16u64)
+            .flat_map(|nonce| {
+                let prev = if nonce == 1 {
+                    "0xbase"
+                } else {
+                    hints[nonce as usize - 1].as_str()
+                };
+                let new = hints[nonce as usize].as_str();
+                (0..3).map(move |copy| {
+                    let mut row = recoverable(nonce, prev, Some(new));
+                    row.age_seconds = copy;
+                    row
+                })
+            })
+            .collect();
+
+        assert!(select_recoverable_path("0xbase", "0xelsewhere", &live).is_empty());
+        let path = select_recoverable_path("0xbase", "0xc16", &live);
+        assert_eq!(nonces(&path), (1..=16).collect::<Vec<_>>());
+        assert!(path.iter().all(|row| row.age_seconds == 0));
+    }
+
+    #[test]
+    fn recoverable_path_terminates_on_a_hint_cycle() {
+        let live = vec![
+            recoverable(1, "0xbase", Some("0xc1")),
+            recoverable(2, "0xc1", Some("0xbase")),
+        ];
+        assert!(select_recoverable_path("0xbase", "0xc9", &live).is_empty());
     }
 
     #[test]

@@ -1,18 +1,22 @@
 //! Builder pattern for constructing MultisigClient instances.
 
+use crate::transaction::ProposalExecutionMode;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use miden_client::builder::ClientBuilder;
 use miden_client::grpc_support::{
-    DEFAULT_GRPC_TIMEOUT_MS, DEVNET_PROVER_ENDPOINT, TESTNET_PROVER_ENDPOINT,
+    DEFAULT_GRPC_TIMEOUT_MS, DEVNET_PROVER_ENDPOINT, MAINNET_PROVER_ENDPOINT,
+    TESTNET_PROVER_ENDPOINT,
 };
 use miden_client::keystore::FilesystemKeyStore;
 use miden_client::note_transport::grpc::GrpcNoteTransportClient;
 use miden_client::note_transport::{
-    NOTE_TRANSPORT_DEVNET_ENDPOINT, NOTE_TRANSPORT_TESTNET_ENDPOINT, NoteTransportClient,
+    NOTE_TRANSPORT_DEVNET_ENDPOINT, NOTE_TRANSPORT_MAINNET_ENDPOINT,
+    NOTE_TRANSPORT_TESTNET_ENDPOINT, NoteTransportClient,
 };
 use miden_client::rpc::{Endpoint, GrpcClient, NodeRpcClient};
+use miden_client::store::Store;
 use miden_client_sqlite_store::SqliteStore;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey as EcdsaSecretKey;
 use miden_protocol::crypto::dsa::falcon512_poseidon2::SecretKey;
@@ -21,10 +25,16 @@ use crate::MidenSdkClient;
 use crate::client::MultisigClient;
 use crate::error::{MultisigError, Result};
 use crate::keystore::{EcdsaGuardianKeyStore, GuardianKeyStore, KeyManager};
+use crate::networks::MidenCedar;
 use crate::prover::{ProverConfig, ProverSelection, RetryingTransactionProver};
 use crate::rpc::{
     RetryingNodeRpcClient, RpcConfig, RpcSelection, configured_note_transport_client,
 };
+
+/// Blocks a submitted transaction may stay unconfirmed before miden-client
+/// discards it as stale. [`crate::client::UntrackedSubmission`] applies the
+/// same rule to the transactions miden-client holds no record of.
+pub(crate) const TX_DISCARD_DELTA: u32 = 20;
 
 /// Always constructed with the inner miden-client retry loop disabled:
 /// that loop retransmits rate-limited submissions (`is_retryable` covers
@@ -55,19 +65,30 @@ pub(crate) fn configured_node_rpc_client(
     }
 }
 
+fn has_upstream_preset(endpoint: &Endpoint) -> bool {
+    endpoint == &Endpoint::devnet()
+        || endpoint == &Endpoint::testnet()
+        || endpoint == &Endpoint::mainnet()
+}
+
 fn preset_note_transport_endpoint(endpoint: &Endpoint) -> Option<&'static str> {
-    if endpoint == &Endpoint::testnet() {
-        Some(NOTE_TRANSPORT_TESTNET_ENDPOINT)
-    } else if endpoint == &Endpoint::devnet() {
+    if endpoint == &Endpoint::devnet() {
         Some(NOTE_TRANSPORT_DEVNET_ENDPOINT)
+    } else if endpoint == &Endpoint::testnet() {
+        Some(NOTE_TRANSPORT_TESTNET_ENDPOINT)
+    } else if MidenCedar::matches(endpoint) {
+        Some(MidenCedar::NOTE_TRANSPORT_ENDPOINT)
+    } else if endpoint == &Endpoint::mainnet() {
+        Some(NOTE_TRANSPORT_MAINNET_ENDPOINT)
     } else {
         None
     }
 }
 
-/// An explicit endpoint always wires the transport; the preset endpoint is
-/// wired only when the RPC config is customized, so a passthrough build
-/// keeps the upstream miden-client transport defaults.
+/// An explicit endpoint always wires the transport. A preset miden-client
+/// already covers is wired only when the RPC config is customized, so a
+/// passthrough build keeps the upstream transport defaults; an SDK-only
+/// preset such as Cedar has no upstream default and is always wired.
 fn resolved_note_transport_endpoint(
     endpoint: &Endpoint,
     note_transport_endpoint: Option<&str>,
@@ -77,34 +98,17 @@ fn resolved_note_transport_endpoint(
         return Some(url.to_string());
     }
     match selection {
-        RpcSelection::Passthrough => None,
-        RpcSelection::Configured { .. } => {
+        RpcSelection::Passthrough if has_upstream_preset(endpoint) => None,
+        RpcSelection::Passthrough | RpcSelection::Configured { .. } => {
             preset_note_transport_endpoint(endpoint).map(str::to_string)
         }
     }
 }
 
-/// Also kept by [`MultisigClient`] so recovery can page the transport itself.
-fn configured_note_transport(
-    endpoint: &Endpoint,
-    note_transport_endpoint: Option<&str>,
-    rpc_config: &RpcConfig,
-) -> Option<Arc<dyn NoteTransportClient>> {
-    let selection = rpc_config.resolve(DEFAULT_GRPC_TIMEOUT_MS);
-    let transport_endpoint =
-        resolved_note_transport_endpoint(endpoint, note_transport_endpoint, &selection)?;
-    let timeout_ms = match &selection {
-        RpcSelection::Passthrough => DEFAULT_GRPC_TIMEOUT_MS,
-        RpcSelection::Configured { timeout_ms, .. } => *timeout_ms,
-    };
-    let transport: Arc<dyn NoteTransportClient> =
-        Arc::new(GrpcNoteTransportClient::new(transport_endpoint, timeout_ms));
-    Some(configured_note_transport_client(transport, rpc_config))
-}
-
 fn configured_client_builder(
     endpoint: &Endpoint,
-    note_transport: Option<Arc<dyn NoteTransportClient>>,
+    node_rpc_client: Arc<dyn miden_client::rpc::NodeRpcClient>,
+    note_transport_endpoint: Option<&str>,
     prover_config: &ProverConfig,
     rpc_config: &RpcConfig,
 ) -> ClientBuilder<FilesystemKeyStore> {
@@ -112,23 +116,39 @@ fn configured_client_builder(
         ClientBuilder::<FilesystemKeyStore>::for_devnet()
     } else if endpoint == &Endpoint::testnet() {
         ClientBuilder::<FilesystemKeyStore>::for_testnet()
+    } else if endpoint == &Endpoint::mainnet() {
+        ClientBuilder::<FilesystemKeyStore>::for_mainnet()
     } else if endpoint == &Endpoint::localhost() {
         ClientBuilder::<FilesystemKeyStore>::for_localhost()
     } else {
         ClientBuilder::<FilesystemKeyStore>::new()
     };
 
-    let builder = base.rpc(configured_node_rpc_client(endpoint, rpc_config));
+    let builder = base.rpc(node_rpc_client);
 
-    let builder = match note_transport {
-        Some(transport) => builder.note_transport(transport),
-        None => builder,
-    };
+    let selection = rpc_config.resolve(DEFAULT_GRPC_TIMEOUT_MS);
+    let builder =
+        match resolved_note_transport_endpoint(endpoint, note_transport_endpoint, &selection) {
+            Some(transport_endpoint) => {
+                let timeout_ms = match &selection {
+                    RpcSelection::Passthrough => DEFAULT_GRPC_TIMEOUT_MS,
+                    RpcSelection::Configured { timeout_ms, .. } => *timeout_ms,
+                };
+                let transport: Arc<dyn NoteTransportClient> =
+                    Arc::new(GrpcNoteTransportClient::new(transport_endpoint, timeout_ms));
+                builder.note_transport(configured_note_transport_client(transport, rpc_config))
+            }
+            None => builder,
+        };
 
     let default_remote = if endpoint == &Endpoint::devnet() {
         Some(DEVNET_PROVER_ENDPOINT)
     } else if endpoint == &Endpoint::testnet() {
         Some(TESTNET_PROVER_ENDPOINT)
+    } else if MidenCedar::matches(endpoint) {
+        Some(MidenCedar::PROVER_ENDPOINT)
+    } else if endpoint == &Endpoint::mainnet() {
+        Some(MAINNET_PROVER_ENDPOINT)
     } else {
         None
     };
@@ -175,6 +195,7 @@ pub struct MultisigClientBuilder {
     key_manager: Option<Arc<dyn KeyManager>>,
     prover_config: ProverConfig,
     rpc_config: RpcConfig,
+    execution_mode: ProposalExecutionMode,
 }
 
 impl Default for MultisigClientBuilder {
@@ -194,7 +215,15 @@ impl MultisigClientBuilder {
             key_manager: None,
             prover_config: ProverConfig::new(),
             rpc_config: RpcConfig::new(),
+            execution_mode: ProposalExecutionMode::SelfExecuted,
         }
+    }
+
+    /// Whether proposals the client creates can be executed by Guardian. Defaults to
+    /// [`ProposalExecutionMode::SelfExecuted`]; the client never asks the server which it offers.
+    pub fn execution_mode(mut self, mode: ProposalExecutionMode) -> Self {
+        self.execution_mode = mode;
+        self
     }
 
     /// Sets the Miden node RPC endpoint.
@@ -206,7 +235,7 @@ impl MultisigClientBuilder {
     /// Sets the note transport service endpoint used for private note relay.
     ///
     /// Overrides the default derived from the Miden endpoint (the public
-    /// transport services for the testnet and devnet presets). A custom
+    /// transport services for the devnet, testnet, Cedar and mainnet presets). A custom
     /// Miden node endpoint has no derivable transport service, so this is
     /// the only way to enable note transport there.
     pub fn note_transport_endpoint(mut self, endpoint: impl Into<String>) -> Self {
@@ -304,44 +333,46 @@ impl MultisigClientBuilder {
             MultisigError::MidenClient(format!("failed to create account dir: {}", e))
         })?;
 
-        let note_transport = configured_note_transport(
-            &miden_endpoint,
-            note_transport_endpoint.as_deref(),
-            &self.rpc_config,
-        );
-        let miden_client = create_miden_client(
+        let (miden_client, miden_store, miden_store_path) = create_miden_client(
             &account_dir,
             &miden_endpoint,
-            note_transport.clone(),
+            configured_node_rpc_client(&miden_endpoint, &self.rpc_config),
+            note_transport_endpoint.as_deref(),
             &self.prover_config,
             &self.rpc_config,
         )
         .await?;
 
-        Ok(MultisigClient::new(
+        let mut client = MultisigClient::new(
             miden_client,
+            miden_store,
+            miden_store_path,
             key_manager,
             guardian_endpoint,
             account_dir,
             miden_endpoint,
-            note_transport,
+            note_transport_endpoint,
             self.prover_config,
             self.rpc_config,
-        ))
+        );
+        client.execution_mode = self.execution_mode;
+        Ok(client)
     }
 }
 
-/// Creates a miden-client instance with SQLite storage.
+/// Creates a miden-client instance with SQLite storage, returned with the
+/// store it was built on and that store's file.
 ///
 /// Each call creates a fresh database with a unique filename to ensure
 /// no accumulated state from previous sessions.
 pub(crate) async fn create_miden_client(
     account_dir: &std::path::Path,
     endpoint: &Endpoint,
-    note_transport: Option<Arc<dyn NoteTransportClient>>,
+    node_rpc_client: Arc<dyn miden_client::rpc::NodeRpcClient>,
+    note_transport_endpoint: Option<&str>,
     prover_config: &ProverConfig,
     rpc_config: &RpcConfig,
-) -> Result<MidenSdkClient> {
+) -> Result<(MidenSdkClient, Arc<dyn Store>, PathBuf)> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -351,18 +382,25 @@ pub(crate) async fn create_miden_client(
         "miden-client-{}-{}.sqlite",
         timestamp, random_suffix
     ));
-    let store = SqliteStore::new(store_path)
+    let store = SqliteStore::new(store_path.clone())
         .await
         .map_err(|e| MultisigError::MidenClient(format!("failed to open SQLite store: {}", e)))?;
-    let store = Arc::new(store);
+    let store: Arc<dyn Store> = Arc::new(store);
 
-    configured_client_builder(endpoint, note_transport, prover_config, rpc_config)
-        .store(store)
-        .tx_discard_delta(Some(20))
-        .max_block_number_delta(256)
-        .build()
-        .await
-        .map_err(|e| MultisigError::MidenClient(format!("failed to create miden client: {}", e)))
+    let client = configured_client_builder(
+        endpoint,
+        node_rpc_client,
+        note_transport_endpoint,
+        prover_config,
+        rpc_config,
+    )
+    .store(store.clone())
+    .tx_discard_delta(Some(TX_DISCARD_DELTA))
+    .max_block_number_delta(256)
+    .build()
+    .await
+    .map_err(|e| MultisigError::MidenClient(format!("failed to create miden client: {}", e)))?;
+    Ok((client, store, store_path))
 }
 
 #[cfg(test)]
@@ -385,12 +423,20 @@ mod tests {
     #[test]
     fn note_transport_endpoints_exist_only_for_public_presets() {
         assert_eq!(
+            preset_note_transport_endpoint(&Endpoint::devnet()),
+            Some(NOTE_TRANSPORT_DEVNET_ENDPOINT)
+        );
+        assert_eq!(
             preset_note_transport_endpoint(&Endpoint::testnet()),
             Some(NOTE_TRANSPORT_TESTNET_ENDPOINT)
         );
         assert_eq!(
-            preset_note_transport_endpoint(&Endpoint::devnet()),
-            Some(NOTE_TRANSPORT_DEVNET_ENDPOINT)
+            preset_note_transport_endpoint(&MidenCedar::endpoint()),
+            Some(MidenCedar::NOTE_TRANSPORT_ENDPOINT)
+        );
+        assert_eq!(
+            preset_note_transport_endpoint(&Endpoint::mainnet()),
+            Some(NOTE_TRANSPORT_MAINNET_ENDPOINT)
         );
         assert_eq!(preset_note_transport_endpoint(&Endpoint::localhost()), None);
         assert_eq!(preset_note_transport_endpoint(&custom_endpoint()), None);
@@ -439,6 +485,20 @@ mod tests {
             resolved_note_transport_endpoint(&Endpoint::testnet(), None, &selection(&timeout_only)),
             Some(NOTE_TRANSPORT_TESTNET_ENDPOINT.to_string())
         );
+    }
+
+    #[test]
+    fn cedar_note_transport_wires_even_for_passthrough_rpc_config() {
+        for rpc_config in [RpcConfig::new(), single_attempt_config()] {
+            assert_eq!(
+                resolved_note_transport_endpoint(
+                    &MidenCedar::endpoint(),
+                    None,
+                    &selection(&rpc_config)
+                ),
+                Some(MidenCedar::NOTE_TRANSPORT_ENDPOINT.to_string())
+            );
+        }
     }
 
     #[test]

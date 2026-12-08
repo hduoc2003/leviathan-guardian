@@ -14,7 +14,6 @@ use miden_confidential_contracts::multisig_guardian::{
 use miden_protocol::account::auth::Signature;
 use miden_protocol::account::AccountId;
 use miden_protocol::assembly::Package;
-use miden_protocol::crypto::SequentialCommit;
 use miden_protocol::{Felt, Hasher};
 use miden_standards::account::auth::MultisigAuthArgs;
 use miden_standards::StandardsLib;

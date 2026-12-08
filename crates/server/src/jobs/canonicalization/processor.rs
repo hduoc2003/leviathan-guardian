@@ -24,6 +24,15 @@ mod reconciliation;
 
 const FAST_PROMOTION_PAGE_SIZE: u32 = 100;
 
+/// What the per-candidate path found out about the queue (issue #17):
+/// an orphaned candidate breaks the chain, so the account loop sweeps
+/// every later candidate on the same pass instead of waiting on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateStep {
+    Processed,
+    Orphaned,
+}
+
 #[derive(Default)]
 pub(super) struct FastPromotionState {
     cursor: Mutex<Option<RecentCandidateCursor>>,
@@ -192,11 +201,10 @@ impl DeltasProcessorBase {
     /// intentionally unfenced but not blind: proposal deletion is idempotent
     /// and only follows a committed transition.
     fn fence(&self) -> Option<LeaseFence> {
-        self.pass.leader.supports_fencing().then(|| LeaseFence {
-            lease_name: self.pass.lease.name.clone(),
-            holder_id: self.pass.lease.holder_id.clone(),
-            fence_token: self.pass.lease.fence_token,
-        })
+        self.pass
+            .leader
+            .supports_fencing()
+            .then(|| LeaseFence::from(&self.pass.lease))
     }
 
     /// Map a superseded-lease outcome to the error the pass surfaces; the
@@ -208,6 +216,15 @@ impl DeltasProcessorBase {
             "Canonicalization lease lost; write refused by storage fence"
         );
         GuardianError::StorageError("canonicalization lease lost; write refused".to_string())
+    }
+
+    fn log_protected_by_execution(delta: &DeltaObject, operation: &str) {
+        tracing::info!(
+            account_id = %crate::account_address::display(&delta.account_id),
+            nonce = delta.nonce,
+            operation,
+            "Candidate belongs to an unresolved Guardian execution; leaving it to that execution"
+        );
     }
 
     /// Log a stale-candidate outcome: another owner already promoted or
@@ -361,10 +378,11 @@ impl DeltasProcessorBase {
     /// Pages are keyed by status timestamp, so a retried candidate (whose
     /// timestamp was refreshed) can arrive on a later page than its
     /// account's earlier nonces. The per-account nonce sort below only
-    /// orders within a page; an out-of-order candidate fails the
-    /// reconstruction-equality check and defers to the full pass — fast
-    /// promotion intentionally degrades for retried candidates instead of
-    /// re-sorting across pages.
+    /// orders within a page; a candidate whose predecessor has not been
+    /// promoted yet does not chain from the stored state, so it stops at
+    /// the base check (it is never reconstructed from the wrong base) and
+    /// defers to the full pass — fast promotion intentionally degrades for
+    /// retried candidates instead of re-sorting across pages.
     async fn process_recent_page(&self, candidates: Vec<DeltaObject>) -> (usize, usize) {
         let mut candidates_by_account = BTreeMap::<String, Vec<DeltaObject>>::new();
         for candidate in candidates
@@ -584,7 +602,17 @@ impl DeltasProcessorBase {
             }
         }
         let mut first_error = None;
-        for (index, delta) in candidates.into_iter().enumerate() {
+        // The queue is a chain (issue #17): a candidate's base is either
+        // the stored state (its predecessor was promoted) or the
+        // post-state of the candidate queued just before it, which must
+        // itself still be queued (its predecessor is still waiting).
+        // Anything else is an orphan — its predecessor left the queue
+        // without promoting — and once the chain is broken every later
+        // candidate is orphaned too, until one chains from the stored
+        // state again.
+        let mut chain_broken = false;
+        let mut predecessor: Option<(u64, Option<String>)> = None;
+        for (index, delta) in candidates.iter().enumerate() {
             if self.admission_closed() {
                 if self.pass.cancel.is_cancelled() {
                     tracing::warn!(
@@ -599,38 +627,120 @@ impl DeltasProcessorBase {
                 }
                 break;
             }
-            // A candidate can only verify from the stored base. When a
-            // predecessor fails to canonicalize (deferred, retried,
-            // retained), every later nonce still chains from a state the
-            // store has not reached — reconstructing it would fail or
-            // emit false commitment-mismatch signals and burn budget for
-            // nothing, so the account's pass stops at the break in the
-            // chain. The first candidate needs no check (admission
-            // guaranteed its base, and the fenced promotion still guards
-            // a concurrent move); a read failure does not stop the pass —
-            // the per-candidate path re-reads the state and surfaces the
-            // error with proper accounting.
-            if index > 0
-                && let Ok(current_state) = self.state.storage.pull_state(account_id).await
-                && delta.prev_commitment != current_state.commitment
+            // A candidate can only verify from the stored base. The head
+            // of the queue needs no pre-read: the per-candidate path
+            // reads the state itself and parks an orphaned head there.
+            // Every later candidate needs one, and a failed read stops
+            // the account's pass: an unreadable state says nothing about
+            // where the chain stands, and taking it for "chains from the
+            // store" would send a mid-chain candidate down the head path,
+            // whose own re-read could then succeed and park it as
+            // orphaned behind a predecessor that was merely deferred. The
+            // rest of the queue waits for the next pass, as it does behind
+            // an unreadable predecessor row.
+            let stored_commitment = if index == 0 {
+                None
+            } else {
+                match self.state.storage.pull_state(account_id).await {
+                    Ok(current_state) => Some(current_state.commitment),
+                    Err(e) => {
+                        tracing::warn!(
+                            account_id = %crate::account_address::display(account_id),
+                            nonce = delta.nonce,
+                            error = %e,
+                            "Failed to read the stored state before a queued candidate; \
+                             leaving the rest of the queue for the next pass"
+                        );
+                        first_error.get_or_insert(GuardianError::StorageError(format!(
+                            "Failed to get current state: {e}"
+                        )));
+                        break;
+                    }
+                }
+            };
+            // `None` is the head, which the per-candidate path checks.
+            let chains_from_store = stored_commitment
+                .as_deref()
+                .is_none_or(|stored| stored == delta.prev_commitment);
+            let chains_from_queue = !chain_broken
+                && predecessor
+                    .as_ref()
+                    .and_then(|(_, post_state)| post_state.as_deref())
+                    == Some(delta.prev_commitment.as_str());
+            let predecessor_nonce = predecessor.as_ref().map(|(nonce, _)| *nonce);
+            predecessor = Some((delta.nonce, delta.new_commitment.clone()));
+
+            let nonce = delta.nonce;
+            if chains_from_store {
+                // A candidate that chains from the stored state can
+                // verify whatever happened earlier in the queue: the
+                // chain re-anchors here.
+                chain_broken = false;
+                // Post-states of the candidates queued after this one:
+                // the chain landing through any of them proves this
+                // candidate landed too.
+                let successors: Vec<String> = candidates[index + 1..]
+                    .iter()
+                    .filter_map(|successor| successor.new_commitment.clone())
+                    .collect();
+                match self.process_candidate(delta.clone(), &successors).await {
+                    Ok(CandidateStep::Processed) => {}
+                    Ok(CandidateStep::Orphaned) => chain_broken = true,
+                    Err(e) => {
+                        tracing::error!(
+                            account_id = %crate::account_address::display(account_id),
+                            nonce = nonce,
+                            error = %e,
+                            "Failed to canonicalize delta"
+                        );
+                        first_error.get_or_insert(e);
+                    }
+                }
+                continue;
+            }
+            if chains_from_queue
+                && self
+                    .predecessor_still_queued(account_id, predecessor_nonce)
+                    .await
             {
+                // The predecessor did not canonicalize on this pass
+                // (deferred or retried) and is still queued: every later
+                // nonce still chains from a state the store has not
+                // reached — reconstructing it would fail or emit false
+                // commitment-mismatch signals and burn budget for
+                // nothing, so the account's pass stops here. A
+                // predecessor parked on this pass has left the queue, so
+                // its successors fall through to the orphan sweep below.
                 tracing::info!(
                     account_id = %crate::account_address::display(account_id),
-                    nonce = delta.nonce,
+                    nonce,
                     "Candidate does not chain from the stored state; \
                      stopping this account's pass at the first unresolved nonce"
                 );
                 break;
             }
-            let nonce = delta.nonce;
-            if let Err(e) = self.process_candidate(delta).await {
-                tracing::error!(
-                    account_id = %crate::account_address::display(account_id),
-                    nonce = nonce,
-                    error = %e,
-                    "Failed to canonicalize delta"
-                );
-                first_error.get_or_insert(e);
+            chain_broken = true;
+            match self.mode {
+                ProcessingMode::Full | ProcessingMode::ReconcileRecoverable => {
+                    if let Err(e) = self.handle_orphaned_candidate(delta.clone()).await {
+                        tracing::error!(
+                            account_id = %crate::account_address::display(account_id),
+                            nonce,
+                            error = %e,
+                            "Failed to park orphaned candidate"
+                        );
+                        first_error.get_or_insert(e);
+                    }
+                }
+                // Lifecycle decisions belong to the full pass.
+                ProcessingMode::PromoteRecent { .. } => {
+                    tracing::debug!(
+                        account_id = %crate::account_address::display(account_id),
+                        nonce,
+                        "Candidate is orphaned; leaving it to the full pass"
+                    );
+                    break;
+                }
             }
         }
 
@@ -641,19 +751,219 @@ impl DeltasProcessorBase {
         Ok(())
     }
 
-    async fn process_candidate(&self, delta: DeltaObject) -> Result<()> {
+    async fn process_candidate(
+        &self,
+        delta: DeltaObject,
+        successors: &[String],
+    ) -> Result<CandidateStep> {
         match self.mode {
             // The reconcile pass filters out every candidate before this
             // point; the full path is the safe behavior if one ever slips
             // through.
             ProcessingMode::Full | ProcessingMode::ReconcileRecoverable => {
-                self.process_full_candidate(delta).await
+                self.process_full_candidate(delta, successors).await
             }
-            ProcessingMode::PromoteRecent { .. } => self.process_recent_candidate(delta).await,
+            ProcessingMode::PromoteRecent { .. } => {
+                self.process_recent_candidate(delta, successors).await
+            }
         }
     }
 
-    async fn process_full_candidate(&self, delta: DeltaObject) -> Result<()> {
+    /// Whether the observed on-chain commitment is the post-state of a
+    /// candidate queued after this one. The queue was admitted as a
+    /// chain, so the chain reaching a successor's post-state means it
+    /// passed through this candidate's — provided this candidate's
+    /// recomputed commitment is still the one its successors were
+    /// chained from (a base that moved out-of-band breaks the argument).
+    fn landed_through_successor(
+        delta: &DeltaObject,
+        recomputed_commitment: &str,
+        on_chain: &str,
+        successors: &[String],
+    ) -> bool {
+        delta.new_commitment.as_deref() == Some(recomputed_commitment)
+            && successors.iter().any(|successor| successor == on_chain)
+    }
+
+    /// Whether this candidate is the one a Guardian execution submitted and
+    /// the account's transaction history shows it landed: the chain then
+    /// passed through it before moving on, as when the cosigners switch the
+    /// account's guardian, which needs no acknowledgment from this server.
+    /// The execution's evidence bounds the search from its reference block.
+    /// Any other candidate, or a search that could not be made, is left to
+    /// the divergence path, which never discards an executing candidate.
+    async fn executed_candidate_landed(&self, delta: &DeltaObject, recomputed: &str) -> bool {
+        let evidence = match self
+            .state
+            .storage
+            .load_active_execution(&delta.account_id)
+            .await
+        {
+            Ok(Some(record)) => record.evidence,
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    account_id = %crate::account_address::display(&delta.account_id),
+                    nonce = delta.nonce,
+                    %error,
+                    "Failed to read the account's execution; leaving the diverged candidate to the next pass"
+                );
+                None
+            }
+        };
+        let Some(evidence) = evidence else {
+            return false;
+        };
+        if evidence.candidate_nonce != delta.nonce
+            || !evidence
+                .expected_commitment
+                .eq_ignore_ascii_case(recomputed)
+        {
+            return false;
+        }
+        match self
+            .state
+            .network_client
+            .find_transaction_ending_at(
+                &delta.account_id,
+                recomputed,
+                evidence.reference_block,
+                crate::network::RpcReadMode::SingleAttempt,
+            )
+            .await
+        {
+            Ok(search) => match search.found_in_block {
+                Some(block) => {
+                    tracing::info!(
+                        account_id = %crate::account_address::display(&delta.account_id),
+                        nonce = delta.nonce,
+                        landed_in_block = block,
+                        "The executed candidate landed before the account moved on; promoting it"
+                    );
+                    true
+                }
+                None => false,
+            },
+            Err(error) => {
+                tracing::warn!(
+                    account_id = %crate::account_address::display(&delta.account_id),
+                    nonce = delta.nonce,
+                    %error,
+                    "Transaction history could not be searched for the executed candidate"
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether the candidate queued just before the current one is still
+    /// a candidate (issue #17). A successor only *waits* on a queued
+    /// predecessor; one that was parked, discarded, or abandoned on this
+    /// pass has left the queue, and its successors are orphans to sweep
+    /// now rather than on the next pass. The fast pass never sweeps, so
+    /// it reads nothing and always waits. An unreadable row errs on the
+    /// side of waiting; a missing row (deleted with retention off) has
+    /// left the queue.
+    async fn predecessor_still_queued(&self, account_id: &str, nonce: Option<u64>) -> bool {
+        let Some(nonce) = nonce else {
+            return false;
+        };
+        if matches!(self.mode, ProcessingMode::PromoteRecent { .. }) {
+            return true;
+        }
+        match self.state.storage.pull_delta(account_id, nonce).await {
+            Ok(existing) => existing.status.is_candidate(),
+            Err(e) if crate::storage::is_storage_not_found(&e) => false,
+            Err(e) => {
+                tracing::warn!(
+                    account_id = %crate::account_address::display(account_id),
+                    nonce,
+                    error = %e,
+                    "Failed to read the queued predecessor; leaving its successors for the next pass"
+                );
+                true
+            }
+        }
+    }
+
+    /// Park a candidate the worker has given up on: keep it as `retained`
+    /// (issue #345) while retention is enabled, else discard it — one
+    /// fenced write and outcome accounting shared by every give-up
+    /// verdict. Callers log the verdict-specific context first.
+    async fn park_candidate(
+        &self,
+        delta: &DeltaObject,
+        reason: RetainReason,
+        outcomes: (
+            crate::metrics::labels::CandidateOutcome,
+            crate::metrics::labels::CandidateOutcome,
+        ),
+        operations: (&str, &str),
+        now: &str,
+    ) -> Result<()> {
+        let retain = self.retained_ttl_seconds > 0;
+        let write = if retain {
+            self.retain_candidate(delta, reason, now).await?
+        } else {
+            self.remove_delta(delta, DeltaStatusKind::Candidate, now)
+                .await?
+        };
+        match write {
+            CanonicalWrite::Applied => {
+                record_candidate_outcome(if retain { outcomes.0 } else { outcomes.1 });
+            }
+            CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(delta)),
+            CanonicalWrite::ProtectedByExecution => {
+                Self::log_protected_by_execution(
+                    delta,
+                    if retain { operations.0 } else { operations.1 },
+                );
+            }
+            CanonicalWrite::NotCandidate => {
+                Self::log_not_candidate(delta, if retain { operations.0 } else { operations.1 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Park a candidate whose predecessor left the queue without being
+    /// promoted (issue #17). No chain observation is needed — the break
+    /// is a fact of the store — so the divergence confirmation streak
+    /// does not apply. Retained (reason `orphaned`) so a spurious
+    /// verdict on the predecessor can still heal through the chain-walk
+    /// in reconciliation; discarded outright when retention is off. A
+    /// client abandon intent on the row resolves as abandoned instead.
+    async fn handle_orphaned_candidate(&self, delta: DeltaObject) -> Result<()> {
+        if delta.status.abandon_requested_at().is_some() {
+            return self.finalize_abandoned_candidate(delta).await;
+        }
+        let now = self.state.clock.now().to_rfc3339();
+        tracing::warn!(
+            account_id = %crate::account_address::display(&delta.account_id),
+            nonce = delta.nonce,
+            prev_commitment = %delta.prev_commitment,
+            retained = self.retained_ttl_seconds > 0,
+            "Candidate's predecessor left the queue without promoting; \
+             parking the orphaned candidate"
+        );
+        self.park_candidate(
+            &delta,
+            RetainReason::Orphaned,
+            (
+                crate::metrics::labels::CandidateOutcome::Orphaned,
+                crate::metrics::labels::CandidateOutcome::Orphaned,
+            ),
+            ("orphaned_retain", "orphaned_discard"),
+            &now,
+        )
+        .await
+    }
+
+    async fn process_full_candidate(
+        &self,
+        delta: DeltaObject,
+        successors: &[String],
+    ) -> Result<CandidateStep> {
         if let Some(age) = self.candidate_age_seconds(&delta, self.state.clock.now()) {
             metrics::histogram!(crate::metrics::names::CANONICALIZATION_CANDIDATE_AGE_SECONDS)
                 .record(age as f64);
@@ -667,6 +977,23 @@ impl DeltasProcessorBase {
             .map_err(|e| {
                 GuardianError::StorageError(format!("Failed to get current state: {e}"))
             })?;
+
+        // The head of the queue must chain from the stored state: admission
+        // guaranteed it, and only a promotion moves the stored state — along
+        // the chain. A head that no longer chains lost its predecessor
+        // without a promotion (parked, discarded, abandoned), or the base
+        // moved out-of-band; either way it can never verify from here
+        // (issue #17).
+        if current_state.commitment != delta.prev_commitment {
+            if let Some(step) = self
+                .finish_interrupted_promotion(&delta, &current_state)
+                .await?
+            {
+                return Ok(step);
+            }
+            self.handle_orphaned_candidate(delta).await?;
+            return Ok(CandidateStep::Orphaned);
+        }
 
         let applied = {
             let client = self.state.network_client.clone();
@@ -688,7 +1015,7 @@ impl DeltasProcessorBase {
             )
             .await;
 
-        match verify_result {
+        let outcome = match verify_result {
             // Verification proved the recomputed commitment is what the
             // chain holds, so it — not the client-claimed `new_commitment` —
             // is what promotion persists. A differing (or absent) claim is a
@@ -712,6 +1039,7 @@ impl DeltasProcessorBase {
                 self.canonicalize_verified_delta(
                     delta,
                     applied,
+                    crate::storage::PromotableKind::Candidate,
                     crate::metrics::labels::CandidateOutcome::Canonicalized,
                 )
                 .await
@@ -728,19 +1056,66 @@ impl DeltasProcessorBase {
                 // evidence as an at-base read: a dead FIRST transaction
                 // must be abandonable too, not held for the grace window.
                 if delta.status.abandon_requested_at().is_some() {
-                    return self.handle_abandon_confirmation(delta).await;
+                    return self
+                        .handle_abandon_confirmation(delta)
+                        .await
+                        .map(|()| CandidateStep::Processed);
                 }
                 self.handle_unverified_candidate(delta, "account not yet on chain")
                     .await
+            }
+            // The chain moved past this candidate along its own queue
+            // (issue #17): a successor's post-state is on-chain, and the
+            // successor was admitted chained from this candidate's
+            // recomputed post-state, so this candidate landed too. Promote
+            // it with the recomputed state; the successor verifies on its
+            // own turn once the base has moved.
+            Ok(StateVerification::Mismatch { on_chain })
+                if Self::landed_through_successor(
+                    &delta,
+                    &recomputed_commitment,
+                    &on_chain,
+                    successors,
+                ) =>
+            {
+                tracing::info!(
+                    account_id = %crate::account_address::display(&delta.account_id),
+                    nonce = delta.nonce,
+                    on_chain = %on_chain,
+                    "On-chain commitment is a queued successor's post-state; \
+                     the chain landed through this candidate"
+                );
+                self.canonicalize_verified_delta(
+                    delta,
+                    applied,
+                    crate::storage::PromotableKind::Candidate,
+                    crate::metrics::labels::CandidateOutcome::Canonicalized,
+                )
+                .await
             }
             // The account advanced past the state this candidate was built
             // on: its transaction is anchored to `prev_commitment`, so it can
             // never land anymore and the expected commitment is permanently
             // unsatisfiable. Waiting out the grace period would only keep the
             // account locked (every new proposal 409s meanwhile) — discard as
-            // soon as the divergence is confirmed.
+            // soon as the divergence is confirmed. The exception is a
+            // Guardian-executed candidate whose transaction history shows it
+            // landed before the account moved on: it is promoted instead.
             Ok(StateVerification::Mismatch { on_chain }) if on_chain != delta.prev_commitment => {
-                self.handle_diverged_candidate(delta, &on_chain).await
+                if self
+                    .executed_candidate_landed(&delta, &recomputed_commitment)
+                    .await
+                {
+                    self.canonicalize_verified_delta(
+                        delta,
+                        applied,
+                        crate::storage::PromotableKind::Candidate,
+                        crate::metrics::labels::CandidateOutcome::Canonicalized,
+                    )
+                    .await
+                } else {
+                    self.handle_diverged_candidate(delta, &on_chain).await
+                }
             }
             // On-chain still shows the candidate's base state: the
             // transaction simply has not landed yet. This read also proves
@@ -753,7 +1128,10 @@ impl DeltasProcessorBase {
             Ok(StateVerification::Mismatch { on_chain }) => {
                 let delta = self.reset_divergence_streak(delta).await?;
                 if delta.status.abandon_requested_at().is_some() {
-                    return self.handle_abandon_confirmation(delta).await;
+                    return self
+                        .handle_abandon_confirmation(delta)
+                        .await
+                        .map(|()| CandidateStep::Processed);
                 }
                 self.handle_unverified_candidate(
                     delta,
@@ -765,17 +1143,22 @@ impl DeltasProcessorBase {
             // no observation was made, so the divergence streak is left
             // untouched and the grace/retry behavior applies.
             Err(e) => self.handle_unverified_candidate(delta, &e).await,
-        }
+        };
+        outcome.map(|()| CandidateStep::Processed)
     }
 
-    async fn process_recent_candidate(&self, delta: DeltaObject) -> Result<()> {
+    async fn process_recent_candidate(
+        &self,
+        delta: DeltaObject,
+        successors: &[String],
+    ) -> Result<CandidateStep> {
         let Some(claimed_commitment) = delta.new_commitment.clone() else {
             tracing::debug!(
                 account_id = %crate::account_address::display(&delta.account_id),
                 nonce = delta.nonce,
                 "Recent candidate has no claimed commitment; leaving it to the full pass"
             );
-            return Ok(());
+            return Ok(CandidateStep::Processed);
         };
 
         match self
@@ -789,13 +1172,25 @@ impl DeltasProcessorBase {
             .await
         {
             Ok(StateVerification::Match) => {}
+            // The chain already sits at a queued successor's post-state
+            // (issue #17): this candidate landed as part of the chain and
+            // can be promoted on the fast path too, subject to the same
+            // reconstruction-equality check below.
+            Ok(StateVerification::Mismatch { on_chain }) if successors.contains(&on_chain) => {
+                tracing::debug!(
+                    account_id = %crate::account_address::display(&delta.account_id),
+                    nonce = delta.nonce,
+                    on_chain = %on_chain,
+                    "Recent candidate's chain landed through a queued successor"
+                );
+            }
             Ok(_) => {
                 tracing::debug!(
                     account_id = %crate::account_address::display(&delta.account_id),
                     nonce = delta.nonce,
                     "Recent candidate is not canonical yet; leaving lifecycle decisions to the full pass"
                 );
-                return Ok(());
+                return Ok(CandidateStep::Processed);
             }
             Err(error) => return Err(GuardianError::NetworkError(error)),
         }
@@ -808,6 +1203,19 @@ impl DeltasProcessorBase {
             .map_err(|error| {
                 GuardianError::StorageError(format!("Failed to get current state: {error}"))
             })?;
+        if current_state.commitment != delta.prev_commitment {
+            // The head of this account's page no longer chains from the
+            // stored state: its predecessor left the queue without
+            // promoting. Reconstructing from the stored base would only
+            // produce a spurious mismatch, and lifecycle decisions
+            // (parking the orphan) belong to the full pass.
+            tracing::debug!(
+                account_id = %crate::account_address::display(&delta.account_id),
+                nonce = delta.nonce,
+                "Recent candidate does not chain from the stored state; leaving it to the full pass"
+            );
+            return Ok(CandidateStep::Orphaned);
+        }
         let applied = {
             let client = self.state.network_client.clone();
             let prev_state_json = current_state.state_json;
@@ -828,15 +1236,17 @@ impl DeltasProcessorBase {
             );
             metrics::counter!(crate::metrics::names::CANONICALIZATION_COMMITMENT_MISMATCHES_TOTAL)
                 .increment(1);
-            return Ok(());
+            return Ok(CandidateStep::Processed);
         }
 
         self.canonicalize_verified_delta(
             delta,
             applied,
+            crate::storage::PromotableKind::Candidate,
             crate::metrics::labels::CandidateOutcome::Canonicalized,
         )
         .await
+        .map(|()| CandidateStep::Processed)
     }
 
     /// Count one at-base observation toward resolving a client abandon
@@ -894,6 +1304,9 @@ impl DeltasProcessorBase {
         match outcome {
             CanonicalWrite::Applied => {}
             CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
+            CanonicalWrite::ProtectedByExecution => {
+                Self::log_protected_by_execution(&delta, "abandon_confirm")
+            }
             CanonicalWrite::NotCandidate => Self::log_not_candidate(&delta, "abandon_confirm"),
         }
 
@@ -906,6 +1319,30 @@ impl DeltasProcessorBase {
     /// cleanup failure leaves the candidate in place for the next worker
     /// run to retry.
     async fn finalize_abandoned_candidate(&self, delta: DeltaObject) -> Result<()> {
+        // A Guardian execution's candidate is not the client's to abandon, and its proposal must
+        // survive until the execution settles; storage refuses the discard below too, but only
+        // after the proposal would already be gone.
+        match self
+            .state
+            .storage
+            .load_active_execution(&delta.account_id)
+            .await
+        {
+            Ok(Some(record)) if record.owns_candidate(delta.nonce) => {
+                Self::log_protected_by_execution(&delta, "abandon_finalize");
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    account_id = %crate::account_address::display(&delta.account_id),
+                    %error,
+                    "could not read the account's execution; deferring the abandon"
+                );
+                return Ok(());
+            }
+        }
+
         // Shared cleanup helper: a failed delete (or an unverifiable
         // proposal read) defers the finalize to the next worker run. An
         // UNDERIVABLE proposal id proceeds instead — the condition is
@@ -932,31 +1369,26 @@ impl DeltasProcessorBase {
         match outcome {
             CanonicalWrite::Applied => {}
             CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
+            CanonicalWrite::ProtectedByExecution => {
+                Self::log_protected_by_execution(&delta, "abandon_finalize");
+                return Ok(());
+            }
             CanonicalWrite::NotCandidate => {
                 Self::log_not_candidate(&delta, "abandon_finalize");
                 return Ok(());
             }
         }
 
-        if let Err(e) = self
-            .state
-            .metadata
-            .clear_pending_candidate_if_none(&delta.account_id, &now)
-            .await
-        {
-            tracing::warn!(
-                account_id = %crate::account_address::display(&delta.account_id),
-                error = %e,
-                "Failed to clear has_pending_candidate flag after abandon; \
-                 the stale-flag heal clears it on a later run"
-            );
-        }
+        let account_released = self
+            .release_account_if_queue_empty(&delta.account_id, &now, "abandon")
+            .await;
 
         record_candidate_outcome(crate::metrics::labels::CandidateOutcome::Abandoned);
         tracing::info!(
             account_id = %crate::account_address::display(&delta.account_id),
             nonce = delta.nonce,
-            "Client-abandoned candidate discarded; account released"
+            account_released,
+            "Client-abandoned candidate discarded"
         );
 
         Ok(())
@@ -996,6 +1428,9 @@ impl DeltasProcessorBase {
         match outcome {
             CanonicalWrite::Applied => delta.status = new_status,
             CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
+            CanonicalWrite::ProtectedByExecution => {
+                Self::log_protected_by_execution(&delta, "divergence_reset")
+            }
             CanonicalWrite::NotCandidate => Self::log_not_candidate(&delta, "divergence_reset"),
         }
 
@@ -1043,6 +1478,9 @@ impl DeltasProcessorBase {
                     crate::metrics::labels::CandidateOutcome::DivergenceDeferred,
                 ),
                 CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
+                CanonicalWrite::ProtectedByExecution => {
+                    Self::log_protected_by_execution(&delta, "divergence_increment")
+                }
                 CanonicalWrite::NotCandidate => {
                     Self::log_not_candidate(&delta, "divergence_increment")
                 }
@@ -1081,46 +1519,30 @@ impl DeltasProcessorBase {
                 prev_commitment = %delta.prev_commitment,
                 observations,
                 "Account advanced past candidate's base state on-chain; \
-                 retaining the candidate for background reconciliation \
-                 and releasing the account"
+                 retaining the candidate for background reconciliation"
             );
-
-            match self
-                .retain_candidate(&delta, RetainReason::Diverged, &now)
-                .await?
-            {
-                CanonicalWrite::Applied => {
-                    record_candidate_outcome(crate::metrics::labels::CandidateOutcome::Diverged);
-                }
-                CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
-                CanonicalWrite::NotCandidate => Self::log_not_candidate(&delta, "diverged_retain"),
-            }
-
-            return Ok(());
+        } else {
+            tracing::warn!(
+                account_id = %crate::account_address::display(&delta.account_id),
+                nonce = delta.nonce,
+                on_chain = %on_chain,
+                prev_commitment = %delta.prev_commitment,
+                observations,
+                "Account advanced past candidate's base state on-chain; discarding \
+                 unsatisfiable candidate"
+            );
         }
-
-        tracing::warn!(
-            account_id = %crate::account_address::display(&delta.account_id),
-            nonce = delta.nonce,
-            on_chain = %on_chain,
-            prev_commitment = %delta.prev_commitment,
-            observations,
-            "Account advanced past candidate's base state on-chain; discarding \
-             unsatisfiable candidate and releasing the account"
-        );
-
-        match self
-            .remove_delta(&delta, DeltaStatusKind::Candidate, &now)
-            .await?
-        {
-            CanonicalWrite::Applied => {
-                record_candidate_outcome(crate::metrics::labels::CandidateOutcome::Diverged);
-            }
-            CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
-            CanonicalWrite::NotCandidate => Self::log_not_candidate(&delta, "diverged_discard"),
-        }
-
-        Ok(())
+        self.park_candidate(
+            &delta,
+            RetainReason::Diverged,
+            (
+                crate::metrics::labels::CandidateOutcome::Diverged,
+                crate::metrics::labels::CandidateOutcome::Diverged,
+            ),
+            ("diverged_retain", "diverged_discard"),
+            &now,
+        )
+        .await
     }
 
     /// Handle a candidate whose expected state was not (yet) observed
@@ -1174,47 +1596,29 @@ impl DeltasProcessorBase {
                     max_retries = self.max_retries,
                     error = %reason,
                     "Delta verification failed after max retries; retaining \
-                     for background reconciliation and releasing the account"
+                     for background reconciliation"
                 );
-
-                match self
-                    .retain_candidate(&delta, RetainReason::RetryExhausted, &now)
-                    .await?
-                {
-                    CanonicalWrite::Applied => {
-                        record_candidate_outcome(
-                            crate::metrics::labels::CandidateOutcome::Retained,
-                        );
-                    }
-                    CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
-                    CanonicalWrite::NotCandidate => {
-                        Self::log_not_candidate(&delta, "retain");
-                    }
-                }
-                return Ok(());
+            } else {
+                tracing::warn!(
+                    account_id = %crate::account_address::display(&delta.account_id),
+                    nonce = delta.nonce,
+                    retries = new_retry,
+                    max_retries = self.max_retries,
+                    error = %reason,
+                    "Delta verification failed after max retries, discarding"
+                );
             }
-
-            tracing::warn!(
-                account_id = %crate::account_address::display(&delta.account_id),
-                nonce = delta.nonce,
-                retries = new_retry,
-                max_retries = self.max_retries,
-                error = %reason,
-                "Delta verification failed after max retries, discarding"
-            );
-
-            match self
-                .remove_delta(&delta, DeltaStatusKind::Candidate, &now)
-                .await?
-            {
-                CanonicalWrite::Applied => {
-                    record_candidate_outcome(crate::metrics::labels::CandidateOutcome::Discarded);
-                }
-                CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
-                CanonicalWrite::NotCandidate => {
-                    Self::log_not_candidate(&delta, "retry_discard");
-                }
-            }
+            self.park_candidate(
+                &delta,
+                RetainReason::RetryExhausted,
+                (
+                    crate::metrics::labels::CandidateOutcome::Retained,
+                    crate::metrics::labels::CandidateOutcome::Discarded,
+                ),
+                ("retain", "retry_discard"),
+                &now,
+            )
+            .await?;
         } else {
             tracing::info!(
                 account_id = %crate::account_address::display(&delta.account_id),
@@ -1247,6 +1651,9 @@ impl DeltasProcessorBase {
                         .increment(1);
                 }
                 CanonicalWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
+                CanonicalWrite::ProtectedByExecution => {
+                    Self::log_protected_by_execution(&delta, "retry_increment");
+                }
                 CanonicalWrite::NotCandidate => {
                     Self::log_not_candidate(&delta, "retry_increment");
                 }
@@ -1363,13 +1770,69 @@ impl DeltasProcessorBase {
         }
     }
 
-    /// Keep a retry-exhausted candidate as `retained` (issue #345) and
-    /// release the account: the status flip drops the row out of the
-    /// pending-candidate lock scan, and the conditional flag clear
-    /// re-checks the delta store so a candidate committed concurrently
-    /// is never masked. The matching proposal is deleted here: the delta
-    /// row itself carries everything reconciliation needs, and a
-    /// proposal left `pending` would be stranded the moment a
+    /// Release the account's pending-candidate flag once no candidate
+    /// remains queued (issue #17), and report whether it was released.
+    /// Parking, discarding, or abandoning one candidate of several must
+    /// leave the account listed for the next full pass, or its remaining
+    /// candidates — orphans, by then — would never be swept. Fencing
+    /// backends make the clear itself conditional on the candidate rows;
+    /// the read here keeps single-process backends correct too. A failed
+    /// read skips the clear: a stale `true` flag is healed by the
+    /// empty-queue check on a later pass, whereas a wrongly cleared flag
+    /// would strand the queue.
+    async fn release_account_if_queue_empty(
+        &self,
+        account_id: &str,
+        now: &str,
+        after: &str,
+    ) -> bool {
+        match self.state.storage.has_pending_candidate(account_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::debug!(
+                    account_id = %crate::account_address::display(account_id),
+                    after,
+                    "Candidates remain queued; keeping the pending-candidate flag set"
+                );
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    account_id = %crate::account_address::display(account_id),
+                    after,
+                    error = %e,
+                    "Failed to read the candidate queue before releasing the account; \
+                     leaving the flag for the stale-flag heal"
+                );
+                return false;
+            }
+        }
+        if let Err(e) = self
+            .state
+            .metadata
+            .clear_pending_candidate_if_none(account_id, now)
+            .await
+        {
+            tracing::warn!(
+                account_id = %crate::account_address::display(account_id),
+                after,
+                error = %e,
+                "Failed to clear has_pending_candidate flag; \
+                 the stale-flag heal clears it on a later run"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Keep a candidate the worker has given up on (retry exhaustion,
+    /// divergence, an orphaned chain) as `retained` (issue #345) and
+    /// release the account once its queue is empty: the status flip drops
+    /// the row out of the pending-candidate lock scan, and the conditional
+    /// flag clear re-checks the delta store so a candidate committed
+    /// concurrently is never masked. The matching proposal is deleted
+    /// here: the delta row itself carries everything reconciliation needs,
+    /// and a proposal left `pending` would be stranded the moment a
     /// resubmission supersedes the retained row. Cleanup follows the
     /// committed status flip — running it first would let a stale worker
     /// delete the proposal of a same-payload resubmission that already
@@ -1407,45 +1870,90 @@ impl DeltasProcessorBase {
                     .and_then(|ttl| at.checked_add_signed(ttl))
             })
             .map(|at| at.to_rfc3339());
+        let account_released = self
+            .release_account_if_queue_empty(&delta.account_id, now, "retain")
+            .await;
         tracing::info!(
             event = "candidate_retained",
             reason = match reason {
                 RetainReason::RetryExhausted => "retry_exhausted",
                 RetainReason::Diverged => "diverged",
+                RetainReason::Orphaned => "orphaned",
             },
             account_id = %crate::account_address::display(&delta.account_id),
             nonce = delta.nonce,
             expires_at = expires_at.as_deref().unwrap_or("unbounded"),
-            "Candidate parked as retained; account released, background \
-             reconciliation takes over"
+            account_released,
+            "Candidate parked as retained; background reconciliation takes over"
         );
-
-        if let Err(e) = self
-            .state
-            .metadata
-            .clear_pending_candidate_if_none(&delta.account_id, now)
-            .await
-        {
-            tracing::warn!(
-                account_id = %crate::account_address::display(&delta.account_id),
-                error = %e,
-                "Failed to clear has_pending_candidate flag after retaining; \
-                 the stale-flag heal clears it on a later run"
-            );
-        }
 
         let _ = self.delete_matching_proposal(delta).await;
 
         Ok(CanonicalWrite::Applied)
     }
 
+    /// A filesystem promotion is several file writes, so one interrupted after its state write
+    /// leaves the stored state at the candidate's own target with the candidate still queued.
+    /// That candidate is not orphaned: its promotion is finished once the chain confirms the
+    /// stored state. Postgres promotes atomically and never leaves this shape. Returns `None`
+    /// when the candidate is not such a leftover.
+    async fn finish_interrupted_promotion(
+        &self,
+        delta: &DeltaObject,
+        current_state: &StateObject,
+    ) -> Result<Option<CandidateStep>> {
+        if delta.new_commitment.as_deref() != Some(current_state.commitment.as_str()) {
+            return Ok(None);
+        }
+        let verified = self
+            .state
+            .network_client
+            .verify_commitment(
+                &delta.account_id,
+                &current_state.commitment,
+                crate::network::RpcReadMode::SingleAttempt,
+            )
+            .await;
+        if !matches!(verified, Ok(StateVerification::Match)) {
+            return Ok(None);
+        }
+        tracing::info!(
+            account_id = %crate::account_address::display(&delta.account_id),
+            nonce = delta.nonce,
+            "Stored state is already this candidate's verified target; finishing an interrupted promotion"
+        );
+        let binding = self
+            .state
+            .network_client
+            .account_auth_binding(&current_state.state_json)
+            .map_err(GuardianError::InvalidDelta)?
+            .unwrap_or_default();
+        let applied = AppliedState {
+            state_json: current_state.state_json.clone(),
+            commitment: current_state.commitment.clone(),
+            nonce: current_state.nonce,
+            cosigners: binding.signers,
+            guardian_commitment: binding.guardian,
+        };
+        self.canonicalize_verified_delta(
+            delta.clone(),
+            applied,
+            crate::storage::PromotableKind::Candidate,
+            crate::metrics::labels::CandidateOutcome::Canonicalized,
+        )
+        .await?;
+        Ok(Some(CandidateStep::Processed))
+    }
+
     /// Promote `delta` to canonical with the state `applied` carries: the
     /// state its reconstruction produced, whose commitment the caller just
-    /// verified against the chain.
+    /// verified against the chain. `source` is the lifecycle kind of the row
+    /// the pass verified: the write only promotes a row still in that kind.
     async fn canonicalize_verified_delta(
         &self,
         delta: DeltaObject,
         applied: AppliedState,
+        source: crate::storage::PromotableKind,
         success_outcome: crate::metrics::labels::CandidateOutcome,
     ) -> Result<()> {
         tracing::info!(
@@ -1473,6 +1981,9 @@ impl DeltasProcessorBase {
 
         let now = self.state.clock.now_rfc3339();
 
+        let new_auth = applied.updated_auth(&account_metadata.auth);
+        let new_guardian_commitment = applied.guardian_commitment;
+
         let updated_state = StateObject {
             account_id: delta.account_id.clone(),
             state_json: applied.state_json,
@@ -1483,15 +1994,6 @@ impl DeltasProcessorBase {
             auth_scheme: String::new(),
         };
 
-        let new_auth = {
-            let client = &self.state.network_client;
-            client
-                .should_update_auth(&updated_state.state_json, &account_metadata.auth)
-                .await
-                .map_err(|e| {
-                    GuardianError::StorageError(format!("Failed to check auth update: {e}"))
-                })?
-        };
         if new_auth.is_some() {
             tracing::debug!(
                 account_id = %crate::account_address::display(&delta.account_id),
@@ -1519,10 +2021,7 @@ impl DeltasProcessorBase {
                     new_auth,
                     now: now.clone(),
                     fence: self.fence(),
-                    // Derived from the status the verification read: the
-                    // write must only flip a row still in that exact
-                    // lifecycle kind (see `PromotableKind`).
-                    source: crate::storage::PromotableKind::of(&delta.status),
+                    source,
                 },
             )
             .await
@@ -1530,7 +2029,11 @@ impl DeltasProcessorBase {
                 GuardianError::StorageError(format!("Failed to canonicalize delta: {e}"))
             })?;
         match outcome {
-            PromoteWrite::Applied => {}
+            PromoteWrite::Applied { settled_execution } => {
+                if settled_execution {
+                    crate::metrics::execution::record_outcome(None);
+                }
+            }
             PromoteWrite::StaleLease => return Err(Self::stale_lease_error(&delta)),
             PromoteWrite::NotCandidate => {
                 Self::log_not_candidate(&delta, "promote");
@@ -1597,7 +2100,7 @@ impl DeltasProcessorBase {
         crate::services::release_on_switch::release_if_guardian_switched(
             &self.state,
             &account_metadata,
-            &updated_state.state_json,
+            new_guardian_commitment.as_deref(),
             delta.nonce,
             &updated_state.commitment,
         )
@@ -1872,7 +2375,9 @@ mod tests {
                 .with_pull_recent_candidate_deltas(Ok(vec![candidate]))
                 .with_pull_state(Ok(create_test_state(account_id)))
                 .with_pull_state(Ok(create_test_state(account_id)))
-                .with_promote_candidate(Ok(PromoteWrite::Applied)),
+                .with_promote_candidate(Ok(PromoteWrite::Applied {
+                    settled_execution: false,
+                })),
         );
         let network = Arc::new(
             MockNetworkClient::new()
@@ -2136,6 +2641,21 @@ mod tests {
             })
         }
 
+        async fn observe_commitment(
+            &self,
+            account_id: &str,
+            expected_commitment: &str,
+            read_mode: crate::network::RpcReadMode,
+        ) -> std::result::Result<crate::network::ObservedState, String> {
+            let verification = self
+                .verify_commitment(account_id, expected_commitment, read_mode)
+                .await?;
+            Ok(crate::network::ObservedState {
+                verification,
+                block: 0,
+            })
+        }
+
         fn verify_delta(
             &self,
             _prev_proof: &str,
@@ -2148,6 +2668,24 @@ mod tests {
         fn apply_delta(
             &self,
             _prev_state_json: &serde_json::Value,
+            _delta_payload: &serde_json::Value,
+        ) -> std::result::Result<AppliedState, String> {
+            unreachable!()
+        }
+
+        fn verify_and_apply_delta(
+            &self,
+            _prev_proof: &str,
+            _prev_state_json: &serde_json::Value,
+            _delta_payload: &serde_json::Value,
+        ) -> std::result::Result<AppliedState, String> {
+            unreachable!()
+        }
+
+        fn verify_and_apply_delta_to_account(
+            &self,
+            _prev_proof: &str,
+            _prev_account: miden_protocol::account::Account,
             _delta_payload: &serde_json::Value,
         ) -> std::result::Result<AppliedState, String> {
             unreachable!()
@@ -2182,10 +2720,17 @@ mod tests {
             unreachable!()
         }
 
+        fn validate_first_state(&self, _: &serde_json::Value) -> std::result::Result<(), String> {
+            unreachable!()
+        }
+        fn validate_multisig_auth(&self, _: &serde_json::Value) -> std::result::Result<(), String> {
+            unreachable!()
+        }
         fn validate_guardian_commitment(
             &self,
             _state_json: &serde_json::Value,
             _expected_guardian_commitment: &str,
+            _expected_guardian_scheme: guardian_shared::SignatureScheme,
         ) -> std::result::Result<(), String> {
             unreachable!()
         }
@@ -2876,6 +3421,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_abandon_never_touches_a_guardian_execution_candidate() {
+        let account_id = "0xtest_account";
+        let mut candidate = create_candidate_delta(account_id, 1);
+        candidate.status = candidate
+            .status
+            .with_abandon_requested("2024-01-01T00:00:00Z".to_string())
+            .with_incremented_abandon_confirm();
+        let now = Utc.with_ymd_and_hms(2024, 1, 1, 0, 1, 0).unwrap();
+        let execution = crate::storage::ExecutionRecord {
+            reservation: crate::storage::ExecutionReservation {
+                account_id: account_id.to_string(),
+                proposal_id: "0xproposal".to_string(),
+                attempt: 1,
+                fence: crate::storage::LeaseFence {
+                    lease_name: format!("execution:{account_id}"),
+                    holder_id: "replica:worker".to_string(),
+                    fence_token: 1,
+                },
+                lease_expires_at: now,
+                phase: crate::storage::ExecutionPhase::Sent,
+                ignored_signatures: 0,
+                released_at: None,
+                created_at: now,
+                updated_at: now,
+            },
+            evidence: Some(crate::storage::SubmissionEvidence {
+                account_id: account_id.to_string(),
+                proposal_id: "0xproposal".to_string(),
+                attempt: 1,
+                candidate_nonce: 1,
+                transaction_id: "0xtx".to_string(),
+                expected_commitment: "new_commitment".to_string(),
+                reference_block: 100,
+                expiration_block: 356,
+                base_commitment: "prev_commitment".to_string(),
+                committed_at: now,
+            }),
+            outcome: None,
+        };
+
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_deltas_after(Ok(vec![candidate]))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_load_active_execution(Ok(Some(execution))),
+        );
+        let mock_network = MockNetworkClient::new()
+            .with_apply_delta(Ok((
+                serde_json::json!({"new": "state"}),
+                "new_commitment".to_string(),
+            )))
+            .with_verify_commitment(Ok(StateVerification::Mismatch {
+                on_chain: "prev_commitment".to_string(),
+            }));
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id)))),
+        );
+        let state = create_test_app_state_with_clock(
+            storage.clone(),
+            Arc::new(mock_network),
+            metadata,
+            Arc::new(MockClock::new(now)),
+        );
+        let config = CanonicalizationConfig::new(10, 18)
+            .with_submission_grace_period_seconds(600)
+            .with_abandon_quarantine_seconds(30)
+            .with_abandon_quarantine_checks(2);
+
+        DeltasProcessor::new(state, config)
+            .process_all_accounts()
+            .await
+            .unwrap();
+
+        assert!(
+            storage.get_delete_delta_proposal_calls().is_empty(),
+            "the executing proposal must survive"
+        );
+        assert!(storage.get_update_delta_status_calls().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_abandon_quarantine_waits_for_request_age() {
         // Confirmation count is satisfied but the request is too fresh:
         // the quarantine keeps waiting so a late-landing transaction can
@@ -3023,7 +3651,7 @@ mod tests {
         ));
         let state = create_test_app_state_with_clock(
             storage.clone(),
-            Arc::new(mock_network),
+            Arc::new(mock_network.clone()),
             metadata.clone(),
             clock,
         );
@@ -3040,6 +3668,12 @@ mod tests {
         assert_eq!(status_updates[0].2.retry_count(), 0);
         assert!(storage.get_delete_delta_calls().is_empty());
         assert!(metadata.get_set_calls().is_empty());
+        assert!(
+            mock_network
+                .get_find_transaction_ending_at_calls()
+                .is_empty(),
+            "only a Guardian-executed candidate is searched for in the account's history"
+        );
     }
 
     #[tokio::test]
@@ -3491,6 +4125,724 @@ mod tests {
         delta
     }
 
+    /// A queued candidate with explicit chain commitments (issue #17).
+    fn chained_candidate(account_id: &str, nonce: u64, prev: &str, new: &str) -> DeltaObject {
+        let mut delta = create_candidate_delta(account_id, nonce);
+        delta.prev_commitment = prev.to_string();
+        delta.new_commitment = Some(new.to_string());
+        delta
+    }
+
+    fn state_at(account_id: &str, commitment: &str) -> StateObject {
+        let mut state = create_test_state(account_id);
+        state.commitment = commitment.to_string();
+        state
+    }
+
+    #[tokio::test]
+    async fn queue_head_landed_through_its_successor_is_promoted_then_the_successor() {
+        // Issue #17: the chain is on-chain at nonce 2's post-state. Nonce
+        // 1's own commitment is no longer what the chain shows, but its
+        // successor was admitted chained from it, so nonce 1 landed too:
+        // it is promoted (not classified as diverged), which moves the
+        // stored base so nonce 2 verifies on its turn in the same pass.
+        let account_id = "0xtest_account";
+        let c1 = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        let c2 = chained_candidate(account_id, 2, "0xc1", "0xc2");
+
+        // Mock reads pop LIFO: nonce 2's reads (stored base at 0xc1)
+        // are queued first, nonce 1's (stored base at prev) last.
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![c1, c2]))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_submit_state(Ok(()))
+                .with_submit_state(Ok(()))
+                .with_submit_delta(Ok(()))
+                .with_submit_delta(Ok(())),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({"step": 2}), "0xc2".to_string())))
+                .with_apply_delta(Ok((serde_json::json!({"step": 1}), "0xc1".to_string())))
+                .with_verify_commitment(Ok(StateVerification::Match))
+                .with_verify_commitment(Ok(StateVerification::Mismatch {
+                    on_chain: "0xc2".to_string(),
+                }))
+                .with_should_update_auth(Ok(None))
+                .with_should_update_auth(Ok(None)),
+        );
+        let metadata = MockMetadataStore::new()
+            .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+            .with_get(Ok(Some(create_test_metadata(account_id))))
+            .with_get(Ok(Some(create_test_metadata(account_id))))
+            .with_get(Ok(Some(create_test_metadata(account_id))))
+            .with_get(Ok(Some(create_test_metadata(account_id))))
+            .with_set(Ok(()));
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 5).unwrap(),
+        ));
+        let state = create_test_app_state_with_clock(
+            storage.clone(),
+            network.clone(),
+            Arc::new(metadata),
+            clock,
+        );
+
+        let config = CanonicalizationConfig::new(10, 18).with_submission_grace_period_seconds(600);
+        let processor = DeltasProcessor::new(state, config);
+        let result = processor.process_all_accounts().await;
+        assert!(result.is_ok(), "{result:?}");
+
+        let states = storage.get_submit_state_calls();
+        assert_eq!(
+            states
+                .iter()
+                .map(|s| s.commitment.as_str())
+                .collect::<Vec<_>>(),
+            vec!["0xc1", "0xc2"],
+            "both hops promote, in nonce order"
+        );
+        let deltas = storage.get_submit_delta_calls();
+        assert_eq!(
+            deltas
+                .iter()
+                .filter(|d| d.status.is_canonical())
+                .map(|d| d.nonce)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(
+            storage.get_update_delta_status_calls().is_empty(),
+            "no divergence bookkeeping on a chain that landed"
+        );
+        assert!(storage.get_delete_delta_calls().is_empty());
+        assert_eq!(
+            network.get_verify_commitment_calls(),
+            vec![
+                (account_id.to_string(), "0xc1".to_string()),
+                (account_id.to_string(), "0xc2".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_whose_promotion_stopped_after_the_state_write_is_finished_not_orphaned() {
+        let account_id = "0xtest_account";
+        let head = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![head]))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_promote_candidate(Ok(crate::storage::PromoteWrite::Applied {
+                    settled_execution: false,
+                })),
+        );
+        let network =
+            Arc::new(MockNetworkClient::new().with_verify_commitment(Ok(StateVerification::Match)));
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_set(Ok(())),
+        );
+        let state =
+            create_test_app_state_with_mocks(storage.clone(), network.clone(), metadata.clone());
+        let processor = DeltasProcessor::new(state, CanonicalizationConfig::new(10, 18));
+        assert!(processor.process_all_accounts().await.is_ok());
+
+        assert_eq!(storage.promote_candidate_fences.lock().unwrap().len(), 1);
+        assert!(
+            storage.get_update_delta_status_calls().is_empty(),
+            "the candidate is not parked as orphaned"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_at_its_own_target_is_orphaned_when_the_chain_does_not_confirm_it() {
+        let account_id = "0xtest_account";
+        let head = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![head]))
+                .with_pull_state(Ok(state_at(account_id, "0xc1"))),
+        );
+        let network = Arc::new(MockNetworkClient::new().with_verify_commitment(Ok(
+            StateVerification::Mismatch {
+                on_chain: "0xelsewhere".to_string(),
+            },
+        )));
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_set(Ok(())),
+        );
+        let state =
+            create_test_app_state_with_mocks(storage.clone(), network.clone(), metadata.clone());
+        let processor = DeltasProcessor::new(state, CanonicalizationConfig::new(10, 18));
+        assert!(processor.process_all_accounts().await.is_ok());
+
+        assert!(storage.promote_candidate_fences.lock().unwrap().is_empty());
+        let writes = storage.get_update_delta_status_calls();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].2.retain_reason(), Some(RetainReason::Orphaned));
+    }
+
+    #[tokio::test]
+    async fn queue_head_that_no_longer_chains_is_retained_as_orphaned_without_rpc() {
+        // Its predecessor left the queue without promoting: the break
+        // is a fact of the store, so no chain observation and no
+        // divergence confirmation streak — parked at once, releasing
+        // the account.
+        let account_id = "0xtest_account";
+        let orphan = chained_candidate(account_id, 2, "0xgone", "0xc2");
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![orphan]))
+                .with_pull_state(Ok(create_test_state(account_id))),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({}), "unused".to_string()))),
+        );
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_set(Ok(())),
+        );
+        let state =
+            create_test_app_state_with_mocks(storage.clone(), network.clone(), metadata.clone());
+
+        let config = CanonicalizationConfig::new(10, 18).with_submission_grace_period_seconds(600);
+        let processor = DeltasProcessor::new(state, config);
+        assert!(processor.process_all_accounts().await.is_ok());
+
+        let writes = storage.get_update_delta_status_calls();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, 2);
+        assert!(writes[0].2.is_retained());
+        assert_eq!(writes[0].2.retain_reason(), Some(RetainReason::Orphaned));
+        assert!(
+            network.get_verify_commitment_calls().is_empty(),
+            "an orphan needs no chain observation"
+        );
+        assert_eq!(
+            network.apply_delta_responses.lock().unwrap().len(),
+            1,
+            "an orphan is never reconstructed from the wrong base"
+        );
+        assert!(storage.get_delete_delta_calls().is_empty());
+        assert!(
+            metadata
+                .get_set_calls()
+                .iter()
+                .any(|m| !m.has_pending_candidate),
+            "the account is released"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphaned_successors_are_swept_behind_a_broken_head() {
+        // Once the chain is broken every later candidate is an orphan,
+        // even though each still chains from the one before it.
+        let account_id = "0xtest_account";
+        let head = chained_candidate(account_id, 3, "0xgone", "0xc3");
+        let successor = chained_candidate(account_id, 4, "0xc3", "0xc4");
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![head, successor]))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id))),
+        );
+        let network = Arc::new(MockNetworkClient::new());
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_set(Ok(())),
+        );
+        let state = create_test_app_state_with_mocks(storage.clone(), network.clone(), metadata);
+
+        let config = CanonicalizationConfig::new(10, 18).with_submission_grace_period_seconds(600);
+        let processor = DeltasProcessor::new(state, config);
+        assert!(processor.process_all_accounts().await.is_ok());
+
+        let writes = storage.get_update_delta_status_calls();
+        assert_eq!(
+            writes
+                .iter()
+                .map(|(_, nonce, status)| (*nonce, status.retain_reason()))
+                .collect::<Vec<_>>(),
+            vec![
+                (3, Some(RetainReason::Orphaned)),
+                (4, Some(RetainReason::Orphaned))
+            ]
+        );
+        assert!(network.get_verify_commitment_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn orphan_is_discarded_when_retention_is_disabled() {
+        let account_id = "0xtest_account";
+        let orphan = chained_candidate(account_id, 2, "0xgone", "0xc2");
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![orphan]))
+                .with_pull_state(Ok(create_test_state(account_id))),
+        );
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_set(Ok(())),
+        );
+        let state = create_test_app_state_with_mocks(
+            storage.clone(),
+            Arc::new(MockNetworkClient::new()),
+            metadata,
+        );
+
+        let config = CanonicalizationConfig::new(10, 18)
+            .with_submission_grace_period_seconds(600)
+            .with_retained_ttl_seconds(0);
+        let processor = DeltasProcessor::new(state, config);
+        assert!(processor.process_all_accounts().await.is_ok());
+
+        assert_eq!(
+            storage.get_delete_delta_calls(),
+            vec![(account_id.to_string(), 2)]
+        );
+        assert!(storage.get_update_delta_status_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn successor_waits_while_its_queued_predecessor_is_deferred() {
+        // Nonce 1 has not landed (chain at its base, inside grace); nonce
+        // 2 still chains from nonce 1's post-state, so the pass stops
+        // there: no reconstruction from the wrong base, no orphan sweep.
+        let account_id = "0xtest_account";
+        let c1 = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        let c2 = chained_candidate(account_id, 2, "0xc1", "0xc2");
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![c1.clone(), c2]))
+                // The successor's wait re-reads its predecessor: still a
+                // candidate after the deferral.
+                .with_pull_delta(Ok(c1))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id))),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({"step": 2}), "0xc2".to_string())))
+                .with_apply_delta(Ok((serde_json::json!({"step": 1}), "0xc1".to_string())))
+                .with_verify_commitment(Ok(StateVerification::Mismatch {
+                    on_chain: "prev_commitment".to_string(),
+                })),
+        );
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id)))),
+        );
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 5).unwrap(),
+        ));
+        let state =
+            create_test_app_state_with_clock(storage.clone(), network.clone(), metadata, clock);
+
+        let config = CanonicalizationConfig::new(10, 18).with_submission_grace_period_seconds(600);
+        let processor = DeltasProcessor::new(state, config);
+        assert!(processor.process_all_accounts().await.is_ok());
+
+        assert_eq!(network.get_verify_commitment_calls().len(), 1);
+        assert_eq!(
+            network.apply_delta_responses.lock().unwrap().len(),
+            1,
+            "the waiting successor is not reconstructed"
+        );
+        assert!(storage.get_update_delta_status_calls().is_empty());
+        assert!(storage.get_delete_delta_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_state_read_before_a_successor_stops_the_pass_without_parking_it() {
+        // Nonce 1 is deferred (chain at its base, inside grace). The state
+        // read before nonce 2 fails, and the read after it would succeed:
+        // a pass that took the failure for "chains from the store" would
+        // send nonce 2 down the head path, whose own read sees the stored
+        // base, not nonce 1's post-state, and parks a healthy successor as
+        // orphaned. The pass must stop instead and report the failure.
+        let account_id = "0xtest_account";
+        let c1 = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        let c2 = chained_candidate(account_id, 2, "0xc1", "0xc2");
+        // Reads pop LIFO: nonce 1's own read, then the failed pre-read
+        // before nonce 2, then the read only the head path would take.
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![c1, c2]))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Err("pool timed out".to_string()))
+                .with_pull_state(Ok(create_test_state(account_id))),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({"step": 2}), "0xc2".to_string())))
+                .with_apply_delta(Ok((serde_json::json!({"step": 1}), "0xc1".to_string())))
+                .with_verify_commitment(Ok(StateVerification::Mismatch {
+                    on_chain: "prev_commitment".to_string(),
+                })),
+        );
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_set(Ok(())),
+        );
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 5).unwrap(),
+        ));
+        let state =
+            create_test_app_state_with_clock(storage.clone(), network.clone(), metadata, clock);
+
+        let config = CanonicalizationConfig::new(10, 18).with_submission_grace_period_seconds(600);
+        let processor = DeltasProcessor::new(state, config);
+        let summary = processor
+            .process_all_accounts()
+            .await
+            .expect("the pass absorbs the account failure");
+        assert!(
+            storage.get_update_delta_status_calls().is_empty(),
+            "the successor is not parked"
+        );
+        assert!(storage.get_delete_delta_calls().is_empty());
+        assert_eq!(
+            summary.failed_accounts, 1,
+            "the unreadable state is reported"
+        );
+        assert_eq!(
+            network.get_verify_commitment_calls().len(),
+            1,
+            "only the head is observed"
+        );
+        assert_eq!(
+            network.apply_delta_responses.lock().unwrap().len(),
+            1,
+            "the successor is not reconstructed"
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_head_orphans_its_successors_in_the_same_pass() {
+        // Nonce 1 exhausts its retry budget and is retained; nonce 2 still
+        // chains from nonce 1's post-state, but nonce 1 has left the
+        // queue, so nonce 2 is swept as orphaned on this pass rather
+        // than waiting for the next one.
+        let account_id = "0xtest_account";
+        let mut c1 = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        c1.status = DeltaStatus::candidate_with_retry("2024-01-01T00:00:00Z".to_string(), 17);
+        let c2 = chained_candidate(account_id, 2, "0xc1", "0xc2");
+        let mut retained_c1 = c1.clone();
+        retained_c1.status = DeltaStatus::retained(
+            "2024-01-01T00:00:05Z".to_string(),
+            RetainReason::RetryExhausted,
+        );
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_candidate_deltas(Ok(vec![c1.clone(), c2]))
+                // Reads pop LIFO: the retain write reads nonce 1 first
+                // (still a candidate), the successor's wait check reads it
+                // afterwards (already retained).
+                .with_pull_delta(Ok(retained_c1))
+                .with_pull_delta(Ok(c1))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id))),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({"step": 2}), "0xc2".to_string())))
+                .with_apply_delta(Ok((serde_json::json!({"step": 1}), "0xc1".to_string())))
+                .with_verify_commitment(Ok(StateVerification::Mismatch {
+                    on_chain: "prev_commitment".to_string(),
+                })),
+        );
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_set(Ok(())),
+        );
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 5).unwrap(),
+        ));
+        let state =
+            create_test_app_state_with_clock(storage.clone(), network.clone(), metadata, clock);
+
+        let config = CanonicalizationConfig::new(10, 18).with_submission_grace_period_seconds(0);
+        let processor = DeltasProcessor::new(state, config);
+        assert!(processor.process_all_accounts().await.is_ok());
+
+        let writes = storage.get_update_delta_status_calls();
+        assert_eq!(
+            writes
+                .iter()
+                .map(|(_, nonce, status)| (*nonce, status.retain_reason()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, Some(RetainReason::RetryExhausted)),
+                (2, Some(RetainReason::Orphaned)),
+            ]
+        );
+        assert_eq!(
+            network.apply_delta_responses.lock().unwrap().len(),
+            1,
+            "the orphan is never reconstructed from the wrong base"
+        );
+    }
+
+    #[tokio::test]
+    async fn promotion_only_pass_promotes_a_chain_landed_through_its_successor() {
+        // The fast pass reads the chain once per candidate: the head's
+        // probe reports nonce 2's post-state, a queued successor, so the
+        // head promotes on the fast path too; the successor then
+        // verifies directly.
+        let account_id = "0xtest_account";
+        let c1 = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        let c2 = chained_candidate(account_id, 2, "0xc1", "0xc2");
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_recent_candidate_deltas(Ok(vec![c1, c2]))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_promote_candidate(Ok(PromoteWrite::Applied {
+                    settled_execution: false,
+                }))
+                .with_promote_candidate(Ok(PromoteWrite::Applied {
+                    settled_execution: false,
+                })),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({"step": 2}), "0xc2".to_string())))
+                .with_apply_delta(Ok((serde_json::json!({"step": 1}), "0xc1".to_string())))
+                .with_verify_commitment(Ok(StateVerification::Match))
+                .with_verify_commitment(Ok(StateVerification::Mismatch {
+                    on_chain: "0xc2".to_string(),
+                }))
+                .with_should_update_auth(Ok(None))
+                .with_should_update_auth(Ok(None)),
+        );
+        let metadata = Arc::new(
+            MockMetadataStore::new()
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_get(Ok(Some(create_test_metadata(account_id))))
+                .with_get(Ok(Some(create_test_metadata(account_id)))),
+        );
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 5).unwrap(),
+        ));
+        let state =
+            create_test_app_state_with_clock(storage.clone(), network.clone(), metadata, clock);
+        let processor = DeltasProcessor::new_with_mode(
+            state,
+            CanonicalizationConfig::default(),
+            ProcessingMode::PromoteRecent {
+                max_age_seconds: 30,
+            },
+        );
+
+        let result = processor.process_all_accounts().await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            storage.get_promote_candidate_fences().len(),
+            2,
+            "both hops promote on the fast path"
+        );
+        assert!(storage.get_update_delta_status_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn promotion_only_pass_leaves_an_orphaned_head_to_the_full_pass() {
+        let account_id = "0xtest_account";
+        let orphan = chained_candidate(account_id, 2, "0xgone", "0xc2");
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_pull_recent_candidate_deltas(Ok(vec![orphan]))
+                .with_pull_state(Ok(create_test_state(account_id))),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({}), "0xc2".to_string())))
+                .with_verify_commitment(Ok(StateVerification::Match)),
+        );
+        let metadata =
+            Arc::new(MockMetadataStore::new().with_get(Ok(Some(create_test_metadata(account_id)))));
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 5).unwrap(),
+        ));
+        let state =
+            create_test_app_state_with_clock(storage.clone(), network.clone(), metadata, clock);
+        let processor = DeltasProcessor::new_with_mode(
+            state,
+            CanonicalizationConfig::default(),
+            ProcessingMode::PromoteRecent {
+                max_age_seconds: 30,
+            },
+        );
+
+        assert!(processor.process_all_accounts().await.is_ok());
+        assert!(storage.get_promote_candidate_fences().is_empty());
+        assert!(storage.get_update_delta_status_calls().is_empty());
+        assert!(storage.get_delete_delta_calls().is_empty());
+        assert_eq!(
+            network.apply_delta_responses.lock().unwrap().len(),
+            1,
+            "no reconstruction from a base the candidate does not chain from"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_promotes_a_recoverable_chain_in_order() {
+        // Issue #17: a parked head plus its orphaned successor. The chain
+        // sits at the successor's post-state, which no single row
+        // reaches from the stored base; the hints link base → r1 → r2 →
+        // on-chain, so both are reconstructed hop by hop and promoted in
+        // order.
+        let account_id = "0xtest_account";
+        let mut r1 = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        r1.status =
+            DeltaStatus::retained("2024-01-01T00:00:00Z".to_string(), RetainReason::Diverged);
+        let mut r2 = chained_candidate(account_id, 2, "0xc1", "0xc2");
+        r2.status =
+            DeltaStatus::retained("2024-01-01T00:00:00Z".to_string(), RetainReason::Orphaned);
+
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_list_accounts_with_recoverable_deltas(Ok(vec![account_id.to_string()]))
+                .with_pull_recoverable_deltas(Ok(vec![r1, r2]))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(state_at(account_id, "0xc1")))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_submit_state(Ok(()))
+                .with_submit_state(Ok(()))
+                .with_submit_delta(Ok(()))
+                .with_submit_delta(Ok(())),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({"step": 2}), "0xc2".to_string())))
+                .with_apply_delta(Ok((serde_json::json!({"step": 1}), "0xc1".to_string())))
+                .with_verify_commitment(Ok(StateVerification::Mismatch {
+                    on_chain: "0xc2".to_string(),
+                }))
+                .with_should_update_auth(Ok(None))
+                .with_should_update_auth(Ok(None)),
+        );
+        let mut account_metadata = create_test_metadata(account_id);
+        account_metadata.has_pending_candidate = false;
+        let metadata = MockMetadataStore::new()
+            .with_list_with_pending_candidates(Ok(vec![]))
+            .with_get(Ok(Some(account_metadata.clone())))
+            .with_get(Ok(Some(account_metadata.clone())))
+            .with_get(Ok(Some(account_metadata)))
+            .with_set(Ok(()));
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 10, 0).unwrap(),
+        ));
+        let state = create_test_app_state_with_clock(
+            storage.clone(),
+            network.clone(),
+            Arc::new(metadata),
+            clock,
+        );
+
+        let processor = reconcile_processor(state, CanonicalizationConfig::new(10, 18));
+        let result = processor.process_all_accounts().await;
+        assert!(result.is_ok(), "{result:?}");
+
+        let states = storage.get_submit_state_calls();
+        assert_eq!(
+            states
+                .iter()
+                .map(|s| s.commitment.as_str())
+                .collect::<Vec<_>>(),
+            vec!["0xc1", "0xc2"],
+            "the recovered path is promoted base-first"
+        );
+        assert_eq!(
+            storage
+                .get_submit_delta_calls()
+                .iter()
+                .filter(|d| d.status.is_canonical())
+                .map(|d| d.nonce)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(storage.get_delete_delta_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_defers_a_chain_whose_hop_does_not_reproduce_its_hint() {
+        // The path is selected by hints, but promotion requires every
+        // hop to reconstruct to its hint: a hop that does not is a
+        // deferral for the whole path — nothing is promoted partially.
+        let account_id = "0xtest_account";
+        let mut r1 = chained_candidate(account_id, 1, "prev_commitment", "0xc1");
+        r1.status =
+            DeltaStatus::retained("2024-01-01T00:00:00Z".to_string(), RetainReason::Diverged);
+        let mut r2 = chained_candidate(account_id, 2, "0xc1", "0xc2");
+        r2.status =
+            DeltaStatus::retained("2024-01-01T00:00:00Z".to_string(), RetainReason::Orphaned);
+
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_list_accounts_with_recoverable_deltas(Ok(vec![account_id.to_string()]))
+                .with_pull_recoverable_deltas(Ok(vec![r1, r2]))
+                .with_pull_state(Ok(create_test_state(account_id))),
+        );
+        let network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((serde_json::json!({"step": 1}), "0xnot_c1".to_string())))
+                .with_verify_commitment(Ok(StateVerification::Mismatch {
+                    on_chain: "0xc2".to_string(),
+                })),
+        );
+        let mut account_metadata = create_test_metadata(account_id);
+        account_metadata.has_pending_candidate = false;
+        let metadata = MockMetadataStore::new()
+            .with_list_with_pending_candidates(Ok(vec![]))
+            .with_get(Ok(Some(account_metadata)));
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 10, 0).unwrap(),
+        ));
+        let state = create_test_app_state_with_clock(
+            storage.clone(),
+            network.clone(),
+            Arc::new(metadata),
+            clock,
+        );
+
+        let processor = reconcile_processor(state, CanonicalizationConfig::new(10, 18));
+        assert!(processor.process_all_accounts().await.is_ok());
+        assert!(storage.get_submit_state_calls().is_empty());
+        assert!(storage.get_submit_delta_calls().is_empty());
+    }
+
     /// Single-process processor running the dedicated reconcile pass
     /// (backoff disabled, like every non-worker construction).
     fn reconcile_processor(state: AppState, config: CanonicalizationConfig) -> DeltasProcessor {
@@ -3885,6 +5237,77 @@ mod tests {
                 .iter()
                 .any(|d| d.status.is_canonical()),
             "the abandoned delta ends canonical"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_landing_superseded_delta_reconciles_from_the_archive() {
+        // A resubmission at an abandoned row's nonce archived that row;
+        // the abandoned transaction then landed after all. The archived
+        // row is the only record of that step, and the reconcile pass
+        // promotes it with the `Superseded` kind, which writes it back as
+        // the canonical row at its nonce.
+        let account_id = "0xtest_account";
+        let mut archived = create_candidate_delta(account_id, 1);
+        archived.status =
+            DeltaStatus::discarded_client_abandoned("2024-01-01T00:00:00Z".to_string());
+
+        let storage = Arc::new(
+            MockStorageBackend::new()
+                .with_list_accounts_with_recoverable_deltas(Ok(vec![account_id.to_string()]))
+                .with_pull_recoverable_deltas(Ok(vec![]))
+                .with_pull_superseded_deltas(Ok(vec![crate::storage::SupersededDelta {
+                    delta: archived,
+                    superseded_at: Utc.with_ymd_and_hms(2024, 1, 1, 0, 5, 0).unwrap(),
+                }]))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_pull_state(Ok(create_test_state(account_id)))
+                .with_submit_state(Ok(()))
+                .with_submit_delta(Ok(())),
+        );
+        let mock_network = Arc::new(
+            MockNetworkClient::new()
+                .with_apply_delta(Ok((
+                    serde_json::json!({"new": "state"}),
+                    "new_commitment".to_string(),
+                )))
+                .with_verify_commitment(Ok(StateVerification::Mismatch {
+                    on_chain: "new_commitment".to_string(),
+                }))
+                .with_should_update_auth(Ok(None)),
+        );
+        let mut account_metadata = create_test_metadata(account_id);
+        account_metadata.has_pending_candidate = false;
+        let mock_metadata = MockMetadataStore::new()
+            .with_list_with_pending_candidates(Ok(vec![]))
+            .with_get(Ok(Some(account_metadata)))
+            .with_set(Ok(()));
+        let clock = Arc::new(MockClock::new(
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 10, 0).unwrap(),
+        ));
+        let state = create_test_app_state_with_clock(
+            storage.clone(),
+            mock_network,
+            Arc::new(mock_metadata),
+            clock,
+        );
+
+        let processor = reconcile_processor(state, CanonicalizationConfig::new(10, 18));
+        assert!(processor.process_all_accounts().await.is_ok());
+
+        assert_eq!(
+            storage.get_promote_candidate_sources(),
+            vec![crate::storage::PromotableKind::Superseded],
+            "the archived row is promoted as superseded"
+        );
+        let states = storage.get_submit_state_calls();
+        assert_eq!(states.len(), 1, "the late-landed state is recovered");
+        assert_eq!(states[0].commitment, "new_commitment");
+        assert_eq!(
+            storage.prune_superseded_calls.lock().unwrap().len(),
+            1,
+            "expired archived rows are pruned on every visit"
         );
     }
 
@@ -4678,12 +6101,17 @@ mod tests {
             .with_submit_delta(Ok(()));
 
         let mock_network = MockNetworkClient::new()
-            .with_apply_delta(Ok((
-                serde_json::json!({"new": "state"}),
-                "new_commitment".to_string(),
-            )))
-            .with_verify_commitment(Ok(StateVerification::Match))
-            .with_should_update_auth(Ok(Some(new_auth)));
+            .with_applied_state(Ok(AppliedState {
+                state_json: serde_json::json!({"new": "state"}),
+                commitment: "new_commitment".to_string(),
+                nonce: None,
+                cosigners: vec![crate::metadata::auth::ChainCosigner {
+                    commitment: "0xnew_commitment".to_string(),
+                    scheme: None,
+                }],
+                guardian_commitment: None,
+            }))
+            .with_verify_commitment(Ok(StateVerification::Match));
 
         let mock_metadata = MockMetadataStore::new()
             .with_list_with_pending_candidates(Ok(vec![account_id.to_string()]))
@@ -4692,6 +6120,7 @@ mod tests {
             .with_get(Ok(Some(create_test_metadata(account_id))))
             .with_set(Ok(())) // For update_auth
             .with_set(Ok(())); // For clearing has_pending_candidate
+        let metadata_handle = mock_metadata.clone();
 
         let state = create_test_app_state_with_mocks(
             Arc::new(mock_storage),
@@ -4704,6 +6133,13 @@ mod tests {
 
         let result = processor.process_all_accounts().await;
         assert!(result.is_ok());
+        assert!(
+            metadata_handle
+                .get_set_calls()
+                .iter()
+                .any(|metadata| metadata.auth == new_auth),
+            "promotion must persist the cosigner commitments the applied state carries"
+        );
     }
 
     #[tokio::test]

@@ -4,11 +4,12 @@ use crate::metadata::NetworkConfig;
 use crate::metadata::auth::{Auth, Credentials, ExtractCredentials};
 use crate::services::{
     self, ConfigureAccountParams, GetCanonicalNonceParams, GetDeltaHistoryParams, GetDeltaParams,
-    GetDeltaProposalParams, GetStateParams, LookupAccountParams, PushDeltaParams,
+    GetDeltaProposalParams, GetStateParams, GetStateTailParams, LookupAccountParams,
+    PushDeltaParams,
 };
 use crate::state::AppState;
 use guardian_shared::SignatureScheme;
-use guardian_shared::auth_request_payload::AuthRequestPayload;
+use guardian_shared::auth_request_payload::{AuthRequestPayload, SignedOperation};
 use prost::Message;
 use tonic::{Request, Response, Status};
 
@@ -258,6 +259,35 @@ impl Guardian for GuardianService {
         }
     }
 
+    async fn get_state_tail(
+        &self,
+        request: Request<GetStateTailRequest>,
+    ) -> Result<Response<GetStateTailResponse>, Status> {
+        let auth = authenticated_request(&request)?;
+
+        let req = request.into_inner();
+
+        let params = GetStateTailParams {
+            account_id: account_address::parse_input(
+                self.app_state.dashboard.network_type(),
+                req.account_id,
+            )?,
+            credentials: auth,
+        };
+
+        match services::get_state_tail(&self.app_state, params).await {
+            Ok(tail) => Ok(Response::new(GetStateTailResponse {
+                success: true,
+                message: "State tail retrieved successfully".to_string(),
+                state: Some(state_to_proto(&tail.state)),
+                queue: tail.queue.iter().map(queued_candidate_to_proto).collect(),
+                error_code: String::new(),
+                accepts_submissions: tail.accepts_submissions,
+            })),
+            Err(e) => Err(Status::from(e)),
+        }
+    }
+
     async fn get_canonical_nonce(
         &self,
         request: Request<GetCanonicalNonceRequest>,
@@ -332,6 +362,69 @@ impl Guardian for GuardianService {
                 message: "Delta proposal submitted successfully".to_string(),
                 delta: Some(delta_to_proto(&response.delta)),
                 commitment: response.commitment,
+                error_code: String::new(),
+            })),
+            Err(e) => Err(Status::from(e)),
+        }
+    }
+
+    async fn check_delta_proposal(
+        &self,
+        request: Request<CheckDeltaProposalRequest>,
+    ) -> Result<Response<CheckDeltaProposalResponse>, Status> {
+        let credentials = authenticated_operation(&request, SignedOperation::CheckDeltaProposal)?;
+        let data = request.into_inner();
+        let params = services::PushDeltaProposalParams {
+            account_id: account_address::parse_input(
+                self.app_state.dashboard.network_type(),
+                data.account_id,
+            )?,
+            nonce: data.nonce,
+            delta_payload: serde_json::from_str(&data.delta_payload)
+                .map_err(|e| Status::invalid_argument(format!("Invalid delta payload: {e}")))?,
+            credentials,
+        };
+        match services::check_proposal(&self.app_state, params).await {
+            Ok(result) => Ok(Response::new(CheckDeltaProposalResponse {
+                success: true,
+                message: "Proposal creation would pass".to_string(),
+                allowed: true,
+                complete: result.complete,
+                error_code: String::new(),
+            })),
+            Err(e) => Err(Status::from(e)),
+        }
+    }
+
+    async fn get_policies(
+        &self,
+        request: Request<GetPoliciesRequest>,
+    ) -> Result<Response<GetPoliciesResponse>, Status> {
+        let credentials = authenticated_request(&request)?;
+        let data = request.into_inner();
+        let params = services::GetPoliciesParams {
+            account_id: account_address::parse_input(
+                self.app_state.dashboard.network_type(),
+                data.account_id,
+            )?,
+            credentials,
+        };
+        match services::get_policies(&self.app_state, params).await {
+            Ok(result) => Ok(Response::new(GetPoliciesResponse {
+                success: true,
+                message: "Policies retrieved successfully".to_string(),
+                account_id: result.account_id,
+                policies: result
+                    .policies
+                    .into_iter()
+                    .map(|policy| PolicyEntry {
+                        module_id: policy.module_id,
+                        hooks: policy.hooks,
+                        description: policy.description,
+                        params: policy.params.map(|params| params.to_string()),
+                        account_layer: policy.account_layer.map(|layer| layer.to_string()),
+                    })
+                    .collect(),
                 error_code: String::new(),
             })),
             Err(e) => Err(Status::from(e)),
@@ -438,6 +531,7 @@ impl Guardian for GuardianService {
         let params = services::AbandonCandidateParams {
             account_id: account_id.clone(),
             nonce: data.nonce,
+            proposal_id: Some(data.proposal_id).filter(|proposal_id| !proposal_id.is_empty()),
             credentials,
         };
 
@@ -450,6 +544,7 @@ impl Guardian for GuardianService {
                 state: response.state.as_str().to_string(),
                 abandon_requested_at: response.abandon_requested_at.unwrap_or_default(),
                 error_code: String::new(),
+                commitment: response.commitment,
             })),
             Err(e) => Ok(Response::new(AbandonDeltaCandidateResponse {
                 success: false,
@@ -459,8 +554,75 @@ impl Guardian for GuardianService {
                 state: String::new(),
                 abandon_requested_at: String::new(),
                 error_code: e.code().to_string(),
+                commitment: String::new(),
             })),
         }
+    }
+
+    async fn execute_delta_proposal(
+        &self,
+        request: Request<ExecuteDeltaProposalRequest>,
+    ) -> Result<Response<ExecuteDeltaProposalResponse>, Status> {
+        let credentials = authenticated_operation(&request, SignedOperation::ExecuteDeltaProposal)?;
+        let data = request.into_inner();
+        let params = crate::services::execute_proposal::RequestExecutionParams {
+            account_id: account_address::parse_input(
+                self.app_state.dashboard.network_type(),
+                data.account_id,
+            )?,
+            proposal_id: data.proposal_id,
+            credentials,
+        };
+        let envelope =
+            crate::services::execute_proposal::request_execution(&self.app_state, params)
+                .await
+                .map_err(Status::from)?;
+        Ok(Response::new(ExecuteDeltaProposalResponse {
+            execution: Some(execution_envelope_to_proto(envelope)),
+        }))
+    }
+
+    async fn get_delta_proposal_execution(
+        &self,
+        request: Request<GetDeltaProposalExecutionRequest>,
+    ) -> Result<Response<GetDeltaProposalExecutionResponse>, Status> {
+        let credentials = authenticated_request(&request)?;
+        let data = request.into_inner();
+        let envelope = crate::services::execution_status::get_execution(
+            &self.app_state,
+            &account_address::parse_input(
+                self.app_state.dashboard.network_type(),
+                data.account_id,
+            )?,
+            &data.proposal_id,
+            &credentials,
+        )
+        .await
+        .map_err(Status::from)?;
+        Ok(Response::new(GetDeltaProposalExecutionResponse {
+            execution: Some(execution_envelope_to_proto(envelope)),
+        }))
+    }
+
+    async fn get_current_execution(
+        &self,
+        request: Request<GetCurrentExecutionRequest>,
+    ) -> Result<Response<GetCurrentExecutionResponse>, Status> {
+        let credentials = authenticated_request(&request)?;
+        let data = request.into_inner();
+        let envelope = crate::services::execution_status::current_execution(
+            &self.app_state,
+            &account_address::parse_input(
+                self.app_state.dashboard.network_type(),
+                data.account_id,
+            )?,
+            &credentials,
+        )
+        .await
+        .map_err(Status::from)?;
+        Ok(Response::new(GetCurrentExecutionResponse {
+            execution: envelope.map(execution_envelope_to_proto),
+        }))
     }
 
     /// Resolve a public-key commitment to the set of account IDs that
@@ -489,6 +651,85 @@ impl Guardian for GuardianService {
                 .collect(),
         }))
     }
+
+    /// Register a wallet-authorized session key. Mirror of HTTP
+    /// `POST /session`.
+    async fn create_session(
+        &self,
+        request: Request<CreateSessionRequest>,
+    ) -> Result<Response<CreateSessionResponse>, Status> {
+        let req = request.into_inner();
+        let grant = req
+            .grant
+            .ok_or_else(|| Status::invalid_argument("Missing session grant"))?;
+        let scheme = SignatureScheme::from(&req.scheme).map_err(Status::invalid_argument)?;
+        let auth_format =
+            crate::metadata::auth::RequestAuthFormat::parse(req.auth_format.as_deref())
+                .map_err(Status::invalid_argument)?;
+        let result = services::create_session(
+            &self.app_state,
+            services::CreateSessionParams {
+                scheme,
+                auth_format,
+                public_key: req.public_key,
+                signature: req.signature,
+                signer_commitment: grant.signer_commitment,
+                session_public_key: grant.session_public_key,
+                origin: grant.origin,
+                issued_at: grant.issued_at,
+                expires_at: grant.expires_at,
+                guardian_commitment: grant.guardian_commitment,
+                network: grant.network,
+            },
+        )
+        .await
+        .map_err(Status::from)?;
+        let policy = result.request_policy;
+        Ok(Response::new(CreateSessionResponse {
+            signer_commitment: result.signer_commitment,
+            expires_at: result.expires_at.to_rfc3339(),
+            request_auth_version: u32::from(policy.request_auth_version),
+        }))
+    }
+
+    /// Revoke the session whose key signs this call. Mirror of HTTP
+    /// `POST /session/logout`.
+    async fn revoke_session(
+        &self,
+        request: Request<RevokeSessionRequest>,
+    ) -> Result<Response<RevokeSessionResponse>, Status> {
+        let credentials = request.metadata().extract_credentials()?;
+        let result = services::revoke_session(
+            &self.app_state,
+            services::RevokeSessionParams { credentials },
+        )
+        .await
+        .map_err(Status::from)?;
+        Ok(Response::new(RevokeSessionResponse {
+            revoked: result.revoked,
+        }))
+    }
+
+    /// Revoke every session of the wallet key signing this call. Mirror of
+    /// HTTP `POST /session/revoke-all`.
+    async fn revoke_all_sessions(
+        &self,
+        request: Request<RevokeAllSessionsRequest>,
+    ) -> Result<Response<RevokeAllSessionsResponse>, Status> {
+        let credentials = request.metadata().extract_credentials()?;
+        let result = services::revoke_all_sessions(
+            &self.app_state,
+            services::RevokeAllSessionsParams {
+                signer_commitment: request.into_inner().signer_commitment,
+                credentials,
+            },
+        )
+        .await
+        .map_err(Status::from)?;
+        Ok(Response::new(RevokeAllSessionsResponse {
+            revoked: result.revoked,
+        }))
+    }
 }
 
 fn authenticated_request<T: Message>(request: &Request<T>) -> Result<Credentials, Status> {
@@ -501,7 +742,42 @@ fn authenticated_request<T: Message>(request: &Request<T>) -> Result<Credentials
         .with_request_payload_bytes(request_bytes))
 }
 
+/// [`authenticated_request`] for a request signed as `operation`, whose signed payload is
+/// domain-separated from every other request with the same body.
+fn authenticated_operation<T: Message>(
+    request: &Request<T>,
+    operation: SignedOperation,
+) -> Result<Credentials, Status> {
+    let request_bytes = request.get_ref().encode_to_vec();
+    let request_payload = AuthRequestPayload::for_operation(operation, &request_bytes);
+    Ok(request
+        .metadata()
+        .extract_credentials()?
+        .with_request_payload(request_payload)
+        .with_request_payload_bytes(request_bytes))
+}
+
 // Helper functions to convert between internal types and protobuf types
+
+fn execution_envelope_to_proto(
+    envelope: crate::services::execution_status::ExecutionEnvelope,
+) -> ExecutionEnvelope {
+    ExecutionEnvelope {
+        account_id: envelope.account_id,
+        proposal_id: envelope.proposal_id,
+        state: envelope.state.as_str().to_string(),
+        error: envelope.error.map(|error| ExecutionError {
+            code: error.code,
+            message: error.message,
+            meta_json: error.meta.map(|meta| meta.to_string()),
+        }),
+        delta_nonce: envelope.delta_nonce,
+        newly_accepted: envelope.newly_accepted,
+        proposal_exists: envelope.proposal_exists,
+        ignored_signatures: envelope.ignored_signatures,
+        updated_at: envelope.updated_at,
+    }
+}
 
 /// Project a service-layer history entry into its proto shape. Enum
 /// labels (`tag`, `kind`, `section`) cross the wire as the same stable
@@ -611,6 +887,7 @@ fn delta_to_proto(delta: &DeltaObject) -> guardian::DeltaObject {
                     "retry_exhausted".to_string()
                 }
                 Some(crate::delta_object::RetainReason::Diverged) => "diverged".to_string(),
+                Some(crate::delta_object::RetainReason::Orphaned) => "orphaned".to_string(),
                 None => String::new(),
             },
         }),
@@ -654,6 +931,14 @@ fn state_to_proto(state: &crate::state_object::StateObject) -> guardian::Account
         created_at: state.created_at.clone(),
         updated_at: state.updated_at.clone(),
         auth_scheme: Some(state.auth_scheme.clone()),
+    }
+}
+
+fn queued_candidate_to_proto(candidate: &services::QueuedCandidate) -> guardian::QueuedCandidate {
+    guardian::QueuedCandidate {
+        nonce: candidate.nonce,
+        prev_commitment: candidate.prev_commitment.clone(),
+        new_commitment: candidate.new_commitment.clone(),
     }
 }
 
@@ -982,6 +1267,7 @@ mod tests {
             AbandonDeltaCandidateRequest {
                 account_id: account_id.clone(),
                 nonce: 1,
+                proposal_id: String::new(),
             },
             &signer,
             &account_id,
@@ -997,6 +1283,7 @@ mod tests {
         assert_eq!(response.nonce, 1);
         assert_eq!(response.state, "pending");
         assert!(!response.abandon_requested_at.is_empty());
+        assert_eq!(response.commitment, "0x456");
         assert!(response.error_code.is_empty());
         // Intent only: nothing is deleted at request time.
         assert!(storage.get_delete_delta_calls().is_empty());
@@ -1015,6 +1302,7 @@ mod tests {
             AbandonDeltaCandidateRequest {
                 account_id: account_id.clone(),
                 nonce: 1,
+                proposal_id: String::new(),
             },
             &signer,
             &account_id,

@@ -8,6 +8,35 @@ pub const ENV_FAST_PROMOTION_ENABLED: &str = "GUARDIAN_CANONICALIZATION_FAST_PRO
 /// Environment override for [`CanonicalizationConfig::max_concurrent_accounts`].
 pub const ENV_MAX_CONCURRENT_ACCOUNTS: &str = "GUARDIAN_CANONICALIZATION_MAX_CONCURRENT_ACCOUNTS";
 
+/// Environment override for [`CanonicalizationConfig::rebuild_admission`].
+pub const ENV_REBUILD_ADMISSION: &str = "GUARDIAN_CANONICALIZATION_REBUILD_ADMISSION";
+
+/// How many background reconstructions the canonicalization worker may run
+/// at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebuildAdmission {
+    /// Every reconstruction slot but one, so a `push_delta` never waits for
+    /// background rebuilds to free a slot; one on hosts with two slots or
+    /// fewer (4 vCPU or fewer).
+    LeaveOneForPushes,
+    /// This many, capped at the host's reconstruction slots.
+    Fixed(usize),
+}
+
+impl RebuildAdmission {
+    /// The admission for a host with `cpu_slots` reconstruction slots.
+    pub fn for_slots(self, cpu_slots: usize) -> usize {
+        match self {
+            Self::LeaveOneForPushes => cpu_slots.saturating_sub(1).max(1),
+            Self::Fixed(count) => count,
+        }
+    }
+}
+
+/// Upper bound accepted for [`CanonicalizationConfig::rebuild_admission`];
+/// the effective value is further capped at half the host's cores.
+pub const MAX_REBUILD_ADMISSION: usize = 64;
+
 /// Environment override for [`CanonicalizationConfig::retained_ttl_seconds`].
 /// `0` is the runtime kill switch: retention is disabled and the historical
 /// delete-on-exhaustion behavior is restored without a recompile.
@@ -16,6 +45,24 @@ pub const ENV_RETAINED_TTL_SECONDS: &str = "GUARDIAN_CANONICALIZATION_RETAINED_T
 /// Environment override for [`CanonicalizationConfig::reconcile_interval_seconds`].
 pub const ENV_RECONCILE_INTERVAL_SECONDS: &str =
     "GUARDIAN_CANONICALIZATION_RECONCILE_INTERVAL_SECONDS";
+
+/// Environment override for
+/// [`CanonicalizationConfig::max_pending_candidates_per_account`]: the
+/// opt-in to queueing chained candidates (issue #17).
+pub const ENV_MAX_PENDING_CANDIDATES_PER_ACCOUNT: &str =
+    "GUARDIAN_MAX_PENDING_CANDIDATES_PER_ACCOUNT";
+
+/// Default for [`CanonicalizationConfig::max_pending_candidates_per_account`]:
+/// one in-flight candidate, the behavior before the queue existed, so an
+/// upgrade changes nothing until an operator opts in.
+pub const DEFAULT_MAX_PENDING_CANDIDATES_PER_ACCOUNT: usize = 1;
+
+/// Upper bound for [`CanonicalizationConfig::max_pending_candidates_per_account`].
+/// Every chained admission replays the queued payloads onto the canonical
+/// state, one delta application per queued candidate on the shared
+/// reconstruction pool, so the depth bounds per-request CPU. The Miden
+/// mempool itself has no per-account limit on dependent transactions.
+pub const MAX_PENDING_CANDIDATES_PER_ACCOUNT_LIMIT: usize = 16;
 
 /// Configuration for delta canonicalization behavior
 /// When Some: deltas are saved as candidates and later verified/canonicalized
@@ -96,6 +143,26 @@ pub struct CanonicalizationConfig {
     /// `GUARDIAN_DB_POOL_MAX_SIZE`; simultaneous write bursts queue
     /// briefly at the pool rather than failing.
     pub max_concurrent_accounts: usize,
+
+    /// How many candidate deltas one account may hold in flight at once
+    /// (issue #17). Candidates form a strictly ordered chain: each new
+    /// delta must build on the post-state of the newest queued
+    /// candidate (or on the canonical state when the queue is empty)
+    /// and carry a higher nonce, so the worker verifies and promotes
+    /// them in nonce order. A submission that would exceed this depth,
+    /// or that competes with a queued candidate for the same base, is
+    /// refused with `conflict_pending_delta`. The default, `1`, is the
+    /// historical one-in-flight-candidate behavior; deeper queues are an
+    /// opt-in, capped at [`MAX_PENDING_CANDIDATES_PER_ACCOUNT_LIMIT`].
+    /// Each admitted chained submission reconstructs the queue tail
+    /// from the canonical state (one delta application per queued
+    /// candidate), so this also bounds per-push reconstruction cost.
+    pub max_pending_candidates_per_account: usize,
+
+    /// How many background state reconstructions the worker may run at
+    /// once, out of the process-wide reconstruction limit (half the host's
+    /// cores) that `push_delta` shares.
+    pub rebuild_admission: RebuildAdmission,
 }
 
 impl Default for CanonicalizationConfig {
@@ -114,11 +181,19 @@ impl Default for CanonicalizationConfig {
             reconcile_interval_seconds: 60,       // Recovery sweep; slower than the full pass
             reconcile_page_size: 100,             // Accounts per reconcile pass; cursor rotates
             max_concurrent_accounts: Stage::Dev.default_canonicalization_max_concurrent_accounts(),
+            max_pending_candidates_per_account: DEFAULT_MAX_PENDING_CANDIDATES_PER_ACCOUNT,
+            rebuild_admission: RebuildAdmission::LeaveOneForPushes,
         }
     }
 }
 
 impl CanonicalizationConfig {
+    /// Whether a parked row replaced at its nonce is archived for late landings rather than
+    /// deleted: only while retention is on, since nothing reconciles an archive otherwise.
+    pub fn archives_superseded(&self) -> bool {
+        self.retained_ttl_seconds > 0
+    }
+
     /// Create a new canonicalization config with custom settings
     pub fn new(check_interval_seconds: u64, max_retries: u32) -> Self {
         Self {
@@ -336,6 +411,90 @@ impl CanonicalizationConfig {
             }
         }
     }
+
+    /// Override how many background reconstructions may run at once.
+    pub fn with_rebuild_admission(mut self, admission: RebuildAdmission) -> Self {
+        if let RebuildAdmission::Fixed(count) = admission {
+            assert!(
+                (1..=MAX_REBUILD_ADMISSION).contains(&count),
+                "rebuild_admission must be between 1 and {MAX_REBUILD_ADMISSION}"
+            );
+        }
+        self.rebuild_admission = admission;
+        self
+    }
+
+    /// Apply the [`ENV_REBUILD_ADMISSION`] override when set; a
+    /// present-but-invalid value fails startup.
+    pub fn with_rebuild_admission_from_env(self) -> Result<Self, String> {
+        self.rebuild_admission_from_var(ENV_REBUILD_ADMISSION)
+    }
+
+    fn rebuild_admission_from_var(self, var_name: &str) -> Result<Self, String> {
+        match std::env::var(var_name) {
+            Ok(value) => {
+                if value.trim() == "auto" {
+                    return Ok(self.with_rebuild_admission(RebuildAdmission::LeaveOneForPushes));
+                }
+                let admission = value.trim().parse::<usize>().map_err(|_| {
+                    format!("{var_name} must be 'auto' or a positive integer, got '{value}'")
+                })?;
+                if !(1..=MAX_REBUILD_ADMISSION).contains(&admission) {
+                    return Err(format!(
+                        "{var_name} must be between 1 and {MAX_REBUILD_ADMISSION}, got {admission}"
+                    ));
+                }
+                Ok(self.with_rebuild_admission(RebuildAdmission::Fixed(admission)))
+            }
+            Err(std::env::VarError::NotPresent) => Ok(self),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{var_name} contains invalid UTF-8"))
+            }
+        }
+    }
+
+    /// Override how many candidate deltas one account may queue (issue
+    /// #17). `1` reproduces the historical one-in-flight behavior.
+    pub fn with_max_pending_candidates_per_account(mut self, depth: usize) -> Self {
+        assert!(
+            (1..=MAX_PENDING_CANDIDATES_PER_ACCOUNT_LIMIT).contains(&depth),
+            "max_pending_candidates_per_account must be between 1 (one in-flight candidate) \
+             and {MAX_PENDING_CANDIDATES_PER_ACCOUNT_LIMIT}"
+        );
+        self.max_pending_candidates_per_account = depth;
+        self
+    }
+
+    /// Apply the [`ENV_MAX_PENDING_CANDIDATES_PER_ACCOUNT`] override when
+    /// set. A present-but-invalid value fails startup loudly, matching
+    /// the other canonicalization knobs.
+    pub fn with_max_pending_candidates_per_account_from_env(self) -> Result<Self, String> {
+        self.max_pending_candidates_per_account_from_var(ENV_MAX_PENDING_CANDIDATES_PER_ACCOUNT)
+    }
+
+    fn max_pending_candidates_per_account_from_var(self, var_name: &str) -> Result<Self, String> {
+        match std::env::var(var_name) {
+            Ok(value) => {
+                let depth = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("{var_name} must be a positive integer, got '{value}'"))?;
+                if depth == 0 {
+                    return Err(format!("{var_name} must be greater than zero"));
+                }
+                if depth > MAX_PENDING_CANDIDATES_PER_ACCOUNT_LIMIT {
+                    return Err(format!(
+                        "{var_name} must be at most {MAX_PENDING_CANDIDATES_PER_ACCOUNT_LIMIT}, \
+                         got {depth}"
+                    ));
+                }
+                Ok(self.with_max_pending_candidates_per_account(depth))
+            }
+            Err(std::env::VarError::NotPresent) => Ok(self),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{var_name} contains invalid UTF-8"))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +536,47 @@ mod tests {
                 .fast_promotion_enabled_from_var(var_name)
                 .is_err()
         );
+
+        unsafe { std::env::remove_var(var_name) };
+    }
+
+    #[test]
+    fn leaving_one_slot_for_pushes_changes_nothing_up_to_four_vcpu() {
+        let auto = RebuildAdmission::LeaveOneForPushes;
+        assert_eq!(
+            [1, 2, 4, 8].map(|slots| auto.for_slots(slots)),
+            [1, 1, 3, 7]
+        );
+        assert_eq!(RebuildAdmission::Fixed(2).for_slots(8), 2);
+    }
+
+    #[test]
+    fn rebuild_admission_env_accepts_the_range_and_rejects_the_rest() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let var_name = "GUARDIAN_CANON_REBUILD_ADMISSION_TEST";
+        let parse = |value: Option<&str>| {
+            match value {
+                Some(value) => unsafe { std::env::set_var(var_name, value) },
+                None => unsafe { std::env::remove_var(var_name) },
+            }
+            CanonicalizationConfig::default().rebuild_admission_from_var(var_name)
+        };
+
+        assert_eq!(
+            parse(None).unwrap().rebuild_admission,
+            RebuildAdmission::LeaveOneForPushes
+        );
+        assert_eq!(
+            parse(Some("auto")).unwrap().rebuild_admission,
+            RebuildAdmission::LeaveOneForPushes
+        );
+        assert_eq!(
+            parse(Some(" 4 ")).unwrap().rebuild_admission,
+            RebuildAdmission::Fixed(4)
+        );
+        assert!(parse(Some("0")).is_err());
+        assert!(parse(Some("65")).is_err());
+        assert!(parse(Some("two")).is_err());
 
         unsafe { std::env::remove_var(var_name) };
     }
@@ -501,6 +701,75 @@ mod tests {
             .reconcile_interval_seconds_from_var(var_name)
             .expect("missing variable is not an error");
         assert_eq!(config.reconcile_interval_seconds, 60);
+    }
+
+    #[test]
+    fn max_pending_candidates_defaults_to_one_in_flight_candidate() {
+        // Queueing is an opt-in: an upgrade must not change admission.
+        let config = CanonicalizationConfig::default();
+        assert_eq!(config.max_pending_candidates_per_account, 1);
+        assert_eq!(DEFAULT_MAX_PENDING_CANDIDATES_PER_ACCOUNT, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_pending_candidates_per_account must be between 1")]
+    fn max_pending_candidates_builder_refuses_a_depth_past_the_cap() {
+        let _ = CanonicalizationConfig::default()
+            .with_max_pending_candidates_per_account(MAX_PENDING_CANDIDATES_PER_ACCOUNT_LIMIT + 1);
+    }
+
+    #[test]
+    fn max_pending_candidates_env_override_is_strict() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let var_name = "GUARDIAN_CANON_MAX_PENDING_CANDIDATES_TEST";
+
+        unsafe { std::env::set_var(var_name, "1") };
+        let config = CanonicalizationConfig::default()
+            .max_pending_candidates_per_account_from_var(var_name)
+            .expect("one is the historical single-candidate behavior");
+        assert_eq!(config.max_pending_candidates_per_account, 1);
+
+        unsafe { std::env::set_var(var_name, "8") };
+        let config = CanonicalizationConfig::default()
+            .max_pending_candidates_per_account_from_var(var_name)
+            .expect("valid value applies");
+        assert_eq!(config.max_pending_candidates_per_account, 8);
+
+        unsafe { std::env::set_var(var_name, "16") };
+        let config = CanonicalizationConfig::default()
+            .max_pending_candidates_per_account_from_var(var_name)
+            .expect("the cap itself is accepted");
+        assert_eq!(config.max_pending_candidates_per_account, 16);
+
+        unsafe { std::env::set_var(var_name, "17") };
+        let err = CanonicalizationConfig::default()
+            .max_pending_candidates_per_account_from_var(var_name)
+            .expect_err("a depth past the cap fails startup");
+        assert!(err.contains("at most 16"), "{err}");
+
+        unsafe { std::env::set_var(var_name, "0") };
+        assert!(
+            CanonicalizationConfig::default()
+                .max_pending_candidates_per_account_from_var(var_name)
+                .is_err(),
+            "a zero depth would refuse every submission"
+        );
+
+        unsafe { std::env::set_var(var_name, "many") };
+        assert!(
+            CanonicalizationConfig::default()
+                .max_pending_candidates_per_account_from_var(var_name)
+                .is_err()
+        );
+
+        unsafe { std::env::remove_var(var_name) };
+        let config = CanonicalizationConfig::default()
+            .max_pending_candidates_per_account_from_var(var_name)
+            .expect("missing variable is not an error");
+        assert_eq!(
+            config.max_pending_candidates_per_account,
+            DEFAULT_MAX_PENDING_CANDIDATES_PER_ACCOUNT
+        );
     }
 
     #[test]

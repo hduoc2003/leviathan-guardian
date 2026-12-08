@@ -15,9 +15,6 @@
 //! key material, or a corrupt one — is treated as absent and superseded
 //! by the next publication instead of pinning the fleet to it.
 
-// diesel_derives 2.2 QueryableByName emits `field: field`; drop when diesel moves to 2.3.
-#![allow(clippy::redundant_field_names)]
-
 use std::time::Duration;
 
 use std::sync::Arc;

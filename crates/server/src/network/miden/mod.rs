@@ -1,16 +1,20 @@
 pub mod account_inspector;
+pub mod block_feed;
+pub mod execution;
+pub mod module_views;
 
 use crate::metadata::auth::{Auth, Credentials};
 use crate::network::miden::account_inspector::{
-    MidenAccountInspector, guardian_public_key_slot_name,
+    MidenAccountInspector, approver_scheme_slot_name, guardian_public_key_slot_name,
+    guardian_scheme_slot_name,
 };
 use crate::network::{
-    AppliedState, MidenRpcSettings, NetworkClient, NetworkType, OnChainGuardianBinding,
-    RpcReadMode, StateVerification, TransactionSearch,
+    AppliedState, MidenRpcSettings, NetworkClient, NetworkType, ObservedState,
+    OnChainGuardianBinding, RpcReadMode, StateVerification, TransactionSearch,
 };
 use crate::state_object::StateHead;
 use async_trait::async_trait;
-use guardian_shared::{FromJson, ToJson};
+use guardian_shared::{FromJson, SignatureScheme, ToJson};
 use std::collections::BTreeMap;
 
 use miden_protocol::Word;
@@ -29,6 +33,87 @@ use miden_standards::account::auth::AuthGuardedMultisig;
 /// Miden network client for fetching on-chain account data
 pub struct MidenNetworkClient {
     client: MidenRpcClient,
+    /// The chain's fee faucet and the largest fee a transaction can owe, as last read by
+    /// [`NetworkClient::load_fee_faucet`].
+    fee: FeeCache,
+}
+
+/// How long a failed chain fee read waits before the next request tries again.
+const CHAIN_FEE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The chain fee as last read, refreshed by one request at a time. Requests read on a
+/// transaction's path before the module evaluation budget starts, so a refresh in flight or one
+/// that just failed never makes another request wait on the network while a value is known.
+#[derive(Default)]
+struct FeeCache {
+    /// The last successful read and when it was made.
+    value: std::sync::RwLock<Option<(module_views::ChainFee, std::time::Instant)>>,
+    /// No read is tried before this, after one failed.
+    retry_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Held by the request refreshing.
+    refreshing: tokio::sync::Mutex<()>,
+}
+
+/// What a request does about the chain fee.
+enum FeeRead {
+    /// The cached value is current, or a refresh is in flight or cooling down after a failure
+    /// and a value is known: use it.
+    Cached,
+    /// Nothing is known and the last read failed moments ago.
+    CoolingDown,
+    /// This request reads it.
+    Refresh,
+}
+
+impl FeeCache {
+    fn get(&self) -> Option<module_views::ChainFee> {
+        self.value
+            .read()
+            .ok()
+            .and_then(|fee| fee.as_ref().map(|(fee, _)| *fee))
+    }
+
+    fn known(&self) -> Option<std::time::Duration> {
+        self.value
+            .read()
+            .ok()
+            .and_then(|fee| fee.as_ref().map(|(_, at)| at.elapsed()))
+    }
+
+    fn cooling_down(&self) -> bool {
+        self.retry_at
+            .lock()
+            .ok()
+            .and_then(|retry_at| *retry_at)
+            .is_some_and(|retry_at| std::time::Instant::now() < retry_at)
+    }
+
+    fn plan(&self) -> FeeRead {
+        let age = self.known();
+        if age.is_some_and(|age| age < module_views::CHAIN_FEE_TTL) {
+            return FeeRead::Cached;
+        }
+        match (age.is_some(), self.cooling_down()) {
+            (true, true) => FeeRead::Cached,
+            (false, true) => FeeRead::CoolingDown,
+            (_, false) => FeeRead::Refresh,
+        }
+    }
+
+    fn store(&self, fee: module_views::ChainFee) {
+        if let Ok(mut value) = self.value.write() {
+            *value = Some((fee, std::time::Instant::now()));
+        }
+        if let Ok(mut retry_at) = self.retry_at.lock() {
+            *retry_at = None;
+        }
+    }
+
+    fn failed(&self) {
+        if let Ok(mut retry_at) = self.retry_at.lock() {
+            *retry_at = Some(std::time::Instant::now() + CHAIN_FEE_RETRY);
+        }
+    }
 }
 
 impl MidenNetworkClient {
@@ -52,7 +137,10 @@ impl MidenNetworkClient {
             )
             .increment(1);
         }));
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            fee: FeeCache::default(),
+        })
     }
 
     /// Builds a client without contacting the network or loading TLS roots, for
@@ -64,7 +152,10 @@ impl MidenNetworkClient {
     pub(crate) fn lazy_for_test(network: NetworkType) -> Self {
         let client = MidenRpcClient::lazy_unconnected(network.rpc_endpoint())
             .expect("lazy client construction is infallible for a valid endpoint");
-        Self { client }
+        Self {
+            client,
+            fee: FeeCache::default(),
+        }
     }
 
     /// True when an on-chain commitment is the empty-word digest the Miden
@@ -274,7 +365,7 @@ impl MidenNetworkClient {
         let account = Account::from_json(state_json)?;
 
         if &account.id() != account_id {
-            tracing::error!(
+            tracing::warn!(
                 expected = %account_id.to_hex(),
                 actual = %account.id().to_hex(),
                 "Account ID mismatch in state JSON"
@@ -288,118 +379,21 @@ impl MidenNetworkClient {
 
         Ok(account)
     }
-}
 
-#[async_trait]
-impl NetworkClient for MidenNetworkClient {
-    fn get_state_head(
-        &self,
-        account_id: &str,
-        state_json: &serde_json::Value,
-    ) -> Result<StateHead, String> {
-        let account_id = AccountId::from_hex(account_id).map_err(|e| {
-            tracing::error!(
-                account_id = %crate::account_address::display(account_id),
-                error = %e,
-                "Invalid Miden account ID format in get_state_head"
-            );
-            format!("Invalid Miden account ID format: {e}")
-        })?;
-
-        let account = Self::construct_account_from_json(&account_id, state_json)?;
-        let local_commitment = account.to_commitment();
-        let local_commitment_hex = format!("0x{}", hex::encode(local_commitment.as_bytes()));
-
-        Ok(StateHead {
-            commitment: local_commitment_hex,
-            nonce: Some(account.nonce().as_canonical_u64()),
-        })
+    /// The chain fee [`NetworkClient::load_fee_faucet`] last loaded, if any.
+    fn chain_fee(&self) -> Option<module_views::ChainFee> {
+        self.fee.get()
     }
 
-    async fn verify_commitment(
-        &self,
-        account_id: &str,
-        expected_commitment: &str,
-        read_mode: RpcReadMode,
-    ) -> Result<StateVerification, String> {
-        let account_id = AccountId::from_hex(account_id).map_err(|e| {
-            tracing::error!(
-                account_id = %crate::account_address::display(account_id),
-                error = %e,
-                "Invalid Miden account ID format in verify_commitment"
-            );
-            format!("Invalid Miden account ID format: {e}")
-        })?;
-
-        // Outbound chain-node RPC — the upstream dependency this
-        // server's availability hangs on, so it gets its own metric
-        // (`operation` is the static RPC method name, a closed set).
-        let rpc_started = std::time::Instant::now();
-        let rpc_result = self
-            .client
-            .get_account_commitment(&account_id, read_mode)
-            .await;
-        metrics::counter!(
-            crate::metrics::names::MIDEN_RPC_REQUESTS_TOTAL,
-            crate::metrics::names::LABEL_OPERATION => "get_account_commitment",
-            crate::metrics::names::LABEL_OUTCOME =>
-                crate::metrics::labels::Outcome::from_ok(rpc_result.is_ok()).as_str()
-        )
-        .increment(1);
-        metrics::histogram!(
-            crate::metrics::names::MIDEN_RPC_DURATION_SECONDS,
-            crate::metrics::names::LABEL_OPERATION => "get_account_commitment"
-        )
-        .record(rpc_started.elapsed().as_secs_f64());
-
-        let on_chain_commitment = rpc_result.map_err(|e| {
-            tracing::error!(
-                account_id = %crate::account_address::display(&account_id.to_hex()),
-                error = %e,
-                "Failed to fetch account commitment from Miden network"
-            );
-            format!(
-                "Failed to verify account '{}' on Miden network: {e}",
-                crate::account_address::display(&account_id.to_hex())
-            )
-        })?;
-
-        if Self::is_empty_word_digest(&on_chain_commitment) {
-            return Ok(StateVerification::Absent);
-        }
-
-        if expected_commitment != on_chain_commitment {
-            tracing::debug!(
-                account_id = %crate::account_address::display(&account_id.to_hex()),
-                expected = %expected_commitment,
-                on_chain = %on_chain_commitment,
-                "Commitment mismatch during state verification"
-            );
-            return Ok(StateVerification::Mismatch {
-                on_chain: on_chain_commitment,
-            });
-        }
-
-        Ok(StateVerification::Match)
-    }
-
-    fn verify_delta(
-        &self,
-        prev_commitment: &str,
-        prev_state_json: &serde_json::Value,
-        delta_payload: &serde_json::Value,
-    ) -> Result<(), String> {
-        TransactionSummary::from_json(delta_payload)?;
-        let account = Account::from_json(prev_state_json)?;
-
+    fn ensure_prev_commitment(account: &Account, prev_commitment: &str) -> Result<(), String> {
         let current_commitment = account.to_commitment();
         let current_commitment_hex = format!("0x{}", hex::encode(current_commitment.as_bytes()));
 
         if current_commitment_hex != prev_commitment {
-            tracing::error!(
+            tracing::warn!(
                 delta_prev_commitment = %prev_commitment,
                 state_commitment = %current_commitment_hex,
-                "Previous commitment mismatch in verify_delta"
+                "Delta base commitment does not match the stored state"
             );
             return Err(format!(
                 "Previous commitment mismatch: delta specifies {prev_commitment}, but current state has {current_commitment_hex}"
@@ -409,15 +403,66 @@ impl NetworkClient for MidenNetworkClient {
         Ok(())
     }
 
-    fn apply_delta(
-        &self,
-        prev_state_json: &serde_json::Value,
-        delta_payload: &serde_json::Value,
+    fn apply_summary(
+        prev_account: Result<Account, String>,
+        tx_summary: &TransactionSummary,
     ) -> Result<AppliedState, String> {
+        Ok(Self::applied_state(&Self::applied_account(
+            prev_account,
+            tx_summary,
+        )?))
+    }
+
+    fn applied_state(account: &Account) -> AppliedState {
+        let inspector = MidenAccountInspector::new(account);
+        AppliedState {
+            commitment: format!("0x{}", hex::encode(account.to_commitment().as_bytes())),
+            nonce: Some(account.nonce().as_canonical_u64()),
+            cosigners: inspector.extract_chain_cosigners(),
+            guardian_commitment: inspector.extract_guardian_public_key(),
+            state_json: account.to_json(),
+        }
+    }
+
+    /// Verifies (when `prev_commitment` is given) and applies `delta_payload` to `account`, with
+    /// what policy modules receive about it built from the same decode.
+    fn apply_to_account_with_module_inputs(
+        &self,
+        prev_commitment: Option<&str>,
+        account: Account,
+        delta_payload: &serde_json::Value,
+    ) -> Result<(AppliedState, crate::network::ModuleInputs), String> {
         let tx_summary = TransactionSummary::from_json(delta_payload)?;
+        if let Some(prev_commitment) = prev_commitment {
+            Self::ensure_prev_commitment(&account, prev_commitment)?;
+        }
+        let before = module_views::module_account_of(&account);
+        let transaction = module_views::module_transaction_of(
+            &tx_summary,
+            account.nonce().as_canonical_u64(),
+            self.chain_fee(),
+        );
+        let applied = Self::applied_account(Ok(account), &tx_summary)?;
+        let inputs = crate::network::ModuleInputs {
+            before,
+            after: module_views::module_account_of(&applied),
+            transaction,
+        };
+        Ok((Self::applied_state(&applied), inputs))
+    }
+
+    fn applied_account(
+        prev_account: Result<Account, String>,
+        tx_summary: &TransactionSummary,
+    ) -> Result<Account, String> {
         let account_delta = tx_summary.account_delta();
 
-        let prev_account = Account::from_json(prev_state_json);
+        // An undecodable prior state skips the ID check: a creation delta then builds the
+        // account from the delta alone. Only `apply_delta` passes an undecodable prior state;
+        // `verify_and_apply_delta` decodes it first.
+        if let Ok(account) = prev_account.as_ref() {
+            guardian_shared::account_delta::ensure_delta_targets(account, account_delta)?;
+        }
         let is_full_state =
             !account_delta.code().is_empty() && prev_account.as_ref().map_or(true, Account::is_new);
         let base_account = if is_full_state {
@@ -484,12 +529,182 @@ impl NetworkClient for MidenNetworkClient {
             )?;
             account
         };
+        Ok(account)
+    }
+}
 
-        Ok(AppliedState {
-            commitment: format!("0x{}", hex::encode(account.to_commitment().as_bytes())),
+#[async_trait]
+impl NetworkClient for MidenNetworkClient {
+    fn get_state_head(
+        &self,
+        account_id: &str,
+        state_json: &serde_json::Value,
+    ) -> Result<StateHead, String> {
+        let account_id = AccountId::from_hex(account_id).map_err(|e| {
+            tracing::warn!(
+                account_id = %crate::account_address::display(account_id),
+                error = %e,
+                "Invalid Miden account ID format in get_state_head"
+            );
+            format!("Invalid Miden account ID format: {e}")
+        })?;
+
+        let account = Self::construct_account_from_json(&account_id, state_json)?;
+        let local_commitment = account.to_commitment();
+        let local_commitment_hex = format!("0x{}", hex::encode(local_commitment.as_bytes()));
+
+        Ok(StateHead {
+            commitment: local_commitment_hex,
             nonce: Some(account.nonce().as_canonical_u64()),
-            state_json: account.to_json(),
         })
+    }
+
+    async fn verify_commitment(
+        &self,
+        account_id: &str,
+        expected_commitment: &str,
+        read_mode: RpcReadMode,
+    ) -> Result<StateVerification, String> {
+        self.observe_commitment(account_id, expected_commitment, read_mode)
+            .await
+            .map(|observed| observed.verification)
+    }
+
+    async fn observe_commitment(
+        &self,
+        account_id: &str,
+        expected_commitment: &str,
+        read_mode: RpcReadMode,
+    ) -> Result<ObservedState, String> {
+        let account_id = AccountId::from_hex(account_id).map_err(|e| {
+            tracing::warn!(
+                account_id = %crate::account_address::display(account_id),
+                error = %e,
+                "Invalid Miden account ID format in verify_commitment"
+            );
+            format!("Invalid Miden account ID format: {e}")
+        })?;
+
+        // Outbound chain-node RPC — the upstream dependency this
+        // server's availability hangs on, so it gets its own metric
+        // (`operation` is the static RPC method name, a closed set).
+        let rpc_started = std::time::Instant::now();
+        let rpc_result = self
+            .client
+            .get_observed_account_commitment(&account_id, read_mode)
+            .await;
+        metrics::counter!(
+            crate::metrics::names::MIDEN_RPC_REQUESTS_TOTAL,
+            crate::metrics::names::LABEL_OPERATION => "get_account_commitment",
+            crate::metrics::names::LABEL_OUTCOME =>
+                crate::metrics::labels::Outcome::from_ok(rpc_result.is_ok()).as_str()
+        )
+        .increment(1);
+        metrics::histogram!(
+            crate::metrics::names::MIDEN_RPC_DURATION_SECONDS,
+            crate::metrics::names::LABEL_OPERATION => "get_account_commitment"
+        )
+        .record(rpc_started.elapsed().as_secs_f64());
+
+        let (on_chain_commitment, block) = rpc_result.map_err(|e| {
+            tracing::error!(
+                account_id = %crate::account_address::display(&account_id.to_hex()),
+                error = %e,
+                "Failed to fetch account commitment from Miden network"
+            );
+            format!(
+                "Failed to verify account '{}' on Miden network: {e}",
+                crate::account_address::display(&account_id.to_hex())
+            )
+        })?;
+
+        if Self::is_empty_word_digest(&on_chain_commitment) {
+            return Ok(ObservedState {
+                verification: StateVerification::Absent,
+                block,
+            });
+        }
+
+        if expected_commitment != on_chain_commitment {
+            tracing::debug!(
+                account_id = %crate::account_address::display(&account_id.to_hex()),
+                expected = %expected_commitment,
+                on_chain = %on_chain_commitment,
+                "Commitment mismatch during state verification"
+            );
+            return Ok(ObservedState {
+                verification: StateVerification::Mismatch {
+                    on_chain: on_chain_commitment,
+                },
+                block,
+            });
+        }
+
+        Ok(ObservedState {
+            verification: StateVerification::Match,
+            block,
+        })
+    }
+
+    fn verify_delta(
+        &self,
+        prev_commitment: &str,
+        prev_state_json: &serde_json::Value,
+        delta_payload: &serde_json::Value,
+    ) -> Result<(), String> {
+        let tx_summary = TransactionSummary::from_json(delta_payload)?;
+        let account = Account::from_json(prev_state_json)?;
+        guardian_shared::account_delta::ensure_delta_targets(&account, tx_summary.account_delta())?;
+        Self::ensure_prev_commitment(&account, prev_commitment)
+    }
+
+    fn apply_delta(
+        &self,
+        prev_state_json: &serde_json::Value,
+        delta_payload: &serde_json::Value,
+    ) -> Result<AppliedState, String> {
+        let tx_summary = TransactionSummary::from_json(delta_payload)?;
+        Self::apply_summary(Account::from_json(prev_state_json), &tx_summary)
+    }
+
+    fn verify_and_apply_delta(
+        &self,
+        prev_commitment: &str,
+        prev_state_json: &serde_json::Value,
+        delta_payload: &serde_json::Value,
+    ) -> Result<AppliedState, String> {
+        let account = Account::from_json(prev_state_json)?;
+        self.verify_and_apply_delta_to_account(prev_commitment, account, delta_payload)
+    }
+
+    fn verify_and_apply_delta_to_account(
+        &self,
+        prev_commitment: &str,
+        prev_account: Account,
+        delta_payload: &serde_json::Value,
+    ) -> Result<AppliedState, String> {
+        let tx_summary = TransactionSummary::from_json(delta_payload)?;
+        Self::ensure_prev_commitment(&prev_account, prev_commitment)?;
+        Self::apply_summary(Ok(prev_account), &tx_summary)
+    }
+
+    fn apply_delta_with_module_inputs(
+        &self,
+        prev_commitment: Option<&str>,
+        prev_state_json: &serde_json::Value,
+        delta_payload: &serde_json::Value,
+    ) -> Result<(AppliedState, crate::network::ModuleInputs), String> {
+        let account = Account::from_json(prev_state_json)?;
+        self.apply_to_account_with_module_inputs(prev_commitment, account, delta_payload)
+    }
+
+    fn verify_and_apply_delta_to_account_with_module_inputs(
+        &self,
+        prev_commitment: &str,
+        prev_account: Account,
+        delta_payload: &serde_json::Value,
+    ) -> Result<(AppliedState, crate::network::ModuleInputs), String> {
+        self.apply_to_account_with_module_inputs(Some(prev_commitment), prev_account, delta_payload)
     }
 
     fn merge_deltas(
@@ -584,7 +799,7 @@ impl NetworkClient for MidenNetworkClient {
 
     fn validate_account_id(&self, account_id: &str) -> Result<(), String> {
         AccountId::from_hex(account_id).map_err(|e| {
-            tracing::error!(
+            tracing::warn!(
                 account_id = %crate::account_address::display(account_id),
                 error = %e,
                 "Invalid Miden account ID format in validate_account_id"
@@ -605,7 +820,7 @@ impl NetworkClient for MidenNetworkClient {
 
         let (credential_pubkey_hex, _signature, _timestamp) =
             credential.as_signature().ok_or_else(|| {
-                tracing::error!("Invalid credential type - expected signature");
+                tracing::warn!("Invalid credential type - expected signature");
                 "Invalid credential type".to_string()
             })?;
 
@@ -614,7 +829,7 @@ impl NetworkClient for MidenNetworkClient {
         if inspector.pubkey_exists(&commitment_hex) {
             Ok(())
         } else {
-            tracing::error!(
+            tracing::warn!(
                 commitment = %commitment_hex,
                 "Credential public key commitment not found in account storage"
             );
@@ -629,6 +844,7 @@ impl NetworkClient for MidenNetworkClient {
         &self,
         state_json: &serde_json::Value,
         expected_guardian_commitment: &str,
+        expected_guardian_scheme: SignatureScheme,
     ) -> Result<(), String> {
         let account = Account::from_json(state_json)?;
         let inspector = MidenAccountInspector::new(&account);
@@ -638,12 +854,63 @@ impl NetworkClient for MidenNetworkClient {
             .extract_guardian_public_key()
             .ok_or_else(|| format!("Missing required slot '{guardian_slot}'"))?;
 
-        if actual_guardian_commitment == expected_guardian_commitment {
+        if actual_guardian_commitment != expected_guardian_commitment {
+            return Err(format!(
+                "Slot '{guardian_slot}' mismatch: expected {expected_guardian_commitment}, got {actual_guardian_commitment}"
+            ));
+        }
+
+        // The account verifies this server's acknowledgements under the
+        // scheme it stores for the GUARDIAN, so a key bound under another
+        // scheme would fail every transaction on chain.
+        let scheme_slot = guardian_scheme_slot_name();
+        let actual_guardian_scheme = inspector
+            .extract_guardian_scheme()
+            .ok_or_else(|| format!("Missing or unsupported entry in slot '{scheme_slot}'"))?;
+        if actual_guardian_scheme == expected_guardian_scheme {
             Ok(())
         } else {
             Err(format!(
-                "Slot '{guardian_slot}' mismatch: expected {expected_guardian_commitment}, got {actual_guardian_commitment}"
+                "Slot '{scheme_slot}' mismatch: expected {expected_guardian_scheme}, got {actual_guardian_scheme}"
             ))
+        }
+    }
+
+    fn validate_first_state(&self, state_json: &serde_json::Value) -> Result<(), String> {
+        let account = Account::from_json(state_json)?;
+        if account.nonce() != miden_protocol::Felt::ZERO {
+            return Err(format!(
+                "nonce is {}, not 0",
+                account.nonce().as_canonical_u64()
+            ));
+        }
+        if !account.vault().is_empty() {
+            return Err("a new account's vault must be empty".to_string());
+        }
+        Ok(())
+    }
+
+    fn validate_multisig_auth(&self, state_json: &serde_json::Value) -> Result<(), String> {
+        let account = Account::from_json(state_json)?;
+        let inspector = MidenAccountInspector::new(&account);
+        if !inspector.has_multisig_auth() {
+            return Err(format!(
+                "Account is not a guarded multisig: slot '{}' is missing",
+                AuthGuardedMultisig::threshold_config_slot().as_str()
+            ));
+        }
+        match inspector
+            .extract_chain_cosigners()
+            .into_iter()
+            .enumerate()
+            .find(|(_, cosigner)| cosigner.scheme.is_none())
+        {
+            Some((index, cosigner)) => Err(format!(
+                "Missing or unsupported entry {index} in slot '{}' for approver {}",
+                approver_scheme_slot_name(),
+                cosigner.commitment
+            )),
+            None => Ok(()),
         }
     }
 
@@ -662,7 +929,7 @@ impl NetworkClient for MidenNetworkClient {
         read_mode: RpcReadMode,
     ) -> Result<OnChainGuardianBinding, String> {
         let account_id = AccountId::from_hex(account_id).map_err(|e| {
-            tracing::error!(
+            tracing::warn!(
                 account_id = %crate::account_address::display(account_id),
                 error = %e,
                 "Invalid Miden account ID format in fetch_on_chain_guardian_binding"
@@ -714,7 +981,7 @@ impl NetworkClient for MidenNetworkClient {
         read_mode: RpcReadMode,
     ) -> Result<TransactionSearch, String> {
         let account_id = AccountId::from_hex(account_id).map_err(|e| {
-            tracing::error!(
+            tracing::warn!(
                 account_id = %crate::account_address::display(account_id),
                 error = %e,
                 "Invalid Miden account ID format in find_transaction_ending_at"
@@ -794,6 +1061,103 @@ impl NetworkClient for MidenNetworkClient {
         Ok(Some(account.nonce().as_canonical_u64()))
     }
 
+    fn account_auth_binding(
+        &self,
+        state_json: &serde_json::Value,
+    ) -> Result<Option<crate::network::AuthBinding>, String> {
+        let account = Account::from_json(state_json)?;
+        Ok(Some(MidenAccountInspector::new(&account).auth_binding()))
+    }
+
+    fn module_account_view(
+        &self,
+        state_json: &serde_json::Value,
+    ) -> Result<crate::network::ModuleAccount, String> {
+        module_views::module_account_of(&Account::from_json(state_json)?)
+    }
+
+    fn module_account_state(
+        &self,
+        state_json: &serde_json::Value,
+    ) -> Result<guardian_module_sdk::MidenAccountState, String> {
+        module_views::account_state(state_json)
+    }
+
+    fn module_account_inputs(
+        &self,
+        state_json: &serde_json::Value,
+    ) -> crate::network::ModuleAccountInputs {
+        match Account::from_json(state_json) {
+            Ok(account) => crate::network::ModuleAccountInputs {
+                view: module_views::module_account_of(&account),
+                state: module_views::account_state_of(&account),
+            },
+            Err(error) => crate::network::ModuleAccountInputs {
+                view: Err(error.clone()),
+                state: Err(error),
+            },
+        }
+    }
+
+    fn module_transaction(
+        &self,
+        tx_summary: &serde_json::Value,
+        initial_nonce: u64,
+    ) -> Result<crate::network::ModuleTransaction, String> {
+        module_views::module_transaction(tx_summary, initial_nonce, self.chain_fee())
+    }
+
+    async fn load_fee_faucet(&self) -> Result<(), String> {
+        let unknown = || "the chain's fee asset is unknown; the last read failed".to_string();
+        let _refreshing = match self.fee.plan() {
+            FeeRead::Cached => return Ok(()),
+            FeeRead::CoolingDown => return Err(unknown()),
+            FeeRead::Refresh if self.fee.known().is_some() => {
+                match self.fee.refreshing.try_lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return Ok(()),
+                }
+            }
+            FeeRead::Refresh => self.fee.refreshing.lock().await,
+        };
+        match self.fee.plan() {
+            FeeRead::Cached => return Ok(()),
+            FeeRead::CoolingDown => return Err(unknown()),
+            FeeRead::Refresh => {}
+        }
+        let read = async {
+            let chain = self
+                .client
+                .get_chain_fee(RpcReadMode::Configured)
+                .await
+                .map_err(|e| format!("cannot read the chain's fee asset: {e}"))?;
+            let word = Word::try_from(chain.asset_id.as_str())
+                .map_err(|e| format!("fee asset id is not a word: {e}"))?;
+            let faucet = AssetId::try_from(word)
+                .map_err(|e| format!("fee asset id does not decode: {e}"))?
+                .faucet_id();
+            Ok::<_, String>(module_views::ChainFee::new(
+                faucet,
+                chain.verification_base_fee,
+            ))
+        };
+        match read.await {
+            Ok(fee) => {
+                self.fee.store(fee);
+                Ok(())
+            }
+            Err(error) => {
+                self.fee.failed();
+                if self.fee.known().is_some() {
+                    tracing::warn!(%error, "Chain fee not refreshed; keeping the last value read");
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
     async fn should_update_auth(
         &self,
         state_json: &serde_json::Value,
@@ -802,19 +1166,19 @@ impl NetworkClient for MidenNetworkClient {
         let account = Account::from_json(state_json)?;
         let inspector = MidenAccountInspector::new(&account);
 
-        let commitments = inspector.extract_slot_1_pubkeys();
+        let cosigners = inspector.extract_chain_cosigners();
 
-        if commitments.is_empty() {
+        if cosigners.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(current_auth.with_updated_commitments(commitments)))
+            Ok(Some(current_auth.with_chain_cosigners(cosigners)))
         }
     }
 }
 
 /// Outbound chain-node RPC metrics for one call (`operation` is the static
 /// RPC method name, a closed set).
-fn record_rpc(operation: &'static str, started: std::time::Instant, ok: bool) {
+pub(crate) fn record_rpc(operation: &'static str, started: std::time::Instant, ok: bool) {
     metrics::counter!(
         crate::metrics::names::MIDEN_RPC_REQUESTS_TOTAL,
         crate::metrics::names::LABEL_OPERATION => operation,
@@ -921,6 +1285,69 @@ mod tests {
     use miden_protocol::utils::serde::Serializable;
 
     use super::*;
+
+    fn fee() -> module_views::ChainFee {
+        module_views::ChainFee::new(
+            AccountId::from_hex(&history_account_id()).expect("account id"),
+            100,
+        )
+    }
+
+    #[test]
+    fn the_fee_cache_refreshes_once_stale_and_waits_out_a_failure() {
+        let cache = FeeCache::default();
+        assert!(matches!(cache.plan(), FeeRead::Refresh));
+        cache.failed();
+        assert!(
+            matches!(cache.plan(), FeeRead::CoolingDown),
+            "nothing known and a read just failed: no request tries again yet"
+        );
+        cache.store(fee());
+        assert!(matches!(cache.plan(), FeeRead::Cached));
+        if let Ok(mut value) = cache.value.write() {
+            *value = Some((
+                fee(),
+                std::time::Instant::now() - module_views::CHAIN_FEE_TTL,
+            ));
+        }
+        assert!(matches!(cache.plan(), FeeRead::Refresh));
+        cache.failed();
+        assert!(
+            matches!(cache.plan(), FeeRead::Cached),
+            "a stale value is used while a failed refresh cools down"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_fee_read_is_not_tried_again_by_the_next_request() {
+        let (client, _) = history_client(7, Vec::new()).await;
+        let first = client.load_fee_faucet().await.unwrap_err();
+        assert!(
+            first.contains("cannot read the chain's fee asset"),
+            "{first}"
+        );
+        let second = client.load_fee_faucet().await.unwrap_err();
+        assert!(
+            second.contains("the last read failed"),
+            "the second request does not call the node: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_a_refresh_in_flight_when_a_value_is_known() {
+        let (client, _) = history_client(7, Vec::new()).await;
+        if let Ok(mut value) = client.fee.value.write() {
+            *value = Some((
+                fee(),
+                std::time::Instant::now() - module_views::CHAIN_FEE_TTL,
+            ));
+        }
+        let _refreshing = client.fee.refreshing.lock().await;
+        let started = std::time::Instant::now();
+        client.load_fee_faucet().await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(client.chain_fee().is_some());
+    }
 
     #[test]
     fn test_network_type_rpc_endpoint() {
@@ -1425,7 +1852,13 @@ mod tests {
         let client = MidenRpcClient::connect(endpoint)
             .await
             .expect("the scripted node accepts connections");
-        (MidenNetworkClient { client }, requests)
+        (
+            MidenNetworkClient {
+                client,
+                fee: FeeCache::default(),
+            },
+            requests,
+        )
     }
 
     fn history_account_id() -> String {
@@ -1737,12 +2170,257 @@ mod tests {
             .extract_guardian_public_key()
             .expect("Fixture must contain OpenZeppelin GUARDIAN public key slot");
 
-        let result =
-            client.validate_guardian_commitment(&account_json, &expected_guardian_commitment);
+        assert_eq!(
+            inspector.extract_guardian_scheme(),
+            Some(SignatureScheme::Falcon),
+            "the fixture account's GUARDIAN is Falcon"
+        );
+        let result = client.validate_guardian_commitment(
+            &account_json,
+            &expected_guardian_commitment,
+            SignatureScheme::Falcon,
+        );
         assert!(
             result.is_ok(),
             "Expected matching GUARDIAN commitment to pass"
         );
+    }
+
+    /// A mixed account: Falcon signer, ECDSA signer, ECDSA GUARDIAN.
+    fn mixed_account_json() -> (serde_json::Value, String, String, String) {
+        use crate::testing::helpers::build_guarded_multisig_account;
+        let commitment = |value: u32| Word::from([value, 1, 2, 3]);
+        let hex = |value: u32| format!("0x{}", hex::encode(commitment(value).to_bytes()));
+        let account = build_guarded_multisig_account(
+            [6u8; 32],
+            2,
+            &[
+                (commitment(21), SignatureScheme::Falcon),
+                (commitment(22), SignatureScheme::Ecdsa),
+            ],
+            (commitment(29), SignatureScheme::Ecdsa),
+        );
+        (account.to_json(), hex(21), hex(22), hex(29))
+    }
+
+    #[tokio::test]
+    async fn validate_first_state_accepts_only_a_new_account() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let (new_account, _, _, _) = mixed_account_json();
+        assert_eq!(client.validate_first_state(&new_account), Ok(()));
+
+        let mut existing = Account::from_json(&new_account).unwrap();
+        existing.increment_nonce(Felt::ONE).unwrap();
+        assert!(client.validate_first_state(&existing.to_json()).is_err());
+    }
+
+    #[tokio::test]
+    async fn should_update_auth_promotes_a_single_scheme_auth_of_a_mixed_state() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let (state_json, falcon, ecdsa, _) = mixed_account_json();
+        let current = Auth::MidenEcdsa {
+            cosigner_commitments: vec![falcon.clone(), ecdsa.clone()],
+        };
+        let expected = Auth::Miden {
+            cosigners: vec![
+                crate::metadata::auth::MidenCosigner {
+                    commitment: falcon,
+                    scheme: SignatureScheme::Falcon,
+                },
+                crate::metadata::auth::MidenCosigner {
+                    commitment: ecdsa,
+                    scheme: SignatureScheme::Ecdsa,
+                },
+            ],
+            guardian_scheme: SignatureScheme::Ecdsa,
+        };
+        assert_eq!(
+            client
+                .should_update_auth(&state_json, &current)
+                .await
+                .unwrap(),
+            Some(expected.clone())
+        );
+        // A matching per-signer declaration is reproduced exactly.
+        assert_eq!(
+            client
+                .should_update_auth(&state_json, &expected)
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_binding_carries_signer_and_guardian_schemes() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let (state_json, falcon, ecdsa, guardian) = mixed_account_json();
+        let binding = client
+            .account_auth_binding(&state_json)
+            .unwrap()
+            .expect("Miden states have a binding");
+        let mut expected = vec![
+            crate::metadata::auth::ChainCosigner {
+                commitment: falcon,
+                scheme: Some(SignatureScheme::Falcon),
+            },
+            crate::metadata::auth::ChainCosigner {
+                commitment: ecdsa,
+                scheme: Some(SignatureScheme::Ecdsa),
+            },
+        ];
+        expected.sort_by(|a, b| a.commitment.cmp(&b.commitment));
+        assert_eq!(binding.signers, expected);
+        assert_eq!(binding.guardian, Some(guardian));
+        assert_eq!(binding.guardian_scheme, Some(SignatureScheme::Ecdsa));
+    }
+
+    #[tokio::test]
+    async fn validate_guardian_commitment_checks_a_mixed_accounts_guardian_scheme() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let (state_json, _, _, guardian) = mixed_account_json();
+        assert!(
+            client
+                .validate_guardian_commitment(&state_json, &guardian, SignatureScheme::Ecdsa)
+                .is_ok()
+        );
+        let error = client
+            .validate_guardian_commitment(&state_json, &guardian, SignatureScheme::Falcon)
+            .unwrap_err();
+        assert!(error.contains("expected falcon, got ecdsa"), "{error}");
+    }
+
+    /// A state with two approvers whose scheme map holds `scheme_ids`
+    /// (`None` leaves the entry out), carrying the multisig threshold slot
+    /// only when `multisig`.
+    fn approver_state(scheme_ids: &[Option<u32>], multisig: bool) -> serde_json::Value {
+        use miden_protocol::account::{
+            AccountCode, AccountIdVersion, AccountStorage, AccountType, StorageMap, StorageMapKey,
+            StorageSlot, StorageSlotName,
+        };
+        use miden_protocol::asset::AssetVault;
+        use miden_protocol::testing::noop_auth_component::NoopAuthComponent;
+        use miden_standards::account::auth::AuthGuardedMultisig;
+        use miden_standards::account::wallets::BasicWallet;
+
+        let slot = |name: &str| StorageSlotName::new(name).expect("slot name");
+        let key = |index: usize| StorageMapKey::new(Word::from([index as u32, 0, 0, 0]));
+        let approvers = (0..scheme_ids.len())
+            .map(|index| (key(index), Word::from([40 + index as u32, 1, 2, 3])));
+        let schemes: Vec<_> = scheme_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| id.map(|id| (key(index), Word::from([id, 0, 0, 0]))))
+            .collect();
+        let mut slots = vec![
+            StorageSlot::with_map(
+                slot(AuthGuardedMultisig::approver_public_keys_slot().as_str()),
+                StorageMap::with_entries(approvers).expect("approver map"),
+            ),
+            StorageSlot::with_map(
+                slot(approver_scheme_slot_name()),
+                StorageMap::with_entries(schemes).expect("scheme map"),
+            ),
+        ];
+        if multisig {
+            slots.push(StorageSlot::with_value(
+                slot(AuthGuardedMultisig::threshold_config_slot().as_str()),
+                Word::from([1, scheme_ids.len() as u32, 0, 0]),
+            ));
+        }
+        Account::new_existing(
+            AccountId::dummy(
+                [5u8; 15],
+                AccountIdVersion::Version1,
+                AccountType::Private,
+                miden_protocol::account::AssetCallbackFlag::Disabled,
+            ),
+            AssetVault::new(&[]).expect("vault"),
+            AccountStorage::new(slots).expect("storage"),
+            AccountCode::from_components(&[NoopAuthComponent.into(), BasicWallet.into()])
+                .expect("code"),
+            Felt::new_unchecked(1),
+        )
+        .to_json()
+    }
+
+    #[tokio::test]
+    async fn validate_multisig_auth_accepts_every_approver_with_a_supported_scheme() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let (mixed, _, _, _) = mixed_account_json();
+        assert_eq!(client.validate_multisig_auth(&mixed), Ok(()));
+        let fixture: serde_json::Value =
+            serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON).unwrap();
+        assert_eq!(client.validate_multisig_auth(&fixture), Ok(()));
+        let ids = [
+            Some(SignatureScheme::Falcon.auth_scheme_id() as u32),
+            Some(SignatureScheme::Ecdsa.auth_scheme_id() as u32),
+        ];
+        assert_eq!(
+            client.validate_multisig_auth(&approver_state(&ids, true)),
+            Ok(())
+        );
+    }
+
+    /// The chain verifies an approver under the scheme the state stores,
+    /// so a multisig approver without a supported one is refused.
+    #[tokio::test]
+    async fn validate_multisig_auth_rejects_a_missing_or_unknown_approver_scheme() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let ecdsa = Some(SignatureScheme::Ecdsa.auth_scheme_id() as u32);
+        for ids in [[ecdsa, None], [ecdsa, Some(99)]] {
+            let error = client
+                .validate_multisig_auth(&approver_state(&ids, true))
+                .unwrap_err();
+            assert!(error.contains("entry 1"), "{error}");
+            assert!(error.contains(approver_scheme_slot_name()), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "0x{}",
+                    hex::encode(Word::from([41u32, 1, 2, 3]).to_bytes())
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    /// Guardian registers only guarded multisig accounts.
+    #[tokio::test]
+    async fn validate_multisig_auth_rejects_a_state_without_the_multisig() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let error = client
+            .validate_multisig_auth(&approver_state(&[None, None], false))
+            .unwrap_err();
+        assert!(error.contains("not a guarded multisig"), "{error}");
+        assert!(
+            error.contains(AuthGuardedMultisig::threshold_config_slot().as_str()),
+            "{error}"
+        );
+    }
+
+    /// The right key stored under the wrong scheme is refused: the account
+    /// would verify this server's acknowledgements under the other scheme.
+    #[tokio::test]
+    async fn test_validate_guardian_commitment_rejects_scheme_mismatch() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let account_json: serde_json::Value =
+            serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON)
+                .expect("Failed to parse account fixture");
+        let account =
+            Account::from_json(&account_json).expect("Failed to deserialize fixture account");
+        let expected_guardian_commitment = MidenAccountInspector::new(&account)
+            .extract_guardian_public_key()
+            .expect("fixture guardian key");
+
+        let error = client
+            .validate_guardian_commitment(
+                &account_json,
+                &expected_guardian_commitment,
+                SignatureScheme::Ecdsa,
+            )
+            .expect_err("a Falcon GUARDIAN slot must not validate as ECDSA");
+        assert!(error.contains(guardian_scheme_slot_name()), "{error}");
+        assert!(error.contains("expected ecdsa, got falcon"), "{error}");
     }
 
     #[tokio::test]
@@ -1757,6 +2435,7 @@ mod tests {
         let result = client.validate_guardian_commitment(
             &account_json,
             "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            SignatureScheme::Falcon,
         );
         assert!(
             result.is_err(),
@@ -1899,6 +2578,121 @@ mod tests {
         );
     }
 
+    /// The push path and promotion read the post-delta auth bindings off
+    /// `AppliedState` instead of decoding the stored blob again (issue
+    /// #328), so they must equal what a fresh decode of that blob reads.
+    #[tokio::test]
+    async fn module_views_from_the_apply_decode_match_separate_decodes() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let account_json: serde_json::Value =
+            serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON).unwrap();
+        let delta_fixture: serde_json::Value =
+            serde_json::from_str(crate::testing::fixtures::DELTA_1_JSON).unwrap();
+        let delta_payload = &delta_fixture["delta_payload"];
+        let prev_commitment = format!(
+            "0x{}",
+            hex::encode(
+                Account::from_json(&account_json)
+                    .unwrap()
+                    .to_commitment()
+                    .as_bytes()
+            )
+        );
+
+        let (applied, views) = client
+            .apply_delta_with_module_inputs(Some(&prev_commitment), &account_json, delta_payload)
+            .unwrap();
+        assert_eq!(
+            applied,
+            client
+                .verify_and_apply_delta(&prev_commitment, &account_json, delta_payload)
+                .unwrap()
+        );
+        assert!(views.before.is_ok());
+        assert_eq!(views.before, client.module_account_view(&account_json));
+        assert_eq!(
+            views.transaction,
+            client.module_transaction(delta_payload, views.before.as_ref().unwrap().nonce),
+            "the projection from the apply decode is the one a separate decode builds"
+        );
+        // The fixture delta adds an approver key without its scheme entry, which the standard
+        // multisig always writes, so both paths must refuse the resulting view alike.
+        assert_eq!(views.after, client.module_account_view(&applied.state_json));
+        let (unverified, _) = client
+            .apply_delta_with_module_inputs(None, &account_json, delta_payload)
+            .unwrap();
+        assert_eq!(unverified, applied);
+        assert!(
+            client
+                .apply_delta_with_module_inputs(
+                    Some("0xnot_the_base"),
+                    &account_json,
+                    delta_payload
+                )
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_and_apply_delta_matches_separate_passes() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let account_json: serde_json::Value =
+            serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON)
+                .expect("Failed to parse account fixture");
+        let delta_fixture: serde_json::Value =
+            serde_json::from_str(crate::testing::fixtures::DELTA_1_JSON)
+                .expect("Failed to parse delta fixture");
+        let delta_payload = delta_fixture
+            .get("delta_payload")
+            .expect("delta_payload field missing");
+        let prev_commitment = format!(
+            "0x{}",
+            hex::encode(
+                Account::from_json(&account_json)
+                    .expect("fixture account")
+                    .to_commitment()
+                    .as_bytes()
+            )
+        );
+
+        let applied = client
+            .verify_and_apply_delta(&prev_commitment, &account_json, delta_payload)
+            .expect("verify_and_apply_delta should succeed");
+        assert_eq!(
+            applied,
+            client
+                .apply_delta(&account_json, delta_payload)
+                .expect("apply_delta should succeed"),
+            "the single-decode path must produce the state the separate passes produce"
+        );
+
+        assert!(
+            client
+                .verify_and_apply_delta("0xnot_the_base", &account_json, delta_payload)
+                .expect_err("a wrong base commitment must be rejected")
+                .contains("Previous commitment mismatch"),
+        );
+
+        let current_auth = Auth::MidenFalconRpo {
+            cosigner_commitments: Vec::new(),
+        };
+        assert!(!applied.cosigners.is_empty());
+        assert_eq!(
+            applied.updated_auth(&current_auth),
+            client
+                .should_update_auth(&applied.state_json, &current_auth)
+                .await
+                .expect("should_update_auth should succeed"),
+        );
+        assert!(applied.guardian_commitment.is_some());
+        assert_eq!(
+            applied.guardian_commitment,
+            client
+                .extract_guardian_commitment(&applied.state_json)
+                .expect("extract_guardian_commitment should succeed"),
+        );
+    }
+
     #[tokio::test]
     async fn test_apply_delta_full_state() {
         use miden_protocol::Felt;
@@ -1950,10 +2744,8 @@ mod tests {
 
         let delta_payload = tx_summary.to_json();
 
-        // Full-state deltas read prev_state_json only for the pre-tx guardian
-        // selector; an unparseable prev state falls back to guardian-disabled
-        // (with a warn), which is fine here — this account has no guardian
-        // component, so the empty prev state exercises exactly that fallback.
+        // An undecodable prior state takes the creation path without the
+        // account ID check; the empty prior state exercises that branch.
         let empty_prev_state = serde_json::json!({});
 
         let applied = client
@@ -1984,5 +2776,127 @@ mod tests {
             client.account_nonce(&applied.state_json).unwrap(),
             applied.nonce
         );
+    }
+
+    fn wallet_builder(seed: u8) -> miden_protocol::account::AccountBuilder {
+        use miden_protocol::account::{AccountBuilder, AccountType};
+        use miden_standards::account::auth::NoAuth;
+        use miden_standards::account::wallets::BasicWallet;
+
+        AccountBuilder::new([seed; 32])
+            .account_type(AccountType::Public)
+            .with_component(BasicWallet)
+            .with_component(NoAuth)
+    }
+
+    fn summary_payload(
+        account_id: AccountId,
+        code: Option<miden_protocol::account::AccountCode>,
+    ) -> serde_json::Value {
+        use miden_protocol::account::delta::AccountVaultDelta;
+        use miden_protocol::account::{AccountCodePatch, AccountDelta, AccountStoragePatch};
+
+        let delta = AccountDelta::new(
+            account_id,
+            AccountStoragePatch::default(),
+            AccountVaultDelta::default(),
+            AccountCodePatch::new(code),
+            Felt::new_unchecked(1),
+        )
+        .expect("Failed to create delta");
+        TransactionSummary::new(
+            delta,
+            InputNotes::new(Vec::new()).expect("empty input notes"),
+            RawOutputNotes::new(Vec::new()).expect("empty output notes"),
+            miden_protocol::block::BlockNumber::from(0),
+            Word::default(),
+            0,
+            TransactionSummaryUserParams::new([Felt::ZERO; 6]),
+        )
+        .to_json()
+    }
+
+    fn assert_refused_on_every_path(stored: &Account, payload: &serde_json::Value) {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let stored_json = stored.to_json();
+        let stored_commitment = format!("0x{}", hex::encode(stored.to_commitment().as_bytes()));
+        for refused in [
+            client
+                .verify_and_apply_delta(&stored_commitment, &stored_json, payload)
+                .map(|_| ()),
+            client.verify_delta(&stored_commitment, &stored_json, payload),
+            client
+                .apply_delta_with_module_inputs(Some(&stored_commitment), &stored_json, payload)
+                .map(|_| ()),
+            client
+                .verify_and_apply_delta_to_account_with_module_inputs(
+                    &stored_commitment,
+                    stored.clone(),
+                    payload,
+                )
+                .map(|_| ()),
+            client.apply_delta(&stored_json, payload).map(|_| ()),
+        ] {
+            let error = refused.expect_err("another account's delta must be refused");
+            assert!(error.contains("account delta ID mismatch"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_creation_delta_of_another_account_is_refused() {
+        let stored = wallet_builder(0xAB)
+            .build()
+            .expect("Failed to build account");
+        let other = wallet_builder(0xCD)
+            .build()
+            .expect("Failed to build account");
+        assert!(stored.is_new());
+        assert_ne!(stored.id(), other.id());
+
+        assert_refused_on_every_path(
+            &stored,
+            &summary_payload(other.id(), Some(other.code().clone())),
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_delta_of_another_account_is_refused() {
+        let stored = wallet_builder(0xAB)
+            .build_existing()
+            .expect("Failed to build account");
+        let other = wallet_builder(0xCD)
+            .build_existing()
+            .expect("Failed to build account");
+        assert!(!stored.is_new());
+        assert_ne!(stored.id(), other.id());
+
+        assert_refused_on_every_path(&stored, &summary_payload(other.id(), None));
+    }
+
+    #[tokio::test]
+    async fn a_creation_delta_of_the_stored_account_is_applied() {
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let stored = wallet_builder(0xAB)
+            .build()
+            .expect("Failed to build account");
+        assert!(stored.is_new());
+        let stored_json = stored.to_json();
+        let stored_commitment = format!("0x{}", hex::encode(stored.to_commitment().as_bytes()));
+        let payload = summary_payload(stored.id(), Some(stored.code().clone()));
+
+        client
+            .verify_delta(&stored_commitment, &stored_json, &payload)
+            .expect("a creation delta of the stored account must verify");
+        let applied = client
+            .apply_delta(&stored_json, &payload)
+            .expect("a creation delta of the stored account must apply");
+        let verified_and_applied = client
+            .verify_and_apply_delta(&stored_commitment, &stored_json, &payload)
+            .expect("a creation delta of the stored account must verify and apply");
+
+        assert_eq!(applied.commitment, verified_and_applied.commitment);
+        assert_eq!(applied.nonce, Some(1));
+        let account = Account::from_json(&applied.state_json).expect("applied state decodes");
+        assert_eq!(account.id(), stored.id());
     }
 }

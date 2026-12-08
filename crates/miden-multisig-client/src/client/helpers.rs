@@ -14,7 +14,7 @@ use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::utils::serde::Serializable;
 
-use super::MultisigClient;
+use super::{MultisigClient, UntrackedSubmission};
 use crate::account::MultisigAccount;
 use crate::builder::create_miden_client;
 use crate::error::{MultisigError, Result, error_chain};
@@ -47,10 +47,13 @@ impl MultisigClient {
             .map_err(|e| MultisigError::GuardianConnection(e.to_string()))
     }
 
-    /// Creates an authenticated GUARDIAN client.
+    /// Creates an authenticated GUARDIAN client that shares this client's
+    /// Guardian session, if one is active.
     pub(crate) async fn create_authenticated_guardian_client(&self) -> Result<GuardianClient> {
         let client = self.create_guardian_client().await?;
-        Ok(client.with_signer(self.key_manager.clone()))
+        Ok(client
+            .with_signer(self.key_manager.clone())
+            .with_session_slot(self.guardian_session.clone()))
     }
 
     pub(crate) async fn get_on_chain_account_commitment(
@@ -126,6 +129,27 @@ impl MultisigClient {
         )))
     }
 
+    /// Refuses to propose or sign for an account that stores this client's
+    /// key under another scheme than the key's own, or under none it
+    /// supports: the approval could not verify on chain, GUARDIAN refuses
+    /// it, and execution would not count it. A client that is not a cosigner
+    /// is left to the checks that refuse it.
+    pub(crate) fn ensure_key_scheme_matches(&self, account: &MultisigAccount) -> Result<()> {
+        let own = self.key_manager.commitment();
+        if !account.is_cosigner(&own) {
+            return Ok(());
+        }
+        let key = self.key_manager.scheme();
+        match account.cosigner_scheme(&own) {
+            Some(stored) if stored == key => Ok(()),
+            stored => Err(MultisigError::KeySchemeMismatch {
+                commitment: word_to_hex(&own),
+                key,
+                stored,
+            }),
+        }
+    }
+
     /// Gets the GUARDIAN acknowledgment signature for a transaction.
     ///
     /// This pushes the delta to GUARDIAN and retrieves the server's signature.
@@ -149,7 +173,7 @@ impl MultisigClient {
         let push_response = guardian_client
             .push_delta(&account_id, nonce, &prev_commitment, &delta_payload)
             .await
-            .map_err(|e| MultisigError::GuardianServer(format!("failed to push delta: {}", e)))?;
+            .map_err(|e| MultisigError::guardian("failed to push delta", e))?;
 
         // Get GUARDIAN ack signature
         let ack_sig = push_response.ack_sig.ok_or_else(|| {
@@ -214,7 +238,28 @@ impl MultisigClient {
         &mut self,
         proposal: &mut Proposal,
     ) -> Result<()> {
-        let outcome = self.check_proposal_summary_binding(proposal).await;
+        self.record_proposal_summary_binding(proposal, true).await
+    }
+
+    /// [`Self::verify_proposal_summary_binding`] for a listing, which synced
+    /// the chain once before verifying its proposals: a proposal bound to a
+    /// block above that height fails as retryable at once rather than costing
+    /// another sync per proposal.
+    pub(crate) async fn verify_listed_proposal_summary_binding(
+        &mut self,
+        proposal: &mut Proposal,
+    ) -> Result<()> {
+        self.record_proposal_summary_binding(proposal, false).await
+    }
+
+    async fn record_proposal_summary_binding(
+        &mut self,
+        proposal: &mut Proposal,
+        sync_to_bound_block: bool,
+    ) -> Result<()> {
+        let outcome = self
+            .check_proposal_summary_binding(proposal, sync_to_bound_block)
+            .await;
         proposal.verification = match &outcome {
             Ok(()) => ProposalVerification::Verified,
             Err(e) => ProposalVerification::Failed {
@@ -226,7 +271,11 @@ impl MultisigClient {
         outcome
     }
 
-    async fn check_proposal_summary_binding(&mut self, proposal: &Proposal) -> Result<()> {
+    async fn check_proposal_summary_binding(
+        &mut self,
+        proposal: &Proposal,
+        sync_to_bound_block: bool,
+    ) -> Result<()> {
         let tx_summary_commitment = proposal.tx_summary.to_commitment();
 
         let proposal_id_commitment = word_to_hex(&tx_summary_commitment);
@@ -237,19 +286,20 @@ impl MultisigClient {
             )));
         }
 
-        // The anchor arrives from an untrusted party via GUARDIAN. Nothing here
-        // executes against it, since the rebuild below runs at the tip, but it
-        // has to name the block the signed summary binds: the TypeScript SDK
-        // rebuilds at the block it names, and 0.18.0-rc.1 clients re-execute
-        // at it. ChainAnchor deserialization already enforced internal
-        // header/chain consistency.
-        let chain_anchor = proposal.metadata.chain_anchor()?;
-        if chain_anchor.block_commitment() != proposal.tx_summary.block_commitment() {
-            return Err(MultisigError::InvalidConfig(format!(
-                "proposal {} chain_anchor does not match the block commitment bound \
-                 into its tx_summary",
-                proposal.id
-            )));
+        // The bound block needs no check of its own: the summary commitment
+        // covers its number and commitment, and the kernel authenticates that
+        // block under the tip, so only a rebuild at it reproduces the signed
+        // summary. `bound_block_num` is unsigned and TypeScript custom
+        // producers rebuild with it, so both SDKs refuse one that disagrees.
+        let bound_block = proposal.tx_summary.block_number();
+        if let Some(declared) = proposal.metadata.bound_block_num
+            && declared != bound_block.as_u32()
+        {
+            return Err(MultisigError::BoundBlockMismatch {
+                proposal_id: proposal.id.clone(),
+                declared,
+                bound: bound_block,
+            });
         }
 
         // Custom proposal types (issue #266) have no per-type reconstruction
@@ -281,16 +331,24 @@ impl MultisigClient {
                 proposal.id
             )));
         }
-        let signer_commitments = proposal.metadata.signer_commitments()?;
+        let target_signers = proposal.target_signers(&account)?;
         // The rebuild reads the chain's fee faucet from the synced protocol
         // configuration and executes at the tip, so the store has to have
         // synced to the block the summary binds; a cosigner that has only
         // just pulled the account has not.
-        crate::transaction::sync_to_block(
-            &mut self.miden_client,
-            proposal.tx_summary.block_number(),
-        )
-        .await?;
+        if sync_to_bound_block {
+            crate::transaction::sync_to_block(&mut self.miden_client, bound_block).await?;
+        } else {
+            let synced = self.miden_client.get_sync_height().await.map_err(|e| {
+                MultisigError::miden_client_with_context("failed to read the sync height", e)
+            })?;
+            if synced < bound_block {
+                return Err(MultisigError::ChainBehindBoundBlock {
+                    synced,
+                    bound_block_num: bound_block,
+                });
+            }
+        }
         let auth_args = proposal_auth_args(&self.miden_client, &proposal.tx_summary).await?;
 
         // A consume-notes summary commits to *authenticated* consumption
@@ -320,12 +378,12 @@ impl MultisigClient {
         let tx_request = build_final_transaction_request(
             &self.miden_client,
             &proposal.transaction_type,
-            account.inner(),
+            &account,
             &auth_args,
             Vec::new(),
             proposal.metadata.new_threshold,
-            Some(signer_commitments.as_slice()),
-            self.key_manager.scheme(),
+            target_signers.as_deref(),
+            crate::transaction::summary_expiration_delta(&proposal.tx_summary),
         )
         .await?;
 
@@ -413,8 +471,8 @@ impl MultisigClient {
             new_commitment,
         } = transaction_type
         {
-            verify_endpoint_commitment(new_endpoint, *new_commitment, self.key_manager.scheme())
-                .await?;
+            let guardian_scheme = self.require_account()?.guardian_scheme()?;
+            verify_endpoint_commitment(new_endpoint, *new_commitment, guardian_scheme).await?;
         }
 
         let new_guardian_endpoint =
@@ -462,7 +520,9 @@ impl MultisigClient {
                     )
                 })?;
 
-            self.miden_client
+            let expiration_block_num = proven.expiration_block_num();
+            let submission_height = self
+                .miden_client
                 .submit_proven_transaction(proven, &tx_result)
                 .await
                 .map_err(|e| {
@@ -492,6 +552,11 @@ impl MultisigClient {
             };
 
             self.add_or_update_account(&rebuilt, true).await?;
+            self.untracked_submission = Some(UntrackedSubmission {
+                commitment: rebuilt.to_commitment(),
+                submission_height,
+                expiration_block_num,
+            });
 
             let _ = self.miden_client.sync_state().await;
 
@@ -515,10 +580,19 @@ impl MultisigClient {
 
         if let Some(endpoint) = new_guardian_endpoint {
             let switching_endpoint = endpoint != self.guardian_endpoint;
-            self.guardian_endpoint = endpoint;
+            self.leave_guardian_session().await;
+            self.point_at_guardian(endpoint);
             self.account = Some(MultisigAccount::new(updated_account.clone()));
 
             if switching_endpoint {
+                self.wait_for_on_chain_state(account_id, updated_account.to_commitment())
+                    .await
+                    .map_err(|e| {
+                        MultisigError::GuardianServer(format!(
+                            "transaction executed successfully but failed to register on new GUARDIAN: {}",
+                            e
+                        ))
+                    })?;
                 self.register_on_guardian().await.map_err(|e| {
                     MultisigError::GuardianServer(format!(
                         "transaction executed successfully but failed to register on new GUARDIAN: {}",
@@ -593,17 +667,35 @@ impl MultisigClient {
         Ok(())
     }
 
-    /// Resets the miden-client by creating a new instance with a fresh database.
+    /// Resets the miden-client by creating a new instance with a fresh database,
+    /// on the same node RPC client.
     pub async fn reset_miden_client(&mut self) -> Result<()> {
-        self.miden_client = create_miden_client(
+        let (miden_client, miden_store, miden_store_path) = self.fresh_miden_client().await?;
+        self.miden_client = miden_client;
+        let replaced = std::mem::replace(&mut self.miden_store, miden_store);
+        self.replaced_stores.insert(0, replaced);
+        self.miden_store_path = miden_store_path;
+        Ok(())
+    }
+
+    /// A new miden-client on a fresh database and the same node RPC client,
+    /// not yet installed, with the database's file.
+    pub(crate) async fn fresh_miden_client(
+        &self,
+    ) -> Result<(
+        crate::MidenSdkClient,
+        std::sync::Arc<dyn miden_client::store::Store>,
+        std::path::PathBuf,
+    )> {
+        create_miden_client(
             &self.account_dir,
             &self.miden_endpoint,
-            self.note_transport.clone(),
+            self.node_rpc_client(),
+            self.note_transport_endpoint.as_deref(),
             &self.prover_config,
             &self.rpc_config,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Adds an account to miden-client if it doesn't exist, or updates it if it does.

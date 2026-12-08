@@ -1,12 +1,18 @@
 # syntax=docker/dockerfile:1
 #
+# Floor for the system trust store. 20250419~deb12u2 distrusts the compromised
+# eMudhra intermediates (https://emudhra.we-have-a-problem.com); raising it also
+# invalidates the cached apt layers so build and runtime stages reinstall it.
+ARG MIN_CA_CERTIFICATES_VERSION=20250419~deb12u2
+
 # For reproducible builds across machines, specify --platform:
 #   docker build --platform linux/amd64 ...
 #
 # The cargo-chef and sccache caches are BuildKit cache mounts, so they never
 # reach an image layer - but a clean-room verification build must clear them.
 
-FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS chef
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS chef
+ARG MIN_CA_CERTIFICATES_VERSION
 
 # Install protobuf compiler (pinned to upstream 3.21.12; the Debian
 # packaging revision floats so point-release rebuilds don't break the build)
@@ -16,6 +22,7 @@ RUN apt-get update && apt-get install -y \
     "protobuf-compiler=3.21.12-*" \
     llvm clang libclang-dev cmake pkg-config libssl-dev libsqlite3-dev \
     git ca-certificates \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge "$MIN_CA_CERTIFICATES_VERSION" \
     && rm -rf /var/lib/apt/lists/*
 
 ARG CARGO_CHEF_VERSION=0.1.78
@@ -109,25 +116,28 @@ RUN --mount=type=secret,id=gitea_token \
 
 # Runtime stage
 FROM debian:bookworm-slim@sha256:7e490910eea2861b9664577a96b54ce68ea3e02ce7f51d89cb0103a6f9c386e0 AS benchmark-runner
+ARG MIN_CA_CERTIFICATES_VERSION
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge "$MIN_CA_CERTIFICATES_VERSION" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY --from=benchmark-builder /app/target/release/guardian-prod-benchmarks /app/guardian-prod-benchmarks
-COPY --from=benchmark-builder /app/crates/contracts/masm /app/crates/contracts/masm
 
 ENTRYPOINT ["/app/guardian-prod-benchmarks"]
 
 # Runtime stage
 FROM debian:bookworm-slim@sha256:7e490910eea2861b9664577a96b54ce68ea3e02ce7f51d89cb0103a6f9c386e0 AS server-runner
+ARG MIN_CA_CERTIFICATES_VERSION
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libpq5 \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge "$MIN_CA_CERTIFICATES_VERSION" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

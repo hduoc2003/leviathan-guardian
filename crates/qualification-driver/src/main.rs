@@ -160,6 +160,11 @@ enum Command {
         filtered: bool,
         #[arg(long, default_value = "false")]
         post_restart: bool,
+        /// With `--post-restart`: this pass is the first against an image upgraded
+        /// in place, so data an earlier pass of this image would have written is
+        /// not there to find, and a scenario that needs it runs its first pass here.
+        #[arg(long, default_value = "false", requires = "post_restart")]
+        upgrade_target: bool,
         #[arg(long)]
         run_id: String,
         #[arg(long, value_enum, default_value = "dispatch")]
@@ -443,6 +448,12 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         }
         Command::TreasuryBootstrap { network, data_dir } => {
             let network: NetworkName = network.into();
+            // Under the same lock as every other treasury transaction: a
+            // consume beside a funding transfer would build both on one nonce.
+            let _lock = guardian_qualification_driver::funding::lock::TreasuryLock::acquire(
+                &data_dir,
+                network.as_str(),
+            )?;
             let treasury = guardian_qualification_driver::funding::Treasury::from_env(network)?;
             let mut client =
                 guardian_qualification_driver::funding::network::connect(network, &data_dir)
@@ -454,16 +465,26 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 treasury.secret_key(),
             )
             .await?;
-            let consumed =
+            let bootstrap =
                 guardian_qualification_driver::funding::bootstrap::consume_pending_notes(
                     &mut client,
                     treasury.id(),
                 )
                 .await?;
-            if consumed == 0 {
+            if bootstrap.consumed == 0 && bootstrap.deferred == 0 {
                 println!("no notes were waiting for {}", treasury.address());
             } else {
-                println!("consumed {consumed} note(s) for {}", treasury.address());
+                println!(
+                    "consumed {} note(s) for {}",
+                    bootstrap.consumed,
+                    treasury.address()
+                );
+            }
+            if bootstrap.deferred > 0 {
+                println!(
+                    "deferred {} note(s) the treasury cannot consume yet",
+                    bootstrap.deferred
+                );
             }
             Ok(std::process::ExitCode::SUCCESS)
         }
@@ -662,6 +683,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             core_only,
             filtered,
             post_restart,
+            upgrade_target,
             run_id,
             trigger,
             requested_by,
@@ -683,6 +705,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 core_only,
                 filtered,
                 post_restart,
+                upgrade_target,
                 run_id,
                 trigger: trigger.into(),
                 requested_by,

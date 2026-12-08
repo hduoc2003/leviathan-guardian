@@ -127,14 +127,19 @@ reconciliation may promote the row to `canonical` until its retention
 TTL expires. The triage fields:
 
 - `status_reason` (feed + detail): why the row left the active candidate
-  path — `retry_exhausted` / `diverged` on `retained` rows (a `diverged`
-  row that later reconciles is direct evidence the divergence verdict
-  was spurious), `client_abandoned` on `discarded` rows.
+  path — `retry_exhausted` / `diverged` / `orphaned` on `retained` rows
+  (a `diverged` row that later reconciles is direct evidence the
+  divergence verdict was spurious; an `orphaned` row was queued behind
+  a candidate that was parked, discarded, or abandoned, issue #17),
+  `client_abandoned` on `discarded` rows.
 - `retained_expires_at` (detail): when the recovery net gives up for
   good. Retained age is `now − status_timestamp`.
-- `base_matches_stored_state` (detail): whether the row still chains
-  from the stored account state; `false` means it is structurally
-  obsolete and can only age out.
+- `base_matches_stored_state` (detail): whether the row builds directly
+  on the stored account state. `false` does not by itself mean the row is
+  dead: reconciliation can still promote it when other retained rows on
+  the account chain from the stored state to its base, as for an
+  `orphaned` successor whose predecessor is promoted first. A `false` row
+  with no such chain can only age out.
 - The latest reconciliation activity is in the worker logs as stable
   `event=reconcile_*` records (see TROUBLESHOOTING.md).
 
@@ -143,10 +148,23 @@ TTL expires. The triage fields:
 `reconcile_page_size`) so operators can tell why retained rows are or
 are not being reconsidered — note that individual accounts back off as
 their recoverable rows age, so a retained row being probed less often
-than the configured interval is expected. `backend.release_sweep`
-exposes the release sweep settings (`rotation_seconds`,
+than the configured interval is expected. It also reports
+`max_pending_candidates_per_account`, the per-account candidate queue
+depth (issue #17; `1`, the default, means no queueing):
+`has_pending_candidate` on an account means *at least one* candidate is
+queued, and `candidate` rows for one account may number up to this
+depth. `backend.release_sweep`
+exposes the release sweep rotation settings (`rotation_seconds`,
 `max_rate_per_second`, `recheck_seconds`, `confirmations`, issue
-#434; `null` when the sweep is disabled). A `released_at` set by the
+#434; `null` when the rotation is disabled). `backend.block_watch`
+(issue #585; `null` when block watch is disabled) reports the
+committed-block feed: `transport_mode` (`auto`, `stream`, `poll`), the
+shared cursor `last_block` and the observation backlog
+`pending_observations` (on every replica), the settings
+`poll_seconds`, `stall_seconds` and `max_catchup_blocks`, and, on the
+replica holding the release sweep lease only, the open `transport`
+(`stream` or `poll`), the `chain_tip` it last saw and `lag_blocks`
+(`null` elsewhere). A `released_at` set by the
 sweep rather than by a canonicalized switch delta is distinguishable on
 the audit trail: the `accounts.release` row carries
 `detected_by: proposal_match` (with the `proposal_id` the chain proved
@@ -157,7 +175,12 @@ same, with the `delta_nonce` of a switch delta canonicalization
 retained or the client abandoned) or `detected_by: chain_sweep` (with
 the on-chain / stored commitment pair) instead of `detected_by: delta`
 and the delta nonce. The sweep writes `detected_by: delta` itself only
-for a canonicalized switch delta whose own release write failed.
+for a canonicalized switch delta whose own release write failed. Every
+`accounts.release` row also says what found the switch: `source:
+"push_path"`, `"rotation"` (the walk of the fleet or a confirmation
+re-check) or `"block_watch"`, the last with the `observed_block_num` of
+the block that showed the account move (when the candidate match found
+the post-state at that block, `switch_block_num` is that block too).
 
 ## Aggregate stats
 
@@ -172,7 +195,9 @@ The response carries:
 
 - `accounts` — unfiltered counts: `total`, mutually exclusive
   `by_lifecycle` (`released` if `released_at` is set, else `paused` if
-  `paused_at` is set, else `active`), `by_auth_method`,
+  `paused_at` is set, else `active`), `by_auth_method` (keys
+  `miden_falcon`, `miden_ecdsa`, `miden` for accounts whose cosigners
+  each carry their own scheme, and `evm`),
   `by_auth_method_and_signer_count` (so a consumer can reproduce its own
   account-shape heuristics without Guardian claiming what client a shape
   belongs to), and `updated_within_7d` / `updated_within_30d` anchored to
@@ -319,7 +344,9 @@ load time so a typo surfaces explicitly
 |---|---|
 | `dashboard:read` | Read access to all `/dashboard/*` read endpoints. |
 | `accounts:pause` | Pause/unpause accounts. |
-| `policies:write` | Reserved for future policy writes — no endpoint currently requires it. |
+| `policies:write` | Policy module writes for one account: account layers and assignments ([Policy modules](#policy-modules)). |
+| `policies:write_global` | Policy module changes that apply to every account: global params, and enabling or disabling module instances. |
+| `modules:disable` | Disabling a module instance that the catalog marks `operator_can_disable`, without any other policy write. |
 | `stats:refresh` | Request an out-of-cycle refresh of the `/dashboard/stats` aggregate (`POST /dashboard/stats/refresh`, issue #371). |
 
 Wire strings are **case-sensitive** and **must not contain whitespace** —
@@ -327,9 +354,111 @@ the parser rejects both.
 
 > **Current scope:** `dashboard:read` gates all read endpoints.
 > `accounts:pause` gates the pause/unpause endpoints (see [Account
-> pausing](#account-pausing) below). `policies:write` is reserved
-> vocabulary — accepted by the allowlist parser but no endpoint requires
-> it yet.
+> pausing](#account-pausing) below). `policies:write`,
+> `policies:write_global` and `modules:disable` gate the policy module
+> writes (see [Policy modules](#policy-modules) below).
+
+## Policy modules
+
+From 0.20.0 ([RFC 0002](./rfcs/0002-guardian-modules.md)). The endpoints
+manage the module instances the catalog file declares
+([`GUARDIAN_MODULES_CONFIG`](./CONFIGURATION.md#runtime-policy-modules));
+they cannot add, remove or reconfigure an instance. Every write takes a
+`reason`, is validated by the module before it is stored, and is recorded
+in the params history and the audit log. A walkthrough is in the
+[policy modules guide](./guides/policy-modules/README.md).
+
+Which configuration approved a signed delta is on its detail,
+`GET /dashboard/accounts/{account_id}/deltas/{nonce}`, in the `modules` field:
+`catalog_hash`, `params_version`, `account_params_version`, `signed_at`,
+`submitter`, `proposer`, and under `failed_open` each module failure an `on_error = "allow"` instance let
+through (`module_id`, `layer`, `failure`). It is absent when no module ran for
+the delta, and client routes never return it. Every such skip, at approval as
+well as at proposal creation and account registration, is also written to the
+audit log as a `modules.failed_open` event (`operator_identity` `system`, with
+the hook, submitter, catalog hash, both params versions and, for a proposal,
+its `proposal_id`, or for an approval the delta's `nonce` and
+`prev_commitment`). Operator writes are audited with the version they
+committed as (`params_version` for an instance write, `account_params_version`
+for a write to one account), or `null` for an enable or disable that changed
+nothing.
+
+There are two params versions. `params_version` moves with every write to an
+instance (its global params or its enabled flag) and is what each replica keys
+its instance cache on; `GET /dashboard/modules` reports it. Each account has its
+own `account_params_version`, which moves with every write to that account's
+layers or assignment, including the default copy at registration;
+`GET /dashboard/accounts/{account_id}/modules` reports it. A write to one
+account therefore neither waits for writes to other accounts nor makes any
+replica reload its instances. The params history gives each entry an `id`, in
+write order, and the `version` it committed as; page it with `before=<id>`.
+`GET /dashboard/info` reports the
+catalog hash this replica loaded as `backend.module_catalog_hash`.
+
+| Endpoint | Permission | Body |
+|---|---|---|
+| `GET /dashboard/modules` | `dashboard:read` | |
+| `GET /dashboard/modules/{module_id}/params/history?before=<id>&limit=<n>` | `dashboard:read` | |
+| `GET /dashboard/accounts/{account_id}/modules` | `dashboard:read` | |
+| `PUT /dashboard/modules/{module_id}/params` | `policies:write_global` | `{"params": {...}, "reason": "...", "expected_version": n}` (`expected_version` optional) |
+| `PUT /dashboard/accounts/{account_id}/modules/{module_id}/params` | `policies:write` | `{"params": {...}, "reason": "...", "expected_version": n}` (`expected_version` optional) |
+| `DELETE /dashboard/accounts/{account_id}/modules/{module_id}/params` | `policies:write` | `{"reason": "...", "expected_version": n}` (`expected_version` optional) |
+| `PUT /dashboard/accounts/{account_id}/modules` | `policies:write` | `{"modules": [{"module_id": "...", "params": {...}}], "reason": "...", "expected_version": n}` (`expected_version` optional) |
+| `POST /dashboard/modules/{module_id}/enable` | `policies:write_global` | `{"reason": "..."}` |
+| `POST /dashboard/modules/{module_id}/disable` | `policies:write_global` or `modules:disable` | `{"reason": "..."}` |
+
+The history lists the stored changes newest first, including enable and
+disable (`{"enabled": ...}` entries). Writes to different accounts commit
+independently, so a page read while they land can miss an entry that is still
+committing: it is stored, and paging again from the newest page shows it.
+
+On a `scope = all` instance the per-account params are a layer evaluated
+after the global params, and both must allow, so a layer only adds
+restrictions. A `scope = default` instance is copied into an account's
+assignment when it first registers and is then replaced or removed with the
+account's other assignments; a `scope = assigned` one applies only where it
+is assigned. Disabling an instance the catalog does not mark
+`operator_can_disable` returns `409 GUARDIAN_MODULE_NOT_DISABLEABLE`, and
+writing the global params of one that sets `operator_can_set_params = false`
+returns `400 invalid_input` (the listing shows `operator_can_set_params`).
+
+The four params writes (global params, account layer set or removed, assignment)
+accept an optional `expected_version`: the catalog-wide `params_version` from
+`GET /dashboard/modules` for a global write (any instance's global write or
+enable/disable moves it, so re-read the catalog after a 409), the account's `account_params_version` for the others. Set, a
+write made after another change to the same rows is refused with
+`409 GUARDIAN_MODULE_PARAMS_STALE` and nothing is written; read the params
+again and reapply your change. Unset, a global write replaces whatever is there,
+so two operators editing from the same read can drop each other's change. An
+account write (layer or assignment) is always checked against the rows it read:
+without `expected_version`, one that loses a race with another write to the same
+account is also refused with `409 GUARDIAN_MODULE_PARAMS_STALE`, so two writes
+can never together exceed the account's evaluation budget. Retry it.
+
+A refused write returns `400 invalid_input` with the reason in `meta.detail`
+(the module and the rule it broke; the `message` stays generic, as for every
+error), and a body that names a JSON key twice in one object is refused the
+same way rather than keeping the last value. Writes are refused when the
+`reason` is longer than
+512 characters, when the params exceed
+`GUARDIAN_MODULE_PARAMS_MAX_BYTES`, when a layer is written for a module the
+account still has in its assignment (left from before a catalog change made it
+`scope = all`; remove it from the assignment first), or when they would take the account's modules
+over the evaluation budget at a hook where they are not already that far over
+(each `all` instance, again for its layer, plus each assigned one). A write that
+keeps or lowers the cost always passes, so an account a deploy pushed over the
+budget can be brought back under it. Params a module cannot validate because it
+does not answer are refused with `503 GUARDIAN_MODULE_UNAVAILABLE`; an assignment
+entry sent exactly as stored is not validated again, so an account keeping a down
+module can still have its other entries changed. `GET /dashboard/modules` reports each instance's
+`circuit` on the answering replica, `params_drift` against the params seeded
+from the catalog file, and under `undeclared` the stored instances the catalog
+no longer declares. An account's entries naming such an instance are marked
+`orphaned` and skipped, and so are entries a `scope` change left behind: a
+layer on an instance that is no longer `all`, or an assignment entry on one
+that now is. Delete such a layer, or write the account's assignment again
+(which drops entries on `all` instances). The history is newest first, at most 100 entries per
+page by default (1,000 at most), and `before` pages backwards by entry `id` (not `version`, which is counted per instance or per account).
 
 ## Account pausing
 
@@ -342,6 +471,14 @@ and gRPC `FailedPrecondition`
 ([`error.rs:97-101`](../crates/server/src/error.rs#L97)). Read endpoints
 and `ConfigureAccount` remain available so an account can be
 reconfigured while paused.
+
+A pause also stops a `PushDelta` that passed its status check before the
+pause and was still applying its delta: on Postgres in candidate mode the
+candidate write re-reads `paused_at` / `released_at` under the account row
+lock the pause takes, so once the pause call returns no further ack is
+issued for the account. In optimistic mode, and on the filesystem
+backend, the status is re-read right before the write but not under a
+shared lock, which narrows that window without closing it.
 
 | Route | Permission | Body |
 |---|---|---|

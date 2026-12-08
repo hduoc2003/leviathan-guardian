@@ -57,6 +57,18 @@ pub struct AccountListCursor {
     pub last_account_id: String,
 }
 
+/// What advancing a delegated signer's replay floor found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionFloorOutcome {
+    Advanced,
+    /// Not above the floor: a replay or a lost race.
+    Replay,
+    /// Outside the timestamp window by the store's clock at the update.
+    OutsideWindow,
+    /// At or below the fence: the floor may have been purged.
+    Stale,
+}
+
 /// Metadata store trait for managing account metadata
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
@@ -87,8 +99,35 @@ pub trait MetadataStore: Send + Sync {
     /// insert, where no concurrent owner can exist yet.
     async fn set(&self, metadata: AccountMetadata) -> Result<(), String>;
 
+    /// Insert metadata for an account only if none exists yet, atomically,
+    /// and report whether this call created it. First-time configuration
+    /// claims the account with this before consuming the request's replay
+    /// timestamp (whose row references the metadata row) and before writing
+    /// any state, so of two concurrent first configurations exactly one
+    /// creates the account and the other is judged as a reconfiguration,
+    /// replay check first. A plain `set` cannot serve here: both callers
+    /// would see themselves as the creator.
+    async fn create(&self, metadata: AccountMetadata) -> Result<bool, String>;
+
     /// List all account IDs
     async fn list(&self) -> Result<Vec<String>, String>;
+
+    /// Number of accounts, without listing them.
+    async fn count(&self) -> Result<u64, String>;
+
+    /// Account metadata for authorizing a read route. The store may serve a
+    /// copy it holds, but only after confirming against the authoritative
+    /// row that the copy is current. Write paths must use [`Self::get`].
+    async fn get_for_read(&self, account_id: &str) -> Result<Option<AccountMetadata>, String>;
+
+    /// [`Self::get_for_read`] when the caller has just read the account's
+    /// current metadata version `auth_version` from the authoritative store:
+    /// a cached copy at that version is served without another query.
+    async fn get_for_read_at(
+        &self,
+        account_id: &str,
+        auth_version: i64,
+    ) -> Result<Option<AccountMetadata>, String>;
 
     /// Paginated list of account metadata sorted newest-first by
     /// `(updated_at DESC, account_id ASC)`. Returns up to `limit`
@@ -197,8 +236,11 @@ pub trait MetadataStore: Send + Sync {
     /// selects accounts by this flag while the submission gate scans delta
     /// rows, a wrongly-cleared flag makes the account invisible to the worker
     /// *and* keeps new submissions rejected: a permanent wedge. Backends that
-    /// can check the delta table in the same statement MUST override this with
-    /// an atomic conditional write. This default (a plain clear) is only
+    /// can check the delta table MUST override this with a conditional write
+    /// that first takes the lock every candidate submission holds until it
+    /// commits; a single conditional statement is not enough under READ
+    /// COMMITTED, where it can wait on that lock and still judge the delta
+    /// table from its pre-wait snapshot. This default (a plain clear) is only
     /// acceptable for single-process backends, where the residual in-process
     /// window is the pre-existing one.
     async fn clear_pending_candidate_if_none(
@@ -235,8 +277,9 @@ pub trait MetadataStore: Send + Sync {
     /// than the stored value (a missing record accepts any timestamp and creates
     /// one). Returns `Ok(true)` when recorded, `Ok(false)` when not greater — the
     /// replay signal, which must never surface as `Err`; `Err` is reserved for
-    /// storage failure. Replay state is owned exclusively by this method: no other
-    /// store operation may read or write it, and it must not affect `updated_at`.
+    /// storage failure. Replay state is owned by this method and
+    /// [`Self::purge_session_floors`]: no other store operation may read or
+    /// write it, and it must not affect `updated_at`.
     ///
     /// Scope is per `(account_id, signer_commitment)` (issue #367): independent
     /// authorized cosigners never contend on one timestamp, while a replay of a
@@ -250,6 +293,37 @@ pub trait MetadataStore: Send + Sync {
         signer_commitment: &str,
         new_timestamp: i64,
     ) -> Result<bool, String>;
+
+    /// Advance the replay floor `floor_key` of a delegated signer (a
+    /// `session-` key) to `timestamp`, like
+    /// [`Self::update_last_auth_timestamp_cas`], after two more checks: the
+    /// timestamp must still be within `skew_ms` of the store's clock at this
+    /// point (the database clock on Postgres, `clock` read under the store's
+    /// lock elsewhere), and above
+    /// the fence [`Self::purge_session_floors`] raises before deleting. A
+    /// handler that stalled past its window, or past the purge of its floor,
+    /// is refused instead of being admitted again.
+    async fn advance_session_floor(
+        &self,
+        account_id: &str,
+        floor_key: &str,
+        timestamp: i64,
+        skew_ms: i64,
+        clock: &dyn crate::builder::clock::Clock,
+    ) -> Result<SessionFloorOutcome, String>;
+
+    /// Delete delegated-signer replay floors (issue #219) last advanced more
+    /// than `max_age_ms` ago, after raising the session floor fence to just
+    /// below that cutoff. The cutoff is taken from the store's clock (the
+    /// database clock on Postgres, `clock` elsewhere), so a replica whose
+    /// clock runs ahead cannot fence the others. Every session key gets its
+    /// own floor per account it touches, and an ended session can no longer
+    /// authenticate, so its floors can go. Returns how many were deleted.
+    async fn purge_session_floors(
+        &self,
+        max_age_ms: i64,
+        clock: &dyn crate::builder::clock::Clock,
+    ) -> Result<u64, String>;
 
     /// Find every account whose Miden cosigner-commitment authorization set
     /// contains the given commitment. Used by the `/state/lookup` endpoint.
@@ -330,6 +404,34 @@ pub trait MetadataStore: Send + Sync {
     /// Number of accounts [`Self::list_release_sweep_ids`] would walk
     /// (same filter), for pacing one release-sweep rotation.
     async fn count_release_sweep_accounts(&self) -> Result<usize, String>;
+
+    /// Which of `ids` (account ids a committed block updated) this server
+    /// guards: unreleased Miden accounts, split into those the release
+    /// sweep can act on (the filter of [`Self::list_release_sweep_ids`])
+    /// and those with a candidate in flight, which belong to the push path
+    /// for now. Ids this server does not know, released accounts and EVM
+    /// rows are in neither list. Block watch (issue #585) calls this once
+    /// per block; implementations bound the size of each statement.
+    async fn filter_release_sweep_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<ReleaseSweepMembership, String>;
+}
+
+/// Ids per statement of [`MetadataStore::filter_release_sweep_ids`] and
+/// [`crate::storage::StorageBackend::pull_state_commitments_batch`]: a
+/// block can update thousands of accounts, and one bounded statement per
+/// chunk keeps the parameter list and the plan predictable.
+pub const MEMBERSHIP_CHUNK: usize = 1_000;
+
+/// Outcome of [`MetadataStore::filter_release_sweep_ids`], each list in the
+/// order of the ids asked about.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseSweepMembership {
+    /// Unreleased Miden accounts with no candidate in flight.
+    pub sweepable: Vec<String>,
+    /// Unreleased Miden accounts with a candidate in flight.
+    pub pending_candidate: Vec<String>,
 }
 
 /// Outcome of [`MetadataStore::clear_released_if_state`].

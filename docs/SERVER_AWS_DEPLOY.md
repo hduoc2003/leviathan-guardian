@@ -4,7 +4,7 @@ This guide covers the current AWS deployment for Guardian. The AWS stack now use
 
 The deployment surface supports two stage profiles:
 - `DEPLOY_STAGE=dev` keeps the current low-cost, fixed-capacity behavior
-- `DEPLOY_STAGE=prod` enables ECS autoscaling, RDS storage autoscaling, RDS Proxy, larger default RDS sizing, RDS deletion protection with a final snapshot on destroy, and benchmark-oriented runtime defaults
+- `DEPLOY_STAGE=prod` enables ECS autoscaling, RDS storage autoscaling, RDS Proxy, larger default RDS sizing, 2 vCPU / 4 GiB server tasks, RDS deletion protection with a final snapshot on destroy, and benchmark-oriented runtime defaults
 
 ## Published Docker images
 
@@ -257,7 +257,7 @@ aws_region = "us-east-1"
 # guardian_evm_rpc_urls = "1=https://ethereum-rpc.publicnode.com,11155111=https://ethereum-sepolia-rpc.publicnode.com"
 # guardian_evm_entrypoint_address = "0x433709009b8330fda32311df1c2afa402ed8d009"
 # guardian_cors_allowed_origins = "https://accounts.openzeppelin.com"
-# guardian_allowed_account_schemes = "ecdsa"   # new accounts only; existing Falcon accounts keep working
+# guardian_allowed_account_schemes = "ecdsa"   # new accounts and added schemes; existing Falcon accounts keep working
 
 # Optional: stage/runtime capacity overrides
 # deployment_stage = "prod"
@@ -287,6 +287,7 @@ aws_region = "us-east-1"
 # alarm_slack_channel_id = "C0123456789"   # e.g. #guardian-alerts-devnet
 # alarm_error_rate_threshold_percent = 5
 # alarm_latency_threshold_seconds = 1
+# alarm_p99_latency_threshold_seconds = 2
 # alarm_cpu_threshold_percent = 85
 # alarm_memory_threshold_percent = 90
 # cloudwatch_log_alarms_enabled = true # ERROR log metric filter + log-errors alarm, WARN filter with the dashboard (needs guardian_log_format = "json")
@@ -299,6 +300,67 @@ aws_region = "us-east-1"
 # cloudflare_zone_id = "..."
 # cloudflare_api_token = "..."
 ```
+
+## Policy modules
+
+Policy modules ([guide](./guides/policy-modules/README.md)) are off unless the
+server is given a catalog. The catalog is a file the server reads once at
+startup, and the published image carries none, so on this stack it travels in
+the image:
+
+1. Build an image from the published one that copies your catalog in, push it
+   to the stack's ECR repository and deploy it as the server image. Policy
+   modules need `0.20.0` or later. Copy any file the catalog names relative to
+   itself, such as a `tls.ca_file`, next to it:
+
+   ```dockerfile
+   FROM ghcr.io/openzeppelin/guardian:<version>
+   COPY modules.toml /etc/guardian/modules.toml
+   COPY module-ca.pem /etc/guardian/module-ca.pem
+   ```
+
+2. Point the server at it and name the secrets the catalog references:
+
+   ```hcl
+   guardian_modules_config      = "/etc/guardian/modules.toml"
+   guardian_module_secret_names = ["guardian/modules/screening-token"]
+   ```
+
+`guardian_modules_config` sets `GUARDIAN_MODULES_CONFIG`.
+`guardian_module_secret_names` grants the task runtime role
+`secretsmanager:GetSecretValue` on exactly those secrets, and `kms:Decrypt` on
+the customer-managed KMS key of any secret encrypted with one (the key's policy
+must also allow the role, unless it delegates to IAM), and sets
+`GUARDIAN_MODULE_SECRET_PROVIDER=aws`. Terraform looks each listed secret up
+to find its key, so create a secret before listing it, and remove it from the
+list before deleting it: a listed secret that does not exist fails every plan.
+The deploying identity needs `secretsmanager:DescribeSecret` on the secrets and
+`kms:DescribeKey` on their keys. After moving a secret to another key, apply
+before the tasks restart. An enabled instance whose secret cannot be read stops
+startup ([`runbooks/secrets.md`](./runbooks/secrets.md#policy-module-secrets)).
+
+The catalog is deploy configuration. A change to it is a new image and a new
+task definition, which is the review bar wanted for adding, removing or
+reconfiguring an instance; params, enabled flags and account assignments
+change at run time through the [operator API](./DASHBOARD.md#policy-modules)
+and live in the database. A remote module must be reachable from the task's
+subnets; the stack does not deploy modules.
+
+A catalog that is set but empty, or declares no module, stops startup. To run
+without modules again, clear `guardian_modules_config` and
+`guardian_module_secret_names` together (Terraform refuses secret names without
+a catalog). On a prod stack whose database holds module state, also set
+`guardian_modules_disabled = true`: without it the server refuses to start, so a
+lost catalog setting cannot run every account without its policies.
+
+**Releases keep the catalog only if you rebuild its image.** The image built in
+step 1 is the only one that carries the catalog. For each release, rebuild it
+`FROM` the new version, push it to the stack's ECR repository as `latest`, and
+deploy it with `./scripts/aws-deploy.sh deploy --skip-build`, which uses that
+image. The **AWS Deploy** workflow deploys the published image and
+`aws-deploy.sh deploy` without `--skip-build` builds the repository image:
+neither has the catalog, so with `guardian_modules_config` set their new tasks
+stop at startup and the service keeps running the old ones.
 
 ## Database TLS verification
 
@@ -415,7 +477,11 @@ become the only trusted ones.
 The deploy script resolves the ECR `latest` tag to an immutable digest before calling Terraform, so image pushes always produce a real ECS task-definition revision instead of relying on tag reuse.
 It also keeps separate local Terraform state files per `STACK_NAME` and `DEPLOY_STAGE`, using `infra/terraform.<stack>.<stage>.tfstate` by default.
 
-AWS deployments must include the `postgres` server feature. The script defaults `GUARDIAN_SERVER_FEATURES` to `postgres`; set `GUARDIAN_SERVER_FEATURES=postgres,evm` only when deploying the optional EVM API surface.
+AWS deployments must include the `postgres` server feature. The script defaults `GUARDIAN_SERVER_FEATURES` to `postgres`; add `evm` only when deploying the optional EVM API surface. Guardian execution is always built in and stays off until `GUARDIAN_TX_PROVER_URL` is set. To turn it on, pass `GUARDIAN_TX_PROVER_URL` to the script (or `guardian_tx_prover_url` to Terraform): the stack stores it in a `<stack-name>/server/tx-prover-url` Secrets Manager secret, because a private prover's hostname can be sensitive, grants the ECS task execution role read access, and injects it as a container secret. The URL must be `http` or `https` with a host and no userinfo (`user:pass@`), query or fragment, or the server refuses to start: the prover client sends no credentials, so restrict a private prover at the network level (security group, private subnet or VPC endpoint). Point at an existing secret with `GUARDIAN_TX_PROVER_URL_SECRET_ARN` instead; when that secret is encrypted with a customer-managed KMS key, Terraform also grants the task execution role `kms:Decrypt` on the key. Changing `GUARDIAN_TX_PROVER_URL` writes a new version of the managed secret, and the task definition references that version, so the deploy (also `deploy --skip-build`) registers a new task definition revision and rolls the tasks onto the new URL. A secret passed by ARN is read at its `AWSCURRENT` version when a task starts: after rotating its value, run `aws ecs update-service --cluster <cluster> --service <service> --force-new-deployment`, because the task definition does not change. `GUARDIAN_PROVING_ENABLED=false` is the kill switch. The lease, reconcile interval, prover timeout and expiration horizon take `TF_VAR_guardian_*` overrides (see `infra/README.md`). The prover receives the full transaction inputs, so it must be one you trust; see [`CONFIGURATION.md`](./CONFIGURATION.md#runtime--guardian-execution).
+
+The script passes `guardian_tx_prover_url` to Terraform only when `GUARDIAN_TX_PROVER_URL` is set in that run, and `guardian_tx_prover_url_secret_arn` only when `GUARDIAN_TX_PROVER_URL_SECRET_ARN` is set, so a value kept in `infra/terraform.tfvars` is not overridden with an empty one. A later `deploy` without it falls back to the variable's empty default, which would delete the managed `<stack-name>/server/tx-prover-url` secret and start the new task definition with execution off. The plan refuses that: while the managed secret exists, a deploy with no prover fails with a message naming `GUARDIAN_TX_PROVER_URL`, unless `guardian_execution_enabled = false` says turning execution off is intended. Set `guardian_execution_enabled = true` (in `infra/terraform.tfvars`, or `TF_VAR_guardian_execution_enabled=true`) to make a missing prover fail every plan, including the first. Keep `guardian_tx_prover_url` in `infra/terraform.tfvars`, or create the secret yourself and pass `GUARDIAN_TX_PROVER_URL_SECRET_ARN`, so every deploy carries it. The managed secret has a 7-day recovery window: a deleted one is restored with `aws secretsmanager restore-secret --secret-id <stack-name>/server/tx-prover-url` and then `terraform import 'aws_secretsmanager_secret.tx_prover_url[0]' <arn>`, and re-creating it by name within those 7 days fails until it is restored or the window passes. The plan reads the secret with `secretsmanager:ListSecrets`, so the identity running Terraform needs it.
+
+**Enable execution in two deploys.** A replica from a release without Guardian execution still runs canonicalization during a rolling update: it promotes a Guardian-executed candidate without releasing the execution reservation, and it skips the gate that keeps a candidate under a live execution from being discarded. Either can leave the account reserved with no way for the reconciler to release it, so no further execution can start on it. First roll this release out with `GUARDIAN_TX_PROVER_URL` unset and wait until the ECS service has finished the deployment and no task of the previous task definition is running (`aws ecs describe-services` lists a single `PRIMARY` deployment with `rolloutState` `COMPLETED`). Then set the prover URL in a second deploy. Proposals stored by old replicas during the overlap have `request_bytes = 0` (the migration's column default) whatever request they carry, so they do not count toward `GUARDIAN_MAX_ACCOUNT_REQUEST_BYTES`. See [`MIDEN_COMPATIBILITY.md`](./MIDEN_COMPATIBILITY.md#upgrading-and-rolling-back).
 
 ### Reviewable Build, Plan, Apply
 
@@ -610,7 +676,8 @@ exposes no knobs for a routable bind address.
   possible follow-up.
 - Terraform creates a CloudWatch **dashboard** named `<stack>-server` (request
   volume, error rate, latency, proposal/delta lifecycle, canonicalization
-  health, storage and DB-pool health, Miden RPC, ECS CPU/memory/tasks) and
+  health, storage and DB-pool health, Miden RPC, ECS CPU/memory/tasks, Guardian
+  execution) and
   these **alarms**:
 
 | Alarm | Fires when |
@@ -618,7 +685,13 @@ exposes no knobs for a routable bind address.
 | `<stack>-http-5xx-rate` | HTTP 5xx responses (500/501/502/503/504) exceed `alarm_error_rate_threshold_percent` (default 5%) of requests for 15 min. ALB health checks count as successful requests and dilute the rate on low-traffic multi-task fleets — treat as a sustained-fault signal |
 | `<stack>-grpc-error-rate` | gRPC server-fault responses (`internal`, `unavailable`, `unknown`, `data_loss`, `deadline_exceeded`) exceed the same threshold for 15 min; the same health-check dilution applies |
 | `<stack>-http-latency` | Average HTTP latency exceeds `alarm_latency_threshold_seconds` (default 1s) for 15 min. Fleet average across all routes — continuous ALB health-check probes dilute it on low-traffic stacks, so treat it as a sustained-degradation signal |
+| `<stack>-alb-p99-latency` | ALB p99 `TargetResponseTime` exceeds `alarm_p99_latency_threshold_seconds` (default 2s) for 15 min. Health checks are excluded, so it catches slow tails that the fleet average hides |
 | `<stack>-canonicalization-failures` | Canonicalization passes (full, fast, or reconcile) report `error` or `partial` (some accounts failed) outcomes for 10 min |
+| `<stack>-execution-failures` | More than `alarm_execution_failures_threshold` (default 1) executions in a 5-minute period fail with an operator-side code (`GUARDIAN_EXECUTION_PROVING_FAILED`, `NODE_UNAVAILABLE`, `CHAIN_INCONSISTENT`, `SEALING_FAILED`, `ACKNOWLEDGEMENT_FAILED`): check the prover, the Miden node and the acknowledgement signer. Failures caused by the proposal or its signers are not counted |
+| `<stack>-execution-observation-outage` | Guardian could not observe the chain for a submitted execution for more than `alarm_execution_observation_outage_threshold_seconds` (default 300 s); the account stays reserved meanwhile |
+| `<stack>-execution-reservation-age` | The oldest active execution reservation is older than `alarm_execution_reservation_age_threshold_seconds` (default 1800 s, above 256 blocks plus the lease); the account cannot start another execution until it is released. Raise it with the lease or the expiration horizon |
+| `<stack>-module-circuit-open` | Only with `guardian_modules_config` set. A policy module's circuit has been open for 10 minutes: its accounts follow `on_error` (fail-closed instances refuse, fail-open ones skip the module). See the [policy modules runbook](./runbooks/policy-modules.md) |
+| `<stack>-module-fail-open` | Only with `guardian_modules_config` set. More than `alarm_module_fail_open_threshold` (default 0) module evaluations in 5 minutes were skipped because a fail-open instance (`on_error = allow`) failed. It counts skipped judgements, dry-run checks included, not approved requests: a later module may still have denied the request |
 | `<stack>-metrics-missing` | Application metrics stop arriving — the constant `guardian_build_info` heartbeat disappears (metrics endpoint down, sidecar dead, or scrape failing) |
 | `<stack>-metrics-refresh-failures` | Slow-aggregate refresher attempts are failing; delta/proposal/account gauges are stale |
 | `<stack>-metrics-refresh-stale` | The refresh timestamp stopped advancing for ≥ 10 min (hung or dead refresher — catches what the failures counter cannot) |
@@ -775,15 +848,17 @@ the ARNs you pass in `alarm_actions`.
   large enough, through the rate alarms). It overlaps with the rate alarms on
   purpose: on a low-traffic stack a few failures never move a percentage that
   ALB health checks dominate, but every one is an ERROR line.
-- What counts as `ERROR`: the centralized HTTP 5xx / gRPC-internal log line,
-  background-job and canonicalization failures, **and** some client-caused
-  rejections the server logs at `ERROR` before mapping them to 4xx (rejected
-  signatures or unauthorized cosigner keys in `metadata/auth`, invalid
-  credentials in `configure_account`). A persistently misconfigured client
-  retrying every minute therefore trips the alarm at the default threshold;
-  if that is expected on a stack, raise `alarm_log_error_threshold` so a
-  known trickle is tolerated while a burst still pages. Tightening the
-  server's log levels is the longer-term fix.
+- What counts as `ERROR`: the centralized HTTP 5xx / gRPC-internal log line
+  and background-job and canonicalization failures. Client-caused rejections
+  (rejected signatures, unauthorized cosigner keys, malformed account IDs,
+  invalid credentials, previous-commitment mismatches) log at `WARN`. One
+  exception remains: `configure_account` reports a failed credential check
+  against `initial_state` as `network_error` (5xx), so that rejection still
+  emits the centralized `ERROR` line. A misconfigured client retrying
+  `configure_account` every minute therefore trips the alarm at the default
+  threshold; if that is expected on a stack, raise
+  `alarm_log_error_threshold` so a known trickle is tolerated while a burst
+  still pages.
 - `WARN` is dashboard-only (the *Server log lines by level* widget) and its
   filter is created only alongside the dashboard, since nothing else reads
   it. No alarm: the server logs `WARN` for client-caused and self-healing
@@ -950,9 +1025,10 @@ aws ecr delete-repository --repository-name guardian-server --force --region us-
 | `operator_public_keys_secret_name` | Terraform-managed operator public keys secret name, when created |
 | `guardian_evm_allowed_chain_ids_secret_arn` | Secrets Manager ARN used for EVM allowed chain IDs |
 | `guardian_evm_rpc_urls_secret_arn` | Secrets Manager ARN used for EVM RPC URLs |
+| `guardian_tx_prover_url_secret_arn` | Secrets Manager ARN the server reads its prover URL from; empty when execution is not configured |
 | `guardian_evm_entrypoint_address` | Shared EVM EntryPoint address configured for the server |
 | `guardian_cors_allowed_origins` | Explicit CORS origins configured for the server |
-| `guardian_allowed_account_schemes` | Signature schemes new accounts may register with (`GUARDIAN_ALLOWED_ACCOUNT_SCHEMES`); empty keeps every scheme |
+| `guardian_allowed_account_schemes` | Signature schemes new accounts may register with, and a reconfiguration may add (`GUARDIAN_ALLOWED_ACCOUNT_SCHEMES`); empty keeps every scheme |
 | `ack_falcon_secret_name` | Secrets Manager name for the Falcon ack key |
 | `ack_ecdsa_secret_name` | Secrets Manager name for the ECDSA ack key |
 | `dashboard_cursor_secret_name` | Secrets Manager name for the shared dashboard cursor key |
@@ -985,9 +1061,134 @@ aws ecr delete-repository --repository-name guardian-server --force --region us-
 - higher ECS desired count
 - ECS service autoscaling
 - larger default RDS instance class and base storage
+- 2 vCPU / 4 GiB server tasks (`server_cpu = 2048`, `server_memory = 4096`; 512 / 1024 in dev)
+  (raised from 512 / 1024 for session-read load, see [Sizing for session reads](#sizing-for-session-reads)). An existing prod stack that never set `server_cpu` rolls its tasks to the new size on the next apply, about four times the Fargate cost per task; set `server_cpu = 512` and `server_memory = 1024` to keep the previous size. Set the two together: `server_memory` defaults to twice `server_cpu`, and a plan stops with an error when the pair is not a Fargate size (for example a stack that set only `server_memory = 2048` now needs `server_cpu = 512` as well, or to drop the override).
 - RDS storage autoscaling
 - RDS Proxy between ECS and RDS
 - higher Guardian runtime rate-limit and DB-pool defaults for benchmark traffic
+
+#### Canonicalization leader size
+
+Canonicalization runs on one replica at a time (the lease holder), and its
+state rebuilds share the task's reconstruction slots (half its vCPU) with
+`push_delta`. With the default `GUARDIAN_CANONICALIZATION_REBUILD_ADMISSION=auto`
+the worker uses every slot but one, so draining `N` concurrent candidates
+takes about `N x rebuild time / (vCPU / 2 - 1)` (at least one slot), before
+Miden RPC and block inclusion. On 2 and 4 vCPU tasks that is one rebuild at a
+time. For 100 concurrent candidates within the 30 s target:
+
+| Rebuild time | 2 or 4 vCPU | 8 vCPU | 16 vCPU |
+|---:|---:|---:|---:|
+| 50 ms | 5 s | 1.7 s | 0.7 s |
+| 300 ms | 30 s | 10 s | 4.3 s |
+| 1 s | 100 s | 33 s | 14 s |
+
+Set `server_cpu` accordingly (Fargate CPU units: 4096 = 4 vCPU, 8192 = 8,
+16384 = 16). Every replica gets the same size, since any of them may hold the
+lease. Measured scheduling:
+[`benchmarks/prod-server/results/2026-10-30-rebuild-admission-local.md`](../benchmarks/prod-server/results/2026-10-30-rebuild-admission-local.md).
+
+#### Sizing for session reads
+
+Most traffic from session-v2 clients is the canonical nonce poll: a client
+polls each account's nonce (one poll every 2 s per active user in the
+benchmark profiles) and fetches full state only when it changes. Measured
+on AWS with the window-only nonce poll (`benchmarks/prod-server/results/2026-11-04-devnet-317-bench.md`,
+"Window-only nonce poll on AWS"), each 1,000 nonce polls/s
+cost about:
+
+- **0.2 vCPU of database** on Graviton3 (`db.m7g`), one call per poll;
+- **0.5 vCPU of Guardian server**, mostly session signature verification and
+  request handling. One 2 vCPU task saturates at about 3,000 to 3,500
+  polls/s.
+
+Latency stays low while database CPU is under about 80% (7,500 polls/s on
+`db.m7g.large`: 78% CPU, every load-generator worker's p95 under 150 ms)
+and turns into seconds of queueing at saturation (about 10,000/s on the
+same class: 99.5% CPU, p95 about 2 s). Plan for peak database CPU at or
+below about 70%, and server tasks at the 65% autoscaling target. These are
+7-minute runs and the latencies are per-worker figures, not fleet
+percentiles, so treat the table as preliminary sizing.
+
+| Active users polling (every 2 s) | Nonce polls/s | Database | Server tasks (2 vCPU each) |
+|---:|---:|---|---|
+| up to 8,000 | up to 4,000 | `db.m7g.large` | 2 to 3 |
+| up to 14,000 | up to 7,000 | `db.m7g.large` (tight) or `db.m7g.xlarge` | 4 to 5 |
+| 20,000 (issue #317 target) | 10,000 | `db.m7g.xlarge` (51% CPU measured) | 6 to 8 (not yet qualified) |
+
+The last row is not yet qualified for latency: at 10,000 polls/s on
+`db.m7g.xlarge` the database had headroom, but with 4 tasks one ran at 96 to
+98% CPU while the average was 61%, and the write tail reached several
+seconds. 6 to 8 tasks allows for that uneven spread; a perfectly even spread
+would fit in about 4.
+
+Set `rds_instance_class` and `server_desired_count` /
+`server_autoscaling_max_capacity` to match; the prod profile already runs
+2 vCPU / 4 GiB tasks (`server_cpu = 2048`, `server_memory = 4096`). Its
+default database class, `db.r6g.large` (Graviton2, memory-optimized), was not
+measured, and memory is not the constraint here, so prefer the
+general-purpose Graviton3 class. The measurements connected the servers to
+the database directly. Pool sizes of 32 per pool per task fit comfortably:
+4 tasks held 241 connections. Rate limits were off in the
+benchmark; size `guardian_rate_per_min` for the number of users behind each
+client IP before relying on these numbers.
+
+Not covered by these figures: canonicalization and proving (the benchmark ran
+with canonicalization off; size the leader with the table above), full
+`get_state` on every poll instead of the nonce poll, and more than about
+15,000 accounts. Writes at the benchmark mix (one push per writer every
+10 s) added little load.
+
+##### Recommended production settings
+
+The prod profile runs two 2 vCPU / 4 GiB tasks (`server_cpu = 2048`,
+`server_memory = 4096`) with autoscaling to 6, and `db.r6g.large`. Two tasks
+serve about 8,000 active users polling every 2 s at the 65% autoscaling
+target. For a production deployment that serves session users:
+
+1. **Set the autoscaling maximum** (`server_autoscaling_max_capacity`) from
+   the table above for the expected peak, keeping at least 2 tasks.
+2. **Choose the database class from the expected peak of active users**, not
+   from the largest target, since each size up doubles its cost:
+   - up to about 10,000 users (5,000 polls/s): `db.m7g.large` (measured at
+     53% CPU); prefer it over the default `db.r6g.large` (memory-optimized,
+     Graviton2, not measured), at about the same price;
+   - about 10,000 to 14,000 users (up to 7,000 polls/s): `db.m7g.large` runs
+     at roughly 60 to 80% CPU (78% measured at 7,500 polls/s); move to
+     `db.m7g.xlarge` for headroom as the peak approaches 14,000;
+   - more than about 14,000, up to 20,000 users: `db.m7g.xlarge` (51% CPU
+     measured at 10,000 polls/s; `db.m7g.large` saturates).
+
+   Watch `CPUUtilization` and Performance Insights after the change and size
+   up before peak database CPU passes about 70%.
+3. **Check connections against `max_connections`.** Each task opens up to two
+   pools of `GUARDIAN_DB_POOL_MAX_SIZE` (32 in prod), so 6 tasks can hold about
+   400 connections. The RDS default `max_connections` scales with instance
+   memory (roughly 900 on an 8 GiB class, roughly 1,700 on 16 GiB), which
+   leaves room; recheck it before raising the pool size or the task count.
+4. **Size the rate limit for shared IPs.** `guardian_rate_per_min` is per
+   client IP across HTTP and gRPC; one polling user makes about 30 nonce
+   polls a minute per account, so many users behind one NAT need a
+   correspondingly larger budget.
+
+For example, a deployment expecting up to about 20,000 active users:
+
+```bash
+export TF_VAR_rds_instance_class=db.m7g.xlarge
+export TF_VAR_server_desired_count=4
+export TF_VAR_server_autoscaling_max_capacity=8
+./scripts/aws-deploy.sh plan
+```
+
+Changing `rds_instance_class` interrupts the database either way: a
+single-AZ instance restarts (several minutes of downtime), and a Multi-AZ
+instance fails over to the resized standby (typically one to two minutes
+while connections are re-established). `infra/rds.tf` sets
+`apply_immediately = true`, so the change happens during the apply; run it in
+a maintenance window.
+A development stack with occasional traffic can keep a burstable class
+(`db.t4g`), which runs at full speed only while it has CPU credits; do not
+benchmark against one.
 
 #### Horizontal scaling (multiple replicas)
 
@@ -1016,6 +1217,28 @@ HTTPS is enabled when `acm_certificate_arn` is set. DNS can be managed through C
 When HTTPS is enabled, the ALB routes standard HTTPS requests to the server HTTP port `3000` and gRPC requests for `/guardian.Guardian/*` to the server gRPC port `50051`. The public gRPC endpoint uses the same hostname on port `443`.
 
 On Apple Silicon hosts, `CPU_ARCHITECTURE=X86_64` builds are slower because Docker builds `linux/amd64` images under emulation. Switching to `ARM64` avoids that local emulation cost, but it also changes the ECS task runtime architecture.
+
+## Cutting Over To Session-v2 (0.19.0)
+
+Guardian 0.19.0 accepts session requests only in the version 2 format, and earlier releases accept only version 1 (see [`MIDEN_COMPATIBILITY.md`](./MIDEN_COMPATIBILITY.md#operation-bound-session-requests-0190)). A replica of each version behind one endpoint refuses the other's session requests, so keep the time both run together short. Wallet-signed requests work on both throughout.
+
+The stack deploys with ECS rolling updates (`deployment_minimum_healthy_percent = 100`, ceiling `server_deployment_maximum_percent`), not a blue/green controller, so old and new tasks overlap until the old ones drain. To cut over:
+
+1. Ship the 0.19 SDKs in your apps first, or accept that apps on older SDKs lose session requests (`unsupported_auth_version`) from the moment the first new task serves traffic until they upgrade. Neither SDK falls back to the other format.
+2. Deploy as usual:
+   ```bash
+   ./scripts/aws-deploy.sh deploy
+   ```
+   The embedded migrations run on the first new task and are additive; old tasks keep working against them during the overlap.
+3. Wait for the rollout to finish: `aws ecs describe-services` lists a single `PRIMARY` deployment with `rolloutState` `COMPLETED`. Until then a session started on a new task can reach an old one, which refuses it (HTTP 401 `authentication_failed`, gRPC `INVALID_ARGUMENT`). The TypeScript SDK then ends that session and signs with the wallet until the app starts a new session; the Rust SDK returns the error and the next request on a new task succeeds. Only sessions started during the overlap are affected.
+4. Confirm the new version is serving:
+   ```bash
+   curl -s https://<host>/status | jq '.sessions'
+   ```
+   It reports `request_auth_version: 2`.
+5. Watch `guardian_auth_rejections_total` by `reason` and `guardian_session_reads_total` by `kind` and `outcome` in Grafana. A rise in `timestamp_window` rejections points at client clocks more than 60 s off (30 s fast for the canonical nonce poll); `outside_window` on the `window_only` kind is the canonical nonce poll.
+
+To roll back, redeploy the previous image digest. The rollback is explicit, not silent: upgraded SDKs refuse to start a session against the older server, TypeScript sessions already running end on their next request and fall back to the wallet, and Rust sessions already running have their requests refused until the server is upgraded once more. Wallet-signed requests keep working. Plan a rollback window accordingly.
 
 ## Migrating An Existing ECS-Postgres Stack
 

@@ -44,6 +44,7 @@ mod proto {
 pub mod auth;
 mod client;
 mod error;
+pub mod execution;
 pub mod keystore;
 mod transaction;
 
@@ -51,8 +52,14 @@ mod transaction;
 pub mod testing;
 
 pub use auth::{Auth, EcdsaSigner, FalconRpoSigner};
-pub use client::GuardianClient;
-pub use error::{ClientError, ClientResult};
+pub use client::{
+    GuardianClient, MAX_SESSION_TTL, MIN_SESSION_TTL, SessionInfo, SessionSlot, StartSessionOptions,
+};
+pub use error::{
+    ClientError, ClientResult, MODULE_DENIED_CODE, MODULE_UNAVAILABLE_CODE, ModuleRefusal,
+    SESSION_EXPIRED_CODE, SESSION_REVOKED_CODE, WALLET_SIGNATURE_REQUIRED_CODE,
+};
+pub use execution::{ExecutionFailure, ExecutionState, ProposalExecution};
 pub use keystore::{EcdsaKeyStore, FalconKeyStore, Signer, verify_commitment_signature};
 pub use proto::*;
 pub use transaction::{TryIntoTxSummary, tx_summary_commitment_hex};

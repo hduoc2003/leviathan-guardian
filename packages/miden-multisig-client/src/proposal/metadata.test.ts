@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { ProposalMetadata as GuardianProposalMetadata } from '@openzeppelin/guardian-client';
 import { ProposalMetadataCodec } from './metadata.js';
@@ -5,6 +6,7 @@ import type {
   ConsumeNotesProposalMetadata,
   CustomProposalMetadata,
   P2IdProposalMetadata,
+  UpdateSignersProposalMetadata,
 } from '../types/proposal.js';
 
 describe('ProposalMetadataCodec consume_notes v2 round-trip (issue #229)', () => {
@@ -231,5 +233,76 @@ describe('ProposalMetadataCodec p2id P2IDE heights (issue #366)', () => {
     expect(() =>
       ProposalMetadataCodec.toGuardian({ ...base, timelockHeight: 1.5 } as P2IdProposalMetadata),
     ).toThrow(/unsupported timelockHeight/);
+  });
+});
+
+interface WireSample {
+  wire: Record<string, unknown>;
+  guardian: GuardianProposalMetadata;
+}
+
+const wireFixture = JSON.parse(
+  readFileSync(
+    new URL('../../../../fixtures/miden-multisig-client/proposal-metadata-wire.json', import.meta.url),
+    'utf-8',
+  ),
+) as { boundBlockNum: number; current: WireSample; legacy: WireSample };
+
+const onTheWire = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+
+describe('ProposalMetadataCodec bound block (issue #538)', () => {
+  it('round-trips the shared wire sample with boundBlockNum', () => {
+    const metadata = ProposalMetadataCodec.fromGuardian(wireFixture.current.guardian);
+
+    expect(metadata.boundBlockNum).toBe(wireFixture.boundBlockNum);
+    expect(onTheWire(ProposalMetadataCodec.toGuardian(metadata))).toEqual(wireFixture.current.guardian);
+  });
+
+  it('passes a legacy chainAnchor through unchanged', () => {
+    const metadata = ProposalMetadataCodec.fromGuardian(wireFixture.legacy.guardian);
+
+    expect(metadata.boundBlockNum).toBeUndefined();
+    expect(onTheWire(ProposalMetadataCodec.toGuardian(metadata))).toEqual(wireFixture.legacy.guardian);
+  });
+});
+
+describe('ProposalMetadataCodec signer schemes (issue #576)', () => {
+  it('carries the target signer schemes as signerSchemes on the wire and back', () => {
+    const md: UpdateSignersProposalMetadata = {
+      proposalType: 'add_signer',
+      description: '',
+      targetThreshold: 2,
+      targetSignerCommitments: ['0xabc', '0xdef'],
+      targetSignerSchemes: ['falcon', 'ecdsa'],
+    };
+    const wire = ProposalMetadataCodec.toGuardian(md);
+    expect(wire.signerCommitments).toEqual(['0xabc', '0xdef']);
+    expect(wire.signerSchemes).toEqual(['falcon', 'ecdsa']);
+    const back = ProposalMetadataCodec.fromGuardian(wire) as UpdateSignersProposalMetadata;
+    expect(back.targetSignerSchemes).toEqual(['falcon', 'ecdsa']);
+  });
+
+  it('leaves signerSchemes absent for a single-scheme proposal (pre-#576 wire shape)', () => {
+    const md: UpdateSignersProposalMetadata = {
+      proposalType: 'change_threshold',
+      description: '',
+      targetThreshold: 1,
+      targetSignerCommitments: ['0xabc'],
+    };
+    const wire = ProposalMetadataCodec.toGuardian(md);
+    expect(wire.signerSchemes).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(wire))).not.toHaveProperty('signerSchemes');
+    const back = ProposalMetadataCodec.fromGuardian(wire) as UpdateSignersProposalMetadata;
+    expect(back.targetSignerSchemes).toBeUndefined();
+  });
+
+  it('passes names it does not know through, for the rebuild to refuse', () => {
+    const back = ProposalMetadataCodec.fromGuardian({
+      proposalType: 'add_signer',
+      targetThreshold: 1,
+      signerCommitments: ['0xabc'],
+      signerSchemes: ['rsa'],
+    }) as UpdateSignersProposalMetadata;
+    expect(back.targetSignerSchemes).toEqual(['rsa']);
   });
 });

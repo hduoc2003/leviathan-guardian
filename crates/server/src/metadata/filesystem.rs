@@ -1,6 +1,6 @@
 use crate::metadata::{
-    AccountListCursor, AccountMetadata, Auth, ClearTransition, LEGACY_ACCOUNT_AUTH_FLOOR,
-    MetadataStore, ReleaseTransition,
+    AccountListCursor, AccountMetadata, ClearTransition, LEGACY_ACCOUNT_AUTH_FLOOR, MetadataStore,
+    ReleaseTransition, SessionFloorOutcome,
 };
 use crate::services::account_status::{AccountStatus, PauseTransition};
 use async_trait::async_trait;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -27,9 +27,53 @@ pub struct FilesystemMetadataStore {
     /// In-memory cache of account metadata
     cache: Arc<RwLock<HashMap<String, AccountMetadata>>>,
     auth_state: Arc<RwLock<HashMap<String, i64>>>,
+    session_floor_fence_path: PathBuf,
+    /// Session floor fence; read and raised only while `auth_state` is locked.
+    session_floor_fence: Arc<AtomicI64>,
 }
 
 impl FilesystemMetadataStore {
+    /// The compare-and-set of [`MetadataStore::update_last_auth_timestamp_cas`]
+    /// on an `auth_state` the caller has locked.
+    async fn advance_floor_locked(
+        &self,
+        auth_state: &mut HashMap<String, i64>,
+        account_id: &str,
+        signer_commitment: &str,
+        new_timestamp: i64,
+    ) -> Result<bool, String> {
+        let key = auth_state_key(account_id, signer_commitment);
+        let legacy_key = auth_state_key(account_id, LEGACY_ACCOUNT_AUTH_FLOOR);
+
+        let signer_floor = auth_state.get(&key).copied();
+        let legacy_floor = auth_state.get(&legacy_key).copied();
+        if signer_floor
+            .into_iter()
+            .chain(legacy_floor)
+            .max()
+            .is_some_and(|floor| new_timestamp <= floor)
+        {
+            return Ok(false);
+        }
+
+        let previous = match auth_state.get_mut(&key) {
+            Some(current) => Some(std::mem::replace(current, new_timestamp)),
+            None => {
+                auth_state.insert(key.clone(), new_timestamp);
+                None
+            }
+        };
+
+        if let Err(persist_error) = self.persist_auth_state(auth_state).await {
+            match previous {
+                Some(prior) => auth_state.insert(key, prior),
+                None => auth_state.remove(&key),
+            };
+            return Err(persist_error);
+        }
+        Ok(true)
+    }
+
     /// Create a new FilesystemMetadataStore
     pub async fn new(base_path: PathBuf) -> Result<Self, String> {
         let metadata_dir = base_path.join(".metadata");
@@ -39,6 +83,15 @@ impl FilesystemMetadataStore {
 
         let file_path = metadata_dir.join("accounts.json");
         let auth_state_path = metadata_dir.join("auth_state.json");
+        let session_floor_fence_path = metadata_dir.join("session_floor_fence");
+        let session_floor_fence = match fs::read_to_string(&session_floor_fence_path).await {
+            Ok(text) => text
+                .trim()
+                .parse::<i64>()
+                .map_err(|e| format!("Invalid session floor fence: {e}"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => i64::MIN,
+            Err(error) => return Err(format!("Failed to read session floor fence: {error}")),
+        };
         let auth_floor_migration_path = metadata_dir.join("auth_state_legacy_floor_v1");
         let repair_missing_legacy_floors = !auth_floor_migration_path.exists();
 
@@ -109,6 +162,8 @@ impl FilesystemMetadataStore {
             auth_state_path,
             cache: Arc::new(RwLock::new(accounts)),
             auth_state: Arc::new(RwLock::new(auth_state)),
+            session_floor_fence_path,
+            session_floor_fence: Arc::new(AtomicI64::new(session_floor_fence)),
         };
 
         if keys_present {
@@ -145,9 +200,13 @@ const AUTH_STATE_KEY_SEPARATOR: char = ':';
 /// The rows the release sweep (issue #434) walks: unreleased Miden
 /// accounts with no candidate in flight.
 fn is_release_sweepable(metadata: &AccountMetadata) -> bool {
-    metadata.released_at.is_none()
-        && !metadata.has_pending_candidate
-        && metadata.network_config.is_miden()
+    is_guarded_miden(metadata) && !metadata.has_pending_candidate
+}
+
+/// Unreleased Miden accounts, with or without a candidate in flight: the
+/// accounts block watch (issue #585) sorts a block's updates into.
+fn is_guarded_miden(metadata: &AccountMetadata) -> bool {
+    metadata.released_at.is_none() && metadata.network_config.is_miden()
 }
 
 fn auth_state_key(account_id: &str, signer_commitment: &str) -> String {
@@ -167,8 +226,9 @@ fn signer_scoped_auth_state_key<'a>(
     });
     (accounts.contains_key(account_id)
         || signer == LEGACY_ACCOUNT_AUTH_FLOOR
-        || canonical_signer_shape)
-        .then_some((account_id, signer))
+        || canonical_signer_shape
+        || crate::session::is_replay_floor_key(signer))
+    .then_some((account_id, signer))
 }
 
 /// Replay state was account-scoped before issue #367. An account-scoped entry
@@ -177,8 +237,11 @@ fn signer_scoped_auth_state_key<'a>(
 /// upgrade instead of re-accepting requests seen just before it), and the
 /// account-scoped entry is dropped. A legacy account-level floor is retained so
 /// a signer absent during migration cannot regain a replay window when added
-/// later. Entries whose accounts are missing abort startup: they indicate an
-/// incomplete restore, and dropping them would silently reset replay state.
+/// later. A delegated signer's floor never seeds that legacy floor: a stolen
+/// session stamping ahead in the skew window would then block every
+/// cosigner's wallet requests after a restart. Entries whose accounts are
+/// missing abort startup: they indicate an incomplete restore, and dropping
+/// them would silently reset replay state.
 fn expand_account_scoped_auth_state(
     accounts: &HashMap<String, AccountMetadata>,
     state: HashMap<String, i64>,
@@ -196,7 +259,7 @@ fn expand_account_scoped_auth_state(
                      accounts.json and auth_state.json from the same backup"
                 ));
             }
-            if signer != LEGACY_ACCOUNT_AUTH_FLOOR {
+            if signer != LEGACY_ACCOUNT_AUTH_FLOOR && !crate::session::is_replay_floor_key(signer) {
                 let floor = signer_floors
                     .entry(account_id.to_string())
                     .or_insert(timestamp);
@@ -340,9 +403,39 @@ impl MetadataStore for FilesystemMetadataStore {
         self.persist(&cache).await
     }
 
+    async fn create(&self, metadata: AccountMetadata) -> Result<bool, String> {
+        let mut cache = self.cache.write().await;
+        if cache.contains_key(&metadata.account_id) {
+            return Ok(false);
+        }
+        let account_id = metadata.account_id.clone();
+        cache.insert(account_id.clone(), metadata);
+        if let Err(persist_error) = self.persist(&cache).await {
+            cache.remove(&account_id);
+            return Err(persist_error);
+        }
+        Ok(true)
+    }
+
     async fn list(&self) -> Result<Vec<String>, String> {
         let cache = self.cache.read().await;
         Ok(cache.keys().cloned().collect())
+    }
+
+    async fn count(&self) -> Result<u64, String> {
+        Ok(self.cache.read().await.len() as u64)
+    }
+
+    async fn get_for_read_at(
+        &self,
+        account_id: &str,
+        _auth_version: i64,
+    ) -> Result<Option<crate::metadata::AccountMetadata>, String> {
+        self.get(account_id).await
+    }
+
+    async fn get_for_read(&self, account_id: &str) -> Result<Option<AccountMetadata>, String> {
+        self.get(account_id).await
     }
 
     async fn list_paged(
@@ -444,39 +537,84 @@ impl MetadataStore for FilesystemMetadataStore {
             }
         }
 
-        let key = auth_state_key(account_id, signer_commitment);
-        let legacy_key = auth_state_key(account_id, LEGACY_ACCOUNT_AUTH_FLOOR);
         let mut auth_state = self.auth_state.write().await;
+        self.advance_floor_locked(
+            &mut auth_state,
+            account_id,
+            signer_commitment,
+            new_timestamp,
+        )
+        .await
+    }
 
-        let signer_floor = auth_state.get(&key).copied();
-        let legacy_floor = auth_state.get(&legacy_key).copied();
-        if signer_floor
-            .into_iter()
-            .chain(legacy_floor)
-            .max()
-            .is_some_and(|floor| new_timestamp <= floor)
+    async fn advance_session_floor(
+        &self,
+        account_id: &str,
+        floor_key: &str,
+        timestamp: i64,
+        skew_ms: i64,
+        clock: &dyn crate::builder::clock::Clock,
+    ) -> Result<SessionFloorOutcome, String> {
         {
-            return Ok(false);
-        }
-
-        // One probe covers the replay check, the swap, and the prior value the
-        // rollback below needs; only a first-ever record allocates a key.
-        let previous = match auth_state.get_mut(&key) {
-            Some(current) => Some(std::mem::replace(current, new_timestamp)),
-            None => {
-                auth_state.insert(key.clone(), new_timestamp);
-                None
+            let cache = self.cache.read().await;
+            if !cache.contains_key(account_id) {
+                return Err(format!("Account not found: {account_id}"));
             }
-        };
+        }
+        let mut auth_state = self.auth_state.write().await;
+        let now_ms = clock.now().timestamp_millis();
+        if now_ms.abs_diff(timestamp) > skew_ms as u64 {
+            return Ok(SessionFloorOutcome::OutsideWindow);
+        }
+        if timestamp <= self.session_floor_fence.load(Ordering::SeqCst) {
+            return Ok(SessionFloorOutcome::Stale);
+        }
+        let advanced = self
+            .advance_floor_locked(&mut auth_state, account_id, floor_key, timestamp)
+            .await?;
+        Ok(if advanced {
+            SessionFloorOutcome::Advanced
+        } else {
+            SessionFloorOutcome::Replay
+        })
+    }
 
+    async fn purge_session_floors(
+        &self,
+        max_age_ms: i64,
+        clock: &dyn crate::builder::clock::Clock,
+    ) -> Result<u64, String> {
+        let mut auth_state = self.auth_state.write().await;
+        let before_ms = clock.now().timestamp_millis().saturating_sub(max_age_ms);
+        let fence = before_ms.saturating_sub(1);
+        if fence > self.session_floor_fence.load(Ordering::SeqCst) {
+            write_atomic(&self.session_floor_fence_path, &fence.to_string())
+                .await
+                .map_err(|e| format!("Failed to write session floor fence: {e}"))?;
+            self.session_floor_fence.store(fence, Ordering::SeqCst);
+        }
+        let stale: Vec<String> = auth_state
+            .iter()
+            .filter(|(key, timestamp)| {
+                **timestamp < before_ms
+                    && key
+                        .rsplit_once(AUTH_STATE_KEY_SEPARATOR)
+                        .is_some_and(|(_, signer)| crate::session::is_replay_floor_key(signer))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let removed: Vec<(String, i64)> = stale
+            .into_iter()
+            .filter_map(|key| auth_state.remove_entry(&key))
+            .collect();
         if let Err(persist_error) = self.persist_auth_state(&auth_state).await {
-            match previous {
-                Some(prior) => auth_state.insert(key, prior),
-                None => auth_state.remove(&key),
-            };
+            auth_state.extend(removed);
             return Err(persist_error);
         }
-        Ok(true)
+        Ok(removed.len() as u64)
     }
 
     /// First-writer-wins pause: re-pause leaves the original
@@ -605,22 +743,33 @@ impl MetadataStore for FilesystemMetadataStore {
         Ok(cache.values().filter(|m| is_release_sweepable(m)).count())
     }
 
+    async fn filter_release_sweep_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<crate::metadata::ReleaseSweepMembership, String> {
+        let cache = self.cache.read().await;
+        let mut membership = crate::metadata::ReleaseSweepMembership::default();
+        for id in ids {
+            let Some(metadata) = cache.get(id).filter(|m| is_guarded_miden(m)) else {
+                continue;
+            };
+            if metadata.has_pending_candidate {
+                membership.pending_candidate.push(id.clone());
+            } else {
+                membership.sweepable.push(id.clone());
+            }
+        }
+        Ok(membership)
+    }
+
     async fn find_by_cosigner_commitment(&self, commitment: &str) -> Result<Vec<String>, String> {
         let cache = self.cache.read().await;
         let mut matches = Vec::new();
         for (account_id, metadata) in cache.iter() {
-            let commitments = match &metadata.auth {
-                Auth::MidenFalconRpo {
-                    cosigner_commitments,
-                }
-                | Auth::MidenEcdsa {
-                    cosigner_commitments,
-                } => cosigner_commitments.as_slice(),
-                // EVM accounts use a different authorization model and must
-                // never appear in lookup results.
-                Auth::EvmEcdsa { .. } => continue,
-            };
-            if commitments.iter().any(|c| c == commitment) {
+            // EVM accounts use a different authorization model and must
+            // never appear in lookup results: they have no Miden cosigners,
+            // so `signer_scheme` is `None` for them.
+            if metadata.auth.signer_scheme(commitment).is_some() {
                 matches.push(account_id.clone());
             }
         }
@@ -914,6 +1063,55 @@ mod pause_tests {
     }
 
     #[tokio::test]
+    async fn filter_release_sweep_ids_sorts_a_blocks_accounts_like_the_rotation() {
+        // Block watch (issue #585): the ids a block updated, sorted into
+        // what the sweep can act on and what the push path owns; released,
+        // EVM and unknown accounts are in neither list.
+        let (store, _dir) = fresh_store().await;
+        let ts = Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap();
+        for id in ["acct-a", "acct-released"] {
+            let mut metadata = store.get("acct").await.unwrap().unwrap();
+            metadata.account_id = id.into();
+            store.set(metadata).await.unwrap();
+        }
+        let (storage, _states) = states_at(&[("acct-released", "0xbase")]).await;
+        store
+            .set_released_if_state("acct-released", ts, "0xbase", &storage)
+            .await
+            .unwrap();
+        let mut busy = store.get("acct").await.unwrap().unwrap();
+        busy.account_id = "acct-busy".into();
+        busy.has_pending_candidate = true;
+        store.set(busy).await.unwrap();
+        let mut evm = store.get("acct").await.unwrap().unwrap();
+        evm.account_id = "acct-evm".into();
+        evm.network_config = NetworkConfig::Evm {
+            chain_id: 1,
+            account_address: "0xabc".into(),
+            multisig_validator_address: "0xdef".into(),
+        };
+        store.set(evm).await.unwrap();
+
+        let ids: Vec<String> = [
+            "acct-unknown",
+            "acct-a",
+            "acct-busy",
+            "acct-released",
+            "acct-evm",
+            "acct",
+        ]
+        .map(String::from)
+        .to_vec();
+        let membership = store.filter_release_sweep_ids(&ids).await.unwrap();
+        assert_eq!(membership.sweepable, vec!["acct-a", "acct"]);
+        assert_eq!(membership.pending_candidate, vec!["acct-busy"]);
+        assert_eq!(
+            store.filter_release_sweep_ids(&[]).await.unwrap(),
+            crate::metadata::ReleaseSweepMembership::default()
+        );
+    }
+
+    #[tokio::test]
     async fn set_released_if_state_missing_account_errors() {
         let (store, _dir) = fresh_store().await;
         let (storage, _states) = states_at(&[("missing", "0xbase")]).await;
@@ -1066,6 +1264,100 @@ mod auth_state_tests {
     fn persisted_auth_state(dir: &tempfile::TempDir) -> HashMap<String, i64> {
         let content = std::fs::read_to_string(auth_state_path(dir)).unwrap();
         serde_json::from_str(&content).unwrap()
+    }
+
+    const SESSION_FLOOR: &str =
+        "session-0000000000000000000000000000000000000000000000000000000000000000";
+    const SKEW: i64 = 300_000;
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn at(ms: i64) -> crate::builder::clock::test::MockClock {
+        crate::builder::clock::test::MockClock::new(
+            chrono::DateTime::from_timestamp_millis(ms).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_session_write_waiting_for_the_lock_past_its_window_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(store_with_account(&dir).await);
+        let clock = std::sync::Arc::new(at(NOW));
+        let held = store.auth_state.write().await;
+        let waiting = tokio::spawn({
+            let (store, clock) = (store.clone(), clock.clone());
+            async move {
+                store
+                    .advance_session_floor("acct", SESSION_FLOOR, NOW, SKEW, clock.as_ref())
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::task::yield_now().await;
+        clock.advance_secs(SKEW / 1_000 + 1);
+        drop(held);
+        assert_eq!(waiting.await.unwrap(), SessionFloorOutcome::OutsideWindow);
+    }
+
+    #[tokio::test]
+    async fn a_session_write_delayed_past_its_window_is_refused_without_any_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_account(&dir).await;
+        assert_eq!(
+            store
+                .advance_session_floor("acct", SESSION_FLOOR, NOW - SKEW - 1, SKEW, &at(NOW))
+                .await
+                .unwrap(),
+            SessionFloorOutcome::OutsideWindow
+        );
+        assert_eq!(
+            store
+                .advance_session_floor("acct", SESSION_FLOOR, NOW, SKEW, &at(NOW))
+                .await
+                .unwrap(),
+            SessionFloorOutcome::Advanced
+        );
+        assert_eq!(
+            store
+                .advance_session_floor("acct", SESSION_FLOOR, NOW, SKEW, &at(NOW))
+                .await
+                .unwrap(),
+            SessionFloorOutcome::Replay
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_write_whose_floor_was_purged_is_never_admitted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_account(&dir).await;
+        let any_window = i64::MAX / 4;
+        assert_eq!(
+            store
+                .advance_session_floor("acct", SESSION_FLOOR, NOW, any_window, &at(NOW))
+                .await
+                .unwrap(),
+            SessionFloorOutcome::Advanced
+        );
+        assert_eq!(store.purge_session_floors(-1, &at(NOW)).await.unwrap(), 1);
+        assert_eq!(
+            store
+                .advance_session_floor("acct", SESSION_FLOOR, NOW, any_window, &at(NOW))
+                .await
+                .unwrap(),
+            SessionFloorOutcome::Stale,
+            "the floor is gone, but the fence still refuses its timestamp"
+        );
+
+        let restarted = FilesystemMetadataStore::new(dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .advance_session_floor("acct", SESSION_FLOOR, NOW, any_window, &at(NOW))
+                .await
+                .unwrap(),
+            SessionFloorOutcome::Stale,
+            "the fence survives a restart"
+        );
     }
 
     #[tokio::test]
@@ -1241,6 +1533,114 @@ mod auth_state_tests {
                 .unwrap(),
             "a signer first seen after the repair must inherit the reserved floor"
         );
+    }
+
+    fn session_floor() -> String {
+        let key = guardian_shared::session_key::SessionKey::from_bytes(&[7; 32]).unwrap();
+        crate::session::replay_floor_key(&key.public_key())
+    }
+
+    #[tokio::test]
+    async fn session_replay_floors_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = store_with_account(&dir).await;
+            assert!(
+                store
+                    .update_last_auth_timestamp_cas("acct", &session_floor(), 100)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let store = FilesystemMetadataStore::new(dir.path().to_path_buf())
+            .await
+            .expect("a session floor must not break startup");
+        assert!(
+            !store
+                .update_last_auth_timestamp_cas("acct", &session_floor(), 100)
+                .await
+                .unwrap(),
+            "the session floor is kept across the restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_floors_do_not_seed_the_reserved_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _store = store_with_account(&dir).await;
+        }
+        std::fs::write(
+            auth_state_path(&dir),
+            serde_json::to_string(&HashMap::from([
+                (auth_state_key("acct", SIGNER_A), 100_i64),
+                (auth_state_key("acct", &session_floor()), 999_999_i64),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        // Rerun the one-time reserved-floor repair on the next start.
+        std::fs::remove_file(auth_floor_migration_path(&dir)).unwrap();
+
+        let store = FilesystemMetadataStore::new(dir.path().to_path_buf())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            persisted_auth_state(&dir).get(&auth_state_key("acct", LEGACY_ACCOUNT_AUTH_FLOOR)),
+            Some(&100),
+            "a session stamping ahead must not raise every cosigner's floor"
+        );
+        assert!(
+            store
+                .update_last_auth_timestamp_cas("acct", "0xdddd", 200)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_removes_only_stale_session_floors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_account(&dir).await;
+        for (signer, timestamp) in [(SIGNER_A, 100), (session_floor().as_str(), 100)] {
+            assert!(
+                store
+                    .update_last_auth_timestamp_cas("acct", signer, timestamp)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        assert_eq!(
+            store
+                .purge_session_floors(
+                    0,
+                    &crate::builder::clock::test::MockClock::new(
+                        chrono::DateTime::from_timestamp_millis(100).unwrap(),
+                    )
+                )
+                .await
+                .unwrap(),
+            0,
+            "not stale yet"
+        );
+        assert_eq!(
+            store
+                .purge_session_floors(
+                    0,
+                    &crate::builder::clock::test::MockClock::new(
+                        chrono::DateTime::from_timestamp_millis(101).unwrap(),
+                    )
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let persisted = persisted_auth_state(&dir);
+        assert!(!persisted.contains_key(&auth_state_key("acct", &session_floor())));
+        assert_eq!(persisted.get(&auth_state_key("acct", SIGNER_A)), Some(&100));
     }
 
     #[tokio::test]
@@ -1557,6 +1957,54 @@ mod auth_state_tests {
             }
         }
         assert_eq!(accepted, 1, "exactly one concurrent request may win");
+    }
+
+    #[tokio::test]
+    async fn create_inserts_only_when_the_account_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FilesystemMetadataStore::new(dir.path().to_path_buf())
+            .await
+            .unwrap();
+
+        assert!(store.create(sample_metadata("acct")).await.unwrap());
+        let mut later = sample_metadata("acct");
+        later.auth = Auth::MidenFalconRpo {
+            cosigner_commitments: vec![SIGNER_B.into()],
+        };
+        assert!(
+            !store.create(later).await.unwrap(),
+            "a second create for the same account must not claim it"
+        );
+        assert_eq!(
+            store.get("acct").await.unwrap().unwrap().auth,
+            sample_metadata("acct").auth,
+            "the losing create must leave the first one's row untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_that_fails_to_persist_leaves_no_account_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FilesystemMetadataStore::new(dir.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_file(accounts_path(&dir));
+        std::fs::create_dir(accounts_path(&dir)).unwrap();
+        store
+            .create(sample_metadata("acct"))
+            .await
+            .expect_err("persisting over a directory must fail");
+        assert!(
+            store.get("acct").await.unwrap().is_none(),
+            "a create that was never persisted must not leave the account in memory"
+        );
+
+        std::fs::remove_dir(accounts_path(&dir)).unwrap();
+        assert!(
+            store.create(sample_metadata("acct")).await.unwrap(),
+            "the retry creates the account"
+        );
     }
 
     #[tokio::test]

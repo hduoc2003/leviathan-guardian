@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use guardian_client::DeltaObject;
 use guardian_shared::FromJson;
 use guardian_shared::hex::FromHex;
+use guardian_shared::multisig_threshold::ThresholdedTransaction;
 use guardian_shared::{EcdsaMessageFormat, ProposalSignature, SignatureScheme};
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
@@ -21,10 +22,12 @@ use miden_protocol::utils::serde::{Deserializable, Serializable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::account::MultisigAccount;
 use crate::error::{MultisigError, Result};
 use crate::keystore::{ensure_hex_prefix, word_from_hex};
 use crate::payload::ProposalPayload;
 use crate::procedures::ProcedureName;
+use crate::signers::SignerSpec;
 
 /// Max serialized v2 `consume_notes` metadata, enforced at creation. Spec FR-011.
 pub const MAX_CONSUME_NOTES_METADATA_BYTES: usize = 256 * 1024;
@@ -135,6 +138,9 @@ pub enum TransactionType {
     },
     AddCosigner {
         new_commitment: Word,
+        /// The scheme the account will verify the new signer under. `None`
+        /// gives it the proposer's scheme.
+        scheme: Option<SignatureScheme>,
     },
     RemoveCosigner {
         commitment: Word,
@@ -220,9 +226,22 @@ impl TransactionType {
         }
     }
 
-    /// Creates an AddCosigner transaction.
+    /// Creates an AddCosigner transaction for a signer of the proposer's scheme.
     pub fn add_cosigner(new_commitment: Word) -> Self {
-        Self::AddCosigner { new_commitment }
+        Self::AddCosigner {
+            new_commitment,
+            scheme: None,
+        }
+    }
+
+    /// Creates an AddCosigner transaction for a signer the account verifies
+    /// under `scheme`, which may differ from the proposer's and the other
+    /// approvers' (a mixed Falcon and ECDSA approver set).
+    pub fn add_cosigner_with_scheme(new_commitment: Word, scheme: SignatureScheme) -> Self {
+        Self::AddCosigner {
+            new_commitment,
+            scheme: Some(scheme),
+        }
     }
 
     /// Returns the signer-set size this transaction produces, given the
@@ -283,6 +302,20 @@ impl TransactionType {
             Self::UpdateProcedureThreshold { .. } => Some("update_procedure_threshold"),
             Self::UpdateSigners { .. } => None,
             Self::Custom => None,
+        }
+    }
+
+    /// What the transaction is for threshold purposes: which overridable procedures it calls.
+    pub fn thresholded(&self) -> ThresholdedTransaction {
+        match self {
+            Self::P2ID { .. } => ThresholdedTransaction::P2id,
+            Self::ConsumeNotes { .. } => ThresholdedTransaction::ConsumeNotes,
+            Self::AddCosigner { .. } | Self::RemoveCosigner { .. } | Self::UpdateSigners { .. } => {
+                ThresholdedTransaction::UpdateSigners
+            }
+            Self::UpdateProcedureThreshold { .. } => ThresholdedTransaction::SetProcedureThreshold,
+            Self::SwitchGuardian { .. } => ThresholdedTransaction::UpdateGuardian,
+            Self::Custom => ThresholdedTransaction::AccountDefault,
         }
     }
 
@@ -350,6 +383,11 @@ pub struct ProposalMetadata {
     pub proposal_type: Option<String>,
     pub new_threshold: Option<u64>,
     pub signer_commitments_hex: Vec<String>,
+    /// Target signer schemes of an update-signers proposal as sent
+    /// (`"falcon"` / `"ecdsa"`), index-aligned with `signer_commitments_hex`;
+    /// empty when the proposal names none (see
+    /// [`ProposalMetadata::target_signers`]).
+    pub signer_scheme_names: Vec<String>,
     pub salt_hex: Option<String>,
 
     pub recipient_hex: Option<String>,
@@ -382,13 +420,9 @@ pub struct ProposalMetadata {
     pub required_signatures: Option<usize>,
     pub signers: Vec<String>,
 
-    /// Base64-serialized Miden `ChainAnchor` at the block the tx_summary binds,
-    /// the proposer's sync height when it built the request. Required, and
-    /// checked against the summary's block commitment. The proposal executes
-    /// at the chain tip rather than at the anchor; the anchor names the bound
-    /// block for a rebuild in the TypeScript SDK and for 0.18.0-rc.1 clients,
-    /// which re-execute at it.
-    pub chain_anchor_b64: Option<String>,
+    /// The block the signed summary binds, as the proposer wrote it. Unsigned,
+    /// so verification checks it against the summary.
+    pub bound_block_num: Option<u32>,
 }
 
 impl ProposalMetadata {
@@ -400,25 +434,11 @@ impl ProposalMetadata {
         self.consume_notes_metadata_version == Some(CONSUME_NOTES_METADATA_VERSION_V2)
     }
 
-    /// Decodes the proposal's chain anchor. Errors when absent: every proposal
-    /// names the block its summary binds with one, so a proposal without it is
-    /// malformed and is neither verified nor executed.
-    pub fn chain_anchor(&self) -> Result<miden_client::transaction::ChainAnchor> {
-        let anchor_b64 = self.chain_anchor_b64.as_deref().ok_or_else(|| {
-            MultisigError::InvalidConfig(
-                "proposal metadata has no chain_anchor, which names the block its signed \
-                 summary binds; the proposal cannot be verified or executed"
-                    .to_string(),
-            )
-        })?;
-        crate::transaction::chain_anchor_from_base64(anchor_b64)
-    }
-
     /// Converts salt hex to Word.
     ///
-    /// Errors when absent, for the same reason [`Self::chain_anchor`] does: the salt
-    /// is bound into the auth args and the signed summary, so a substituted zero
-    /// would rebuild a request whose summary no cosigner signed.
+    /// Errors when absent: the salt is bound into the auth args and the signed
+    /// summary, so a substituted zero would rebuild a request whose summary no
+    /// cosigner signed.
     pub fn salt(&self) -> Result<Word> {
         let value = self.salt_hex.as_deref().ok_or_else(|| {
             MultisigError::InvalidConfig(
@@ -448,6 +468,32 @@ impl ProposalMetadata {
         }
 
         Ok(commitments)
+    }
+
+    /// The approver set this update-signers proposal writes, each approver
+    /// with its scheme, given the account's `current` approvers. A proposal
+    /// that names no schemes gives every target signer the scheme the account
+    /// stores for the approvers it keeps. A target signer the account stores
+    /// under another scheme is refused with
+    /// [`MultisigError::SignerSchemeMismatch`].
+    pub fn target_signers(&self, current: &[SignerSpec]) -> Result<Vec<SignerSpec>> {
+        SignerSpec::resolve_targets(
+            &self.signer_commitments()?,
+            &self.signer_schemes()?,
+            current,
+        )
+    }
+
+    /// Parses `signer_scheme_names`.
+    pub fn signer_schemes(&self) -> Result<Vec<SignatureScheme>> {
+        self.signer_scheme_names
+            .iter()
+            .map(|scheme| {
+                SignatureScheme::from(scheme).map_err(|e| {
+                    MultisigError::InvalidConfig(format!("proposal metadata.signer_schemes: {e}"))
+                })
+            })
+            .collect()
     }
 
     /// Parses `note_type` for a P2ID proposal. Absent => public (the only
@@ -774,6 +820,7 @@ impl Proposal {
 
         let new_threshold = metadata_payload.target_threshold;
         let signer_commitments_hex = metadata_payload.signer_commitments;
+        let signer_schemes = metadata_payload.signer_schemes;
         let salt_hex = metadata_payload.salt;
         let recipient_hex = metadata_payload.recipient_id;
         let faucet_id_hex = metadata_payload.faucet_id;
@@ -809,6 +856,7 @@ impl Proposal {
             proposal_type: Some(proposal_type.clone()),
             new_threshold,
             signer_commitments_hex: signer_commitments_hex.clone(),
+            signer_scheme_names: signer_schemes,
             salt_hex,
             recipient_hex: recipient_hex.clone(),
             faucet_id_hex: faucet_id_hex.clone(),
@@ -824,7 +872,7 @@ impl Proposal {
             target_procedure: target_procedure.clone(),
             required_signatures: Some(required_signatures),
             signers: Vec::new(),
-            chain_anchor_b64: metadata_payload.chain_anchor,
+            bound_block_num: metadata_payload.bound_block_num,
         };
         let transaction_type = metadata.to_transaction_type(&proposal_type)?;
 
@@ -888,7 +936,9 @@ impl Proposal {
         Ok(proposal)
     }
 
-    /// Creates a new Proposal
+    /// Creates a new Proposal. Its `bound_block_num` is the block `tx_summary`
+    /// binds, whatever `metadata` carries, so a created proposal cannot
+    /// disagree with its own summary.
     pub fn new(
         tx_summary: TransactionSummary,
         nonce: u64,
@@ -897,6 +947,7 @@ impl Proposal {
     ) -> Self {
         let commitment = tx_summary.to_commitment();
         let id = format!("0x{}", hex::encode(word_to_bytes(&commitment)));
+        metadata.bound_block_num = Some(tx_summary.block_number().as_u32());
 
         let signatures_required = metadata
             .required_signatures
@@ -920,6 +971,24 @@ impl Proposal {
         };
         proposal.refresh_status();
         proposal
+    }
+
+    /// The approver set this proposal writes when it updates the signers,
+    /// resolved against `account`'s current approvers (see
+    /// [`ProposalMetadata::target_signers`]); `None` for every other type.
+    pub(crate) fn target_signers(
+        &self,
+        account: &MultisigAccount,
+    ) -> Result<Option<Vec<SignerSpec>>> {
+        match self.transaction_type {
+            TransactionType::AddCosigner { .. }
+            | TransactionType::RemoveCosigner { .. }
+            | TransactionType::UpdateSigners { .. } => self
+                .metadata
+                .target_signers(&account.cosigners()?)
+                .map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// True when the summary-binding check reproduced this proposal's signed
@@ -1036,6 +1105,10 @@ mod tests {
     use miden_protocol::transaction::{InputNotes, RawOutputNotes, TransactionSummaryUserParams};
 
     fn create_test_tx_summary() -> TransactionSummary {
+        tx_summary_binding(0)
+    }
+
+    fn tx_summary_binding(block_num: u32) -> TransactionSummary {
         // Use a minimal valid account ID
         let account_id = AccountId::from_hex("0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b").unwrap();
         let delta = AccountDelta::new(
@@ -1051,11 +1124,35 @@ mod tests {
             delta,
             InputNotes::new(Vec::new()).unwrap(),
             RawOutputNotes::new(Vec::new()).unwrap(),
-            miden_protocol::block::BlockNumber::from(0),
+            miden_protocol::block::BlockNumber::from(block_num),
             Word::default(),
             0,
             TransactionSummaryUserParams::new([Felt::ZERO; 6]),
         )
+    }
+
+    /// A created proposal records the block its own summary binds, whatever
+    /// its creator wrote, so an export carries the value TypeScript cosigners
+    /// check against the summary.
+    #[test]
+    fn new_proposal_records_the_block_its_summary_binds() {
+        let account_id = AccountId::from_hex("0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b").unwrap();
+        for written in [None, Some(7)] {
+            let proposal = Proposal::new(
+                tx_summary_binding(42),
+                1,
+                TransactionType::add_cosigner(Word::default()),
+                ProposalMetadata {
+                    bound_block_num: written,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(proposal.metadata.bound_block_num, Some(42));
+
+            let exported =
+                crate::export::ExportedProposal::from_proposal(&proposal, account_id).unwrap();
+            assert_eq!(exported.metadata.bound_block_num, Some(42));
+        }
     }
 
     #[test]
@@ -1072,37 +1169,6 @@ mod tests {
         let invalid = format!("0x{}{}", "ff".repeat(8), "00".repeat(24));
         let err = word_from_hex(&invalid).expect_err("non-canonical field element should fail");
         assert!(err.contains("invalid field element"));
-    }
-
-    /// A proposal without an anchor cannot be verified or executed, and a
-    /// present anchor must decode as a structurally valid `ChainAnchor` —
-    /// garbage base64 or well-formed base64 of non-anchor bytes are both
-    /// rejected before anything executes against them.
-    #[test]
-    fn chain_anchor_is_required_and_validated() {
-        let missing = ProposalMetadata::default();
-        let err = missing
-            .chain_anchor()
-            .expect_err("missing anchor must fail");
-        assert!(err.to_string().contains("no chain_anchor"));
-
-        let garbage = ProposalMetadata {
-            chain_anchor_b64: Some("!!!not-base64!!!".to_string()),
-            ..Default::default()
-        };
-        let err = garbage
-            .chain_anchor()
-            .expect_err("garbage base64 must fail");
-        assert!(err.to_string().contains("invalid chain_anchor base64"));
-
-        let non_anchor = ProposalMetadata {
-            chain_anchor_b64: Some(BASE64.encode([0xAAu8; 16])),
-            ..Default::default()
-        };
-        let err = non_anchor
-            .chain_anchor()
-            .expect_err("non-anchor bytes must fail");
-        assert!(err.to_string().contains("invalid chain_anchor"));
     }
 
     #[test]
@@ -1160,7 +1226,15 @@ mod tests {
         assert_eq!(
             tx,
             TransactionType::AddCosigner {
-                new_commitment: commitment
+                new_commitment: commitment,
+                scheme: None,
+            }
+        );
+        assert_eq!(
+            TransactionType::add_cosigner_with_scheme(commitment, SignatureScheme::Ecdsa),
+            TransactionType::AddCosigner {
+                new_commitment: commitment,
+                scheme: Some(SignatureScheme::Ecdsa),
             }
         );
     }

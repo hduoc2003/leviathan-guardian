@@ -9,6 +9,41 @@ pub type ClientResult<T> = Result<T, ClientError>;
 /// (`authentication_replay`, issue #367): the request was correctly signed
 /// but its timestamp did not win the per-signer monotonicity check.
 pub const AUTHENTICATION_REPLAY_CODE: &str = "authentication_replay";
+/// The delegated signer's session reached its expiry.
+pub const SESSION_EXPIRED_CODE: &str = "session_expired";
+/// The delegated signer's session was ended by logout or revoke-all.
+pub const SESSION_REVOKED_CODE: &str = "session_revoked";
+/// Guardian takes the request only signed by the wallet, not by a session.
+pub const WALLET_SIGNATURE_REQUIRED_CODE: &str = "wallet_signature_required";
+/// Guardian no longer accepts the session request format the client used.
+pub const UNSUPPORTED_AUTH_VERSION_CODE: &str = "unsupported_auth_version";
+const AUTHENTICATION_FAILED_CODE: &str = "authentication_failed";
+
+/// A policy module refused the request, or the Guardian refused one too large for its modules to
+/// judge (`reason_code = request_too_large`).
+pub const MODULE_DENIED_CODE: &str = "GUARDIAN_MODULE_DENIED";
+
+/// A fail-closed policy module could not decide, or the Guardian could not build the request a
+/// module judges; retryable.
+pub const MODULE_UNAVAILABLE_CODE: &str = "GUARDIAN_MODULE_UNAVAILABLE";
+
+/// A refusal by one of the Guardian's policy modules. `module` is the operator-chosen
+/// instance id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleRefusal {
+    /// A generic denial (an instance with `client_reason = "generic"`) carries only the reason
+    /// code `policy_denied`: no module, no layer and no message.
+    Denied {
+        module: Option<String>,
+        reason_code: String,
+        /// `global` or `account`: which parameter layer denied, when the server says.
+        layer: Option<String>,
+        /// The module's text for the requester, when the instance allows it.
+        client_message: Option<String>,
+    },
+    /// `module` is absent for an instance whose denials are generic.
+    Unavailable { module: Option<String> },
+}
 
 /// Errors that can occur when using the GUARDIAN client.
 #[derive(Debug, Error)]
@@ -32,6 +67,11 @@ pub enum ClientError {
     /// The server response was invalid or unexpected.
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
+
+    /// Guardian does not support the session request format this client
+    /// signs with. Terminal: neither retry nor fall back to the wallet.
+    #[error("Unsupported session request format: {0}")]
+    UnsupportedAuthVersion(String),
 }
 
 impl From<tonic::Status> for ClientError {
@@ -104,6 +144,37 @@ impl ClientError {
         self.guardian_code().as_deref() == Some(AUTHENTICATION_REPLAY_CODE)
     }
 
+    /// Whether Guardian refused a session-signed request because it takes
+    /// that route only from the wallet ([`WALLET_SIGNATURE_REQUIRED_CODE`]).
+    pub fn is_wallet_signature_required(&self) -> bool {
+        self.guardian_code().as_deref() == Some(WALLET_SIGNATURE_REQUIRED_CODE)
+    }
+
+    /// Whether Guardian refused a session request because it no longer
+    /// accepts the format it was signed in ([`UNSUPPORTED_AUTH_VERSION_CODE`]),
+    /// or this client found the server does not support its format.
+    pub fn is_unsupported_auth_version(&self) -> bool {
+        matches!(self, ClientError::UnsupportedAuthVersion(_))
+            || self.guardian_code().as_deref() == Some(UNSUPPORTED_AUTH_VERSION_CODE)
+    }
+
+    /// Whether Guardian reported the delegated signer's session as expired
+    /// ([`SESSION_EXPIRED_CODE`]) or revoked ([`SESSION_REVOKED_CODE`]).
+    pub fn is_ended_session(&self) -> bool {
+        matches!(
+            self.guardian_code().as_deref(),
+            Some(SESSION_EXPIRED_CODE | SESSION_REVOKED_CODE)
+        )
+    }
+
+    /// Whether a session-signed request was refused in a way that leaves the
+    /// session unusable: ended, or no longer recognised (unknown key after a
+    /// restart, rotated Guardian key or network).
+    pub(crate) fn is_rejected_session(&self) -> bool {
+        self.is_ended_session()
+            || self.guardian_code().as_deref() == Some(AUTHENTICATION_FAILED_CODE)
+    }
+
     /// Whether the server marked this error safe to retry: `meta.retryable`
     /// from the structured details, falling back to the status-code class
     /// (`ResourceExhausted` rejections happen before any handler runs).
@@ -117,6 +188,26 @@ impl ClientError {
             self,
             ClientError::Status(status) if status.code() == tonic::Code::ResourceExhausted
         )
+    }
+
+    /// The policy module refusal this error carries, if any. A denial is final; an
+    /// unavailable module is retryable ([`Self::is_retryable`]).
+    pub fn module_refusal(&self) -> Option<ModuleRefusal> {
+        let code = self.guardian_code()?;
+        let meta = self.guardian_meta()?;
+        let field = |name: &str| meta.get(name)?.as_str().map(str::to_owned);
+        match code.as_str() {
+            MODULE_DENIED_CODE => Some(ModuleRefusal::Denied {
+                module: field("module"),
+                reason_code: field("reason_code")?,
+                layer: field("layer"),
+                client_message: field("client_message"),
+            }),
+            MODULE_UNAVAILABLE_CODE => Some(ModuleRefusal::Unavailable {
+                module: field("module"),
+            }),
+            _ => None,
+        }
     }
 
     /// Server-provided backoff hint: the `retry-after` status metadata
@@ -167,6 +258,78 @@ mod tests {
         assert!(!err.is_not_found());
     }
 
+    fn module_status(code: tonic::Code, details: serde_json::Value) -> ClientError {
+        tonic::Status::with_details(code, "refused", details.to_string().into_bytes().into()).into()
+    }
+
+    #[test]
+    fn module_denial_is_typed_and_final() {
+        let err = module_status(
+            tonic::Code::PermissionDenied,
+            serde_json::json!({
+                "code": "GUARDIAN_MODULE_DENIED",
+                "message": "This Guardian's policy doesn't allow this request.",
+                "meta": { "retryable": false, "module": "caps", "reason_code": "amount_cap_exceeded", "layer": "account" }
+            }),
+        );
+        assert_eq!(
+            err.module_refusal(),
+            Some(ModuleRefusal::Denied {
+                module: Some("caps".into()),
+                reason_code: "amount_cap_exceeded".into(),
+                layer: Some("account".into()),
+                client_message: None,
+            })
+        );
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn generic_denial_is_typed_without_details() {
+        let err = module_status(
+            tonic::Code::PermissionDenied,
+            serde_json::json!({
+                "code": "GUARDIAN_MODULE_DENIED",
+                "message": "This Guardian's policy doesn't allow this request.",
+                "meta": { "retryable": false, "reason_code": "policy_denied" }
+            }),
+        );
+        assert_eq!(
+            err.module_refusal(),
+            Some(ModuleRefusal::Denied {
+                module: None,
+                reason_code: "policy_denied".into(),
+                layer: None,
+                client_message: None,
+            })
+        );
+    }
+
+    #[test]
+    fn module_unavailable_is_typed_and_retryable() {
+        let err = module_status(
+            tonic::Code::Unavailable,
+            serde_json::json!({
+                "code": "GUARDIAN_MODULE_UNAVAILABLE",
+                "message": "A policy check is unavailable right now. Please try again shortly.",
+                "meta": { "retryable": true, "module": "sanctions" }
+            }),
+        );
+        assert_eq!(
+            err.module_refusal(),
+            Some(ModuleRefusal::Unavailable {
+                module: Some("sanctions".into())
+            })
+        );
+        assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn other_errors_are_not_module_refusals() {
+        let err: ClientError = guardian_status().into();
+        assert_eq!(err.module_refusal(), None);
+    }
+
     #[test]
     fn user_message_is_none_without_structured_details() {
         // A bare Status.message may be developer-facing (e.g. pre-service
@@ -175,6 +338,47 @@ mod tests {
             tonic::Status::new(tonic::Code::Unavailable, "raw internal detail").into();
         assert_eq!(err.guardian_code(), None);
         assert_eq!(err.user_message(), None);
+    }
+
+    #[test]
+    fn a_timestamp_outside_the_window_keeps_the_session() {
+        let details = serde_json::json!({
+            "code": "timestamp_out_of_window",
+            "message": "Your device's clock is off. Please set it to the correct time and try again.",
+            "meta": { "retryable": false }
+        })
+        .to_string()
+        .into_bytes();
+        let error: ClientError = tonic::Status::with_details(
+            tonic::Code::Unauthenticated,
+            "Request timestamp outside allowed window",
+            details.into(),
+        )
+        .into();
+        assert!(!error.is_replay_rejection(), "never retried");
+        assert!(!error.is_rejected_session(), "the session is kept");
+        assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn unsupported_auth_version_is_terminal_and_keeps_the_session() {
+        let details = serde_json::json!({
+            "code": "unsupported_auth_version",
+            "message": "This app's Guardian client is out of date. Please update it.",
+            "meta": { "retryable": false }
+        })
+        .to_string()
+        .into_bytes();
+        let error: ClientError = tonic::Status::with_details(
+            tonic::Code::InvalidArgument,
+            "Unsupported session request format",
+            details.into(),
+        )
+        .into();
+        assert!(error.is_unsupported_auth_version());
+        assert!(!error.is_replay_rejection(), "never retried");
+        assert!(!error.is_rejected_session(), "the grant is kept");
+        assert!(!error.is_retryable());
     }
 
     #[test]
@@ -225,6 +429,58 @@ mod tests {
         assert!(status.is_not_found());
         assert!(ClientError::ServerError("Delta not found for account".into()).is_not_found());
         assert!(!ClientError::ServerError("boom".into()).is_not_found());
+    }
+
+    fn refusal_json(refusal: Option<ModuleRefusal>) -> serde_json::Value {
+        match refusal {
+            None => serde_json::Value::Null,
+            Some(ModuleRefusal::Denied {
+                module,
+                reason_code,
+                layer,
+                client_message,
+            }) => serde_json::json!({
+                "kind": "denied",
+                "module": module,
+                "reasonCode": reason_code,
+                "layer": layer,
+                "clientMessage": client_message,
+            }),
+            Some(ModuleRefusal::Unavailable { module }) => {
+                serde_json::json!({ "kind": "unavailable", "module": module })
+            }
+        }
+    }
+
+    #[test]
+    fn module_refusals_match_shared_fixture() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/guardian-client/module-refusals.json"
+        );
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+
+        for case in fixture["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let code = tonic::Code::from_i32(case["grpc"]["code"].as_i64().unwrap() as i32);
+            let err: ClientError = tonic::Status::with_details(
+                code,
+                "test",
+                case["body"].to_string().into_bytes().into(),
+            )
+            .into();
+            assert_eq!(
+                refusal_json(err.module_refusal()),
+                case["expected"]["refusal"],
+                "refusal mismatch: {name}"
+            );
+            assert_eq!(
+                err.is_retryable(),
+                case["expected"]["retryable"].as_bool().unwrap(),
+                "retryable mismatch: {name}"
+            );
+        }
     }
 
     #[test]

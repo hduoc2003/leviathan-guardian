@@ -1,12 +1,10 @@
-// diesel_derives 2.2 QueryableByName emits `field: field`; drop when diesel moves to 2.3.
-#![allow(clippy::redundant_field_names)]
-
 use crate::metadata::{
     AccountListCursor, AccountMetadata, Auth, ClearTransition, LEGACY_ACCOUNT_AUTH_FLOOR,
-    MetadataStore, NetworkConfig, ReleaseTransition,
+    MetadataStore, NetworkConfig, ReleaseTransition, SessionFloorOutcome,
 };
 use crate::schema::{account_metadata, states};
 use crate::services::account_status::{AccountStatus, PauseTransition};
+use crate::storage::postgres::TimedCheckout;
 use crate::storage::postgres::build_postgres_pool;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -15,33 +13,144 @@ use diesel::sql_types::Text;
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::scoped_futures::ScopedFutureExt;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use std::sync::Arc;
+
+diesel::define_sql_function! {
+    fn guardian_advance_wallet_floor(
+        account_id: Text,
+        signer: Text,
+        ts: diesel::sql_types::BigInt,
+        legacy_key: Text,
+    ) -> diesel::sql_types::Bool;
+}
+
+diesel::define_sql_function! {
+    fn guardian_advance_session_floor(
+        account_id: Text,
+        floor_key: Text,
+        ts: diesel::sql_types::BigInt,
+        skew_ms: diesel::sql_types::BigInt,
+        legacy_key: Text,
+    ) -> Text;
+}
 
 /// The rows the release sweep (issue #434) walks and counts: unreleased
 /// Miden accounts with no candidate in flight. One definition, so the
 /// pacing count always matches the walk. The network predicate reads the
 /// JSONB tag serde writes for `NetworkConfig` (`{"kind": "miden", ...}`).
 fn release_sweepable_rows<'a>() -> account_metadata::BoxedQuery<'a, diesel::pg::Pg> {
+    guarded_miden_rows().filter(account_metadata::has_pending_candidate.eq(false))
+}
+
+/// Unreleased Miden accounts, with or without a candidate in flight: the
+/// accounts block watch (issue #585) sorts a block's updates into.
+fn guarded_miden_rows<'a>() -> account_metadata::BoxedQuery<'a, diesel::pg::Pg> {
     account_metadata::table
         .filter(account_metadata::released_at.is_null())
-        .filter(account_metadata::has_pending_candidate.eq(false))
         .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
             "network_config->>'kind' = 'miden'",
         ))
         .into_boxed()
 }
 
+/// Default memory bound of the read-authorization metadata cache.
+pub const DEFAULT_READ_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+enum ReadLoadError {
+    Missing,
+    Failed(String),
+}
+
+/// A metadata row as of its `auth_version`.
+struct CachedMetadata {
+    auth_version: i64,
+    metadata: AccountMetadata,
+}
+
+/// Sort `ids` into the membership lists, in their order, from the guarded
+/// rows found (`account_id` → `has_pending_candidate`).
+fn membership_in_order(
+    ids: &[String],
+    pending_by_id: &std::collections::HashMap<String, bool>,
+) -> crate::metadata::ReleaseSweepMembership {
+    let mut membership = crate::metadata::ReleaseSweepMembership::default();
+    for id in ids {
+        match pending_by_id.get(id) {
+            Some(false) => membership.sweepable.push(id.clone()),
+            Some(true) => membership.pending_candidate.push(id.clone()),
+            None => {}
+        }
+    }
+    membership
+}
+
 pub struct PostgresMetadataStore {
     pool: Pool<AsyncPgConnection>,
+    read_cache: moka::future::Cache<String, Arc<CachedMetadata>>,
 }
 
 impl PostgresMetadataStore {
     pub async fn new(database_url: &str, pool_max_size: usize) -> Result<Self, String> {
         let pool = build_postgres_pool(database_url, pool_max_size).await?;
-        Ok(Self { pool })
+        Ok(Self::from_pool(pool, DEFAULT_READ_CACHE_MAX_BYTES))
     }
 
     pub async fn with_pool(pool: Pool<AsyncPgConnection>) -> Self {
-        Self { pool }
+        Self::from_pool(pool, DEFAULT_READ_CACHE_MAX_BYTES)
+    }
+
+    pub fn with_read_cache_max_bytes(self, max_bytes: u64) -> Self {
+        Self::from_pool(self.pool, max_bytes)
+    }
+
+    fn from_pool(pool: Pool<AsyncPgConnection>, read_cache_max_bytes: u64) -> Self {
+        let read_cache = moka::future::Cache::builder()
+            .max_capacity(read_cache_max_bytes)
+            .weigher(|account_id: &String, cached: &Arc<CachedMetadata>| {
+                let metadata_bytes = serde_json::to_vec(&cached.metadata)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(4096);
+                u32::try_from(account_id.len() + metadata_bytes).unwrap_or(u32::MAX)
+            })
+            .build();
+        Self { pool, read_cache }
+    }
+
+    async fn current_auth_version(&self, account_id: &str) -> Result<Option<i64>, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        account_metadata::table
+            .filter(account_metadata::account_id.eq(account_id))
+            .select(account_metadata::auth_version)
+            .first::<i64>(&mut conn)
+            .await
+            .optional()
+            .map_err(|e| format!("Failed to read auth version: {e}"))
+    }
+
+    async fn load_versioned(&self, account_id: &str) -> Result<Option<CachedMetadata>, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        let row: Option<(MetadataRow, i64)> = account_metadata::table
+            .filter(account_metadata::account_id.eq(account_id))
+            .select((MetadataRow::as_select(), account_metadata::auth_version))
+            .first(&mut conn)
+            .await
+            .optional()
+            .map_err(|e| format!("Failed to get metadata: {e}"))?;
+        row.map(|(row, auth_version)| {
+            row.try_into().map(|metadata| CachedMetadata {
+                auth_version,
+                metadata,
+            })
+        })
+        .transpose()
     }
 
     /// Clone of the underlying connection pool. Used by the
@@ -52,6 +161,18 @@ impl PostgresMetadataStore {
         self.pool.clone()
     }
 }
+
+/// Account ids whose authorized cosigners include `$1`. Each arm of the
+/// `OR` must equal its GIN index expression for the planner to use it (see
+/// [`PostgresMetadataStore::find_by_cosigner_commitment`]).
+const COSIGNER_LOOKUP_SQL: &str = "SELECT account_id FROM account_metadata \
+     WHERE COALESCE( \
+         auth -> 'MidenFalconRpo' -> 'cosigner_commitments', \
+         auth -> 'MidenEcdsa'     -> 'cosigner_commitments', \
+         '[]'::jsonb \
+     ) @> to_jsonb($1::text) \
+     OR (auth -> 'Miden' -> 'cosigners') \
+         @> jsonb_build_array(jsonb_build_object('commitment', $1::text))";
 
 /// Row shape for the cosigner-commitment lookup query. Uses `QueryableByName`
 /// because the lookup is expressed as raw SQL (`@> to_jsonb($1::text)`) rather
@@ -131,7 +252,7 @@ impl MetadataStore for PostgresMetadataStore {
     async fn get(&self, account_id: &str) -> Result<Option<AccountMetadata>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -152,7 +273,7 @@ impl MetadataStore for PostgresMetadataStore {
     async fn set(&self, metadata: AccountMetadata) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -200,10 +321,51 @@ impl MetadataStore for PostgresMetadataStore {
         Ok(())
     }
 
+    async fn create(&self, metadata: AccountMetadata) -> Result<bool, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+
+        let created_at: chrono::DateTime<chrono::Utc> = metadata
+            .created_at
+            .parse()
+            .map_err(|e| format!("Failed to parse created_at: {e}"))?;
+        let updated_at: chrono::DateTime<chrono::Utc> = metadata
+            .updated_at
+            .parse()
+            .map_err(|e| format!("Failed to parse updated_at: {e}"))?;
+        let auth_json = serde_json::to_value(&metadata.auth)
+            .map_err(|e| format!("Failed to serialize auth: {e}"))?;
+        let network_config_json = serde_json::to_value(&metadata.network_config)
+            .map_err(|e| format!("Failed to serialize network_config: {e}"))?;
+
+        let inserted = diesel::insert_into(account_metadata::table)
+            .values(&NewMetadata {
+                account_id: &metadata.account_id,
+                auth: auth_json,
+                network_config: network_config_json,
+                created_at,
+                updated_at,
+                has_pending_candidate: metadata.has_pending_candidate,
+                paused_at: metadata.paused_at,
+                paused_reason: metadata.paused_reason.clone(),
+                released_at: metadata.released_at,
+            })
+            .on_conflict(account_metadata::account_id)
+            .do_nothing()
+            .execute(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to create metadata: {e}"))?;
+
+        Ok(inserted == 1)
+    }
+
     async fn list(&self) -> Result<Vec<String>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -216,6 +378,79 @@ impl MetadataStore for PostgresMetadataStore {
         Ok(rows)
     }
 
+    async fn get_for_read(&self, account_id: &str) -> Result<Option<AccountMetadata>, String> {
+        use crate::metrics::names::READ_AUTH_LOOKUP_DURATION_SECONDS;
+        let started = std::time::Instant::now();
+        let current = self.current_auth_version(account_id).await;
+        metrics::histogram!(READ_AUTH_LOOKUP_DURATION_SECONDS)
+            .record(started.elapsed().as_secs_f64());
+        let Some(auth_version) = current? else {
+            self.read_cache.invalidate(account_id).await;
+            return Ok(None);
+        };
+
+        self.get_for_read_at(account_id, auth_version).await
+    }
+
+    /// A load coalesced onto one that started before `auth_version` was
+    /// committed can return an older copy; the row is then read again.
+    async fn get_for_read_at(
+        &self,
+        account_id: &str,
+        auth_version: i64,
+    ) -> Result<Option<AccountMetadata>, String> {
+        use crate::metrics::names::{LABEL_OUTCOME, METADATA_CACHE_REQUESTS_TOTAL};
+        let cached = self.read_cache.get(account_id).await;
+        if let Some(cached) = &cached
+            && cached.auth_version >= auth_version
+        {
+            metrics::counter!(METADATA_CACHE_REQUESTS_TOTAL, LABEL_OUTCOME => "hit").increment(1);
+            return Ok(Some(cached.metadata.clone()));
+        }
+        let outcome = if cached.is_some() { "reload" } else { "miss" };
+        metrics::counter!(METADATA_CACHE_REQUESTS_TOTAL, LABEL_OUTCOME => outcome).increment(1);
+
+        self.read_cache.invalidate(account_id).await;
+        let loaded = self
+            .read_cache
+            .try_get_with_by_ref(account_id, async {
+                match self.load_versioned(account_id).await {
+                    Ok(Some(loaded)) => Ok(Arc::new(loaded)),
+                    Ok(None) => Err(ReadLoadError::Missing),
+                    Err(error) => Err(ReadLoadError::Failed(error)),
+                }
+            })
+            .await;
+        match loaded {
+            Ok(entry) if entry.auth_version >= auth_version => Ok(Some(entry.metadata.clone())),
+            Ok(_) => {
+                self.read_cache.invalidate(account_id).await;
+                Ok(self
+                    .load_versioned(account_id)
+                    .await?
+                    .map(|loaded| loaded.metadata))
+            }
+            Err(error) => match error.as_ref() {
+                ReadLoadError::Missing => Ok(None),
+                ReadLoadError::Failed(message) => Err(message.clone()),
+            },
+        }
+    }
+
+    async fn count(&self) -> Result<u64, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        let count: i64 = account_metadata::table
+            .count()
+            .get_result(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to count accounts: {e}"))?;
+        Ok(count as u64)
+    }
+
     async fn list_paged(
         &self,
         limit: u32,
@@ -224,7 +459,7 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<Vec<AccountMetadata>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -265,7 +500,7 @@ impl MetadataStore for PostgresMetadataStore {
     async fn list_with_pending_candidates(&self) -> Result<Vec<String>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -286,7 +521,7 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<Vec<String>, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -314,33 +549,81 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<bool, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
-        let rows_updated = diesel::sql_query(
-            "INSERT INTO account_auth_state (account_id, signer_commitment, last_auth_timestamp) \
-             SELECT $1, $2, $3 \
-             WHERE NOT EXISTS ( \
-                 SELECT 1 \
-                   FROM account_auth_state legacy \
-                  WHERE legacy.account_id = $1 \
-                    AND legacy.signer_commitment = $4 \
-                    AND legacy.last_auth_timestamp >= $3 \
-             ) \
-             ON CONFLICT (account_id, signer_commitment) DO UPDATE \
-             SET last_auth_timestamp = EXCLUDED.last_auth_timestamp \
-             WHERE account_auth_state.last_auth_timestamp < EXCLUDED.last_auth_timestamp",
-        )
-        .bind::<Text, _>(account_id)
-        .bind::<Text, _>(signer_commitment)
-        .bind::<diesel::sql_types::BigInt, _>(new_timestamp)
-        .bind::<Text, _>(LEGACY_ACCOUNT_AUTH_FLOOR)
-        .execute(&mut conn)
+        let advanced: bool = diesel::select(guardian_advance_wallet_floor(
+            account_id,
+            signer_commitment,
+            new_timestamp,
+            LEGACY_ACCOUNT_AUTH_FLOOR,
+        ))
+        .get_result(&mut conn)
         .await
         .map_err(|e| format!("Failed to update last_auth_timestamp: {e}"))?;
 
-        Ok(rows_updated > 0)
+        Ok(advanced)
+    }
+
+    async fn advance_session_floor(
+        &self,
+        account_id: &str,
+        floor_key: &str,
+        timestamp: i64,
+        skew_ms: i64,
+        _clock: &dyn crate::builder::clock::Clock,
+    ) -> Result<SessionFloorOutcome, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        let outcome: String = diesel::select(guardian_advance_session_floor(
+            account_id,
+            floor_key,
+            timestamp,
+            skew_ms,
+            LEGACY_ACCOUNT_AUTH_FLOOR,
+        ))
+        .get_result(&mut conn)
+        .await
+        .map_err(|e| format!("Failed to advance session floor: {e}"))?;
+        match outcome.as_str() {
+            "advanced" => Ok(SessionFloorOutcome::Advanced),
+            "replay" => Ok(SessionFloorOutcome::Replay),
+            "outside_window" => Ok(SessionFloorOutcome::OutsideWindow),
+            "stale" => Ok(SessionFloorOutcome::Stale),
+            other => Err(format!("Unexpected session floor outcome '{other}'")),
+        }
+    }
+
+    async fn purge_session_floors(
+        &self,
+        max_age_ms: i64,
+        _clock: &dyn crate::builder::clock::Clock,
+    ) -> Result<u64, String> {
+        #[derive(QueryableByName)]
+        struct Deleted {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            deleted: i64,
+        }
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+        diesel::sql_query("SELECT guardian_raise_session_floor_fence($1)")
+            .bind::<diesel::sql_types::BigInt, _>(max_age_ms)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to raise the session floor fence: {e}"))?;
+        let row: Deleted =
+            diesel::sql_query("SELECT guardian_delete_fenced_session_floors() AS deleted")
+                .get_result(&mut conn)
+                .await
+                .map_err(|e| format!("Failed to purge session replay floors: {e}"))?;
+        Ok(row.deleted as u64)
     }
 
     async fn set_has_pending_candidate(
@@ -351,7 +634,7 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
         let updated_at: DateTime<Utc> = now
@@ -374,9 +657,15 @@ impl MetadataStore for PostgresMetadataStore {
         }
     }
 
-    /// Atomic override of the trait default: the candidate-row check and the
-    /// flag write run in one statement against one snapshot, so a raced-in
-    /// submission's flag can never be clobbered (see the trait doc).
+    /// Override of the trait default that can never clobber a raced-in
+    /// submission's flag (see the trait doc). One transaction locks the
+    /// metadata row first, the lock every candidate submission holds until
+    /// it commits, and only then runs the conditional clear. A lone
+    /// `UPDATE ... WHERE NOT EXISTS (candidate)` is not enough under READ
+    /// COMMITTED: when it waits on a submission's row lock it re-checks
+    /// only the row's own columns afterwards, while the `NOT EXISTS`
+    /// subquery keeps the statement's original snapshot and misses the
+    /// candidate that submission just committed.
     async fn clear_pending_candidate_if_none(
         &self,
         account_id: &str,
@@ -384,7 +673,7 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<(), String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -392,25 +681,41 @@ impl MetadataStore for PostgresMetadataStore {
             .parse()
             .map_err(|e| format!("Failed to parse timestamp: {e}"))?;
 
-        diesel::update(account_metadata::table)
-            .filter(account_metadata::account_id.eq(account_id))
-            .filter(account_metadata::has_pending_candidate.eq(true))
-            .filter(diesel::dsl::not(diesel::dsl::exists(
-                crate::schema::deltas::table
-                    .filter(crate::schema::deltas::account_id.eq(account_id))
-                    .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
-                        "status->>'status' = 'candidate'",
-                    )),
-            )))
-            .set((
-                account_metadata::has_pending_candidate.eq(false),
-                account_metadata::updated_at.eq(updated_at),
-            ))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| format!("Failed to clear pending-candidate flag: {e}"))?;
-
-        Ok(())
+        let account = account_id.to_string();
+        conn.transaction::<(), diesel::result::Error, _>(|conn| {
+            async move {
+                let locked: Option<String> = account_metadata::table
+                    .filter(account_metadata::account_id.eq(&account))
+                    .select(account_metadata::account_id)
+                    .for_update()
+                    .first(conn)
+                    .await
+                    .optional()?;
+                if locked.is_none() {
+                    return Ok(());
+                }
+                diesel::update(account_metadata::table)
+                    .filter(account_metadata::account_id.eq(&account))
+                    .filter(account_metadata::has_pending_candidate.eq(true))
+                    .filter(diesel::dsl::not(diesel::dsl::exists(
+                        crate::schema::deltas::table
+                            .filter(crate::schema::deltas::account_id.eq(&account))
+                            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                                "status->>'status' = 'candidate'",
+                            )),
+                    )))
+                    .set((
+                        account_metadata::has_pending_candidate.eq(false),
+                        account_metadata::updated_at.eq(updated_at),
+                    ))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            }
+            .scope_boxed()
+        })
+        .await
+        .map_err(|e| format!("Failed to clear pending-candidate flag: {e}"))
     }
 
     /// First-writer-wins pause via `COALESCE` — re-pausing a paused
@@ -423,7 +728,7 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<PauseTransition, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -494,7 +799,7 @@ impl MetadataStore for PostgresMetadataStore {
     async fn clear_pause(&self, account_id: &str) -> Result<PauseTransition, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -548,7 +853,7 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<ReleaseTransition, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -608,7 +913,7 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<ClearTransition, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -656,7 +961,7 @@ impl MetadataStore for PostgresMetadataStore {
     async fn count_release_sweep_accounts(&self) -> Result<usize, String> {
         let mut conn = self
             .pool
-            .get()
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
@@ -668,31 +973,57 @@ impl MetadataStore for PostgresMetadataStore {
         usize::try_from(count).map_err(|_| format!("negative account count {count}"))
     }
 
-    async fn find_by_cosigner_commitment(&self, commitment: &str) -> Result<Vec<String>, String> {
+    async fn filter_release_sweep_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<crate::metadata::ReleaseSweepMembership, String> {
+        if ids.is_empty() {
+            return Ok(crate::metadata::ReleaseSweepMembership::default());
+        }
         let mut conn = self
             .pool
             .get()
             .await
             .map_err(|e| format!("Failed to get connection: {e}"))?;
 
-        // The COALESCE expression must match the GIN index (see migration
-        // 2026-05-05-000001_cosigner_commitment_index/up.sql) exactly so the
-        // planner uses the index for `@>` containment lookups. EVM rows store
+        // Primary-key lookups, one bounded statement per chunk.
+        let mut pending_by_id = std::collections::HashMap::new();
+        for chunk in ids.chunks(crate::metadata::MEMBERSHIP_CHUNK) {
+            let rows: Vec<(String, bool)> = guarded_miden_rows()
+                .filter(account_metadata::account_id.eq_any(chunk.to_vec()))
+                .select((
+                    account_metadata::account_id,
+                    account_metadata::has_pending_candidate,
+                ))
+                .load(&mut conn)
+                .await
+                .map_err(|e| format!("Failed to filter guarded account ids: {e}"))?;
+            pending_by_id.extend(rows);
+        }
+        Ok(membership_in_order(ids, &pending_by_id))
+    }
+
+    async fn find_by_cosigner_commitment(&self, commitment: &str) -> Result<Vec<String>, String> {
+        let mut conn = self
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .map_err(|e| format!("Failed to get connection: {e}"))?;
+
+        // Each arm must match its GIN index expression exactly so the
+        // planner uses the index for `@>` containment lookups: the COALESCE
+        // over the single-scheme variants (migration
+        // 2026-05-05-000001_cosigner_commitment_index/up.sql) and the
+        // per-signer-scheme cosigner objects (migration
+        // 2026-10-20-000001_miden_auth_cosigner_index/up.sql). EVM rows store
         // signers under `auth.EvmEcdsa.signers` (not `cosigner_commitments`)
         // and so coalesce to `'[]'::jsonb` — they contribute zero index entries
         // and never match.
-        let rows: Vec<LookupAccountIdRow> = diesel::sql_query(
-            "SELECT account_id FROM account_metadata \
-             WHERE COALESCE( \
-                 auth -> 'MidenFalconRpo' -> 'cosigner_commitments', \
-                 auth -> 'MidenEcdsa'     -> 'cosigner_commitments', \
-                 '[]'::jsonb \
-             ) @> to_jsonb($1::text)",
-        )
-        .bind::<Text, _>(commitment)
-        .load(&mut conn)
-        .await
-        .map_err(|e| format!("Failed to find by cosigner commitment: {e}"))?;
+        let rows: Vec<LookupAccountIdRow> = diesel::sql_query(COSIGNER_LOOKUP_SQL)
+            .bind::<Text, _>(commitment)
+            .load(&mut conn)
+            .await
+            .map_err(|e| format!("Failed to find by cosigner commitment: {e}"))?;
 
         Ok(rows.into_iter().map(|r| r.account_id).collect())
     }
@@ -1031,7 +1362,11 @@ mod tests {
     }
 
     async fn insert_account_row(store: &PostgresMetadataStore, account_id: &str) {
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -1052,7 +1387,11 @@ mod tests {
         account_id: &str,
         signer_commitment: &str,
     ) -> i64 {
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         account_auth_state::table
             .filter(account_auth_state::account_id.eq(account_id))
             .filter(account_auth_state::signer_commitment.eq(signer_commitment))
@@ -1063,7 +1402,11 @@ mod tests {
     }
 
     async fn metadata_updated_at(store: &PostgresMetadataStore, account_id: &str) -> DateTime<Utc> {
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         account_metadata::table
             .filter(account_metadata::account_id.eq(account_id))
             .select(account_metadata::updated_at)
@@ -1073,7 +1416,11 @@ mod tests {
     }
 
     async fn insert_unreleased_miden_row(store: &PostgresMetadataStore, account_id: &str) {
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -1090,7 +1437,11 @@ mod tests {
     }
 
     async fn upsert_state_row(store: &PostgresMetadataStore, account_id: &str, commitment: &str) {
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO states (account_id, state_json, commitment, created_at, updated_at) \
              VALUES ($1, '{}'::jsonb, $2, now(), now()) \
@@ -1109,6 +1460,320 @@ mod tests {
         crate::testing::mocks::MockStorageBackend::new()
     }
 
+    fn falcon_metadata(account_id: &str, cosigner: &str) -> AccountMetadata {
+        let now = Utc::now().to_rfc3339();
+        AccountMetadata {
+            account_id: account_id.to_string(),
+            auth: Auth::MidenFalconRpo {
+                cosigner_commitments: vec![cosigner.to_string()],
+            },
+            network_config: NetworkConfig::miden_default(),
+            created_at: now.clone(),
+            updated_at: now,
+            has_pending_candidate: false,
+            paused_at: None,
+            paused_reason: None,
+            released_at: None,
+        }
+    }
+
+    async fn db_now_ms(store: &PostgresMetadataStore) -> i64 {
+        #[derive(QueryableByName)]
+        struct Now {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            now: i64,
+        }
+        let mut conn = store.pool.get().await.expect("conn");
+        diesel::sql_query("SELECT guardian_db_now_ms() AS now")
+            .get_result::<Now>(&mut conn)
+            .await
+            .expect("db clock")
+            .now
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn fenced_session_floors_refuse_delayed_resent_and_purged_writes() {
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let first = PostgresMetadataStore::new(&url, 2).await.expect("first");
+        let second = PostgresMetadataStore::new(&url, 2).await.expect("second");
+        let stamp = Utc::now().timestamp_micros();
+        let account_id = format!("0xfloor{stamp}");
+        let floor_key = format!("session-{:0>64x}", stamp);
+        assert!(
+            first
+                .create(falcon_metadata(&account_id, "0x1"))
+                .await
+                .unwrap()
+        );
+        let now = db_now_ms(&first).await;
+        let skew = 300_000;
+        async fn advance(
+            store: &PostgresMetadataStore,
+            account_id: &str,
+            floor_key: &str,
+            timestamp: i64,
+            skew: i64,
+        ) -> SessionFloorOutcome {
+            store
+                .advance_session_floor(
+                    account_id,
+                    floor_key,
+                    timestamp,
+                    skew,
+                    &crate::builder::clock::test::MockClock::default(),
+                )
+                .await
+                .unwrap()
+        }
+
+        assert_eq!(
+            advance(&first, &account_id, &floor_key, now - skew - 5_000, skew).await,
+            SessionFloorOutcome::OutsideWindow
+        );
+        assert_eq!(
+            advance(&first, &account_id, &floor_key, now, skew).await,
+            SessionFloorOutcome::Advanced
+        );
+        assert_eq!(
+            advance(&second, &account_id, &floor_key, now, skew).await,
+            SessionFloorOutcome::Replay,
+            "a resent write on another replica"
+        );
+
+        let any_window = i64::MAX / 4;
+        first
+            .purge_session_floors(-1_000, &crate::builder::clock::test::MockClock::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            advance(&second, &account_id, &floor_key, now, any_window).await,
+            SessionFloorOutcome::Stale,
+            "the floor was purged, the fence still refuses the write"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn every_metadata_update_raises_the_auth_version() {
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let store = PostgresMetadataStore::new(&url, 2).await.expect("store");
+        let account_id = format!("0xversion{}", Utc::now().timestamp_micros());
+        assert!(
+            store
+                .create(falcon_metadata(&account_id, "0x1"))
+                .await
+                .unwrap()
+        );
+        let version = || async {
+            store
+                .current_auth_version(&account_id)
+                .await
+                .unwrap()
+                .expect("account")
+        };
+        let mut previous = version().await;
+        let mut assert_raised = |current: i64, update: &str| {
+            assert!(current > previous, "{update} raised the version");
+            previous = current;
+        };
+
+        store
+            .set(falcon_metadata(&account_id, "0x2"))
+            .await
+            .unwrap();
+        assert_raised(version().await, "set");
+        store
+            .set_has_pending_candidate(&account_id, true, &Utc::now().to_rfc3339())
+            .await
+            .unwrap();
+        assert_raised(version().await, "set_has_pending_candidate");
+        store
+            .set_pause(&account_id, Utc::now(), "test")
+            .await
+            .unwrap();
+        assert_raised(version().await, "set_pause");
+        assert_eq!(store.current_auth_version("0xmissing").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn cached_read_metadata_reflects_a_write_through_another_replica() {
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let reader = PostgresMetadataStore::new(&url, 2).await.expect("reader");
+        let writer = PostgresMetadataStore::new(&url, 2).await.expect("writer");
+        let account_id = format!("0xcached{}", Utc::now().timestamp_micros());
+        let cosigners = |metadata: Option<AccountMetadata>| match metadata.expect("account").auth {
+            Auth::MidenFalconRpo {
+                cosigner_commitments,
+            } => cosigner_commitments,
+            other => panic!("unexpected auth {other:?}"),
+        };
+
+        assert!(reader.get_for_read(&account_id).await.unwrap().is_none());
+        assert!(
+            writer
+                .create(falcon_metadata(&account_id, "0xold"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            cosigners(reader.get_for_read(&account_id).await.unwrap()),
+            ["0xold"]
+        );
+        assert_eq!(
+            cosigners(reader.get_for_read(&account_id).await.unwrap()),
+            ["0xold"]
+        );
+
+        writer
+            .set(falcon_metadata(&account_id, "0xnew"))
+            .await
+            .unwrap();
+        assert_eq!(
+            cosigners(reader.get_for_read(&account_id).await.unwrap()),
+            ["0xnew"],
+            "a signer change through another replica is honored on the next read"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn an_account_registered_again_is_not_served_from_an_older_cached_copy() {
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let reader = PostgresMetadataStore::new(&url, 2).await.expect("reader");
+        let writer = PostgresMetadataStore::new(&url, 2).await.expect("writer");
+        let account_id = format!("0xrecreated{}", Utc::now().timestamp_micros());
+        let cosigners = |metadata: Option<AccountMetadata>| match metadata.expect("account").auth {
+            Auth::MidenFalconRpo {
+                cosigner_commitments,
+            } => cosigner_commitments,
+            other => panic!("unexpected auth {other:?}"),
+        };
+
+        assert!(
+            writer
+                .create(falcon_metadata(&account_id, "0xfirst"))
+                .await
+                .unwrap()
+        );
+        for _ in 0..3 {
+            writer
+                .set(falcon_metadata(&account_id, "0xold"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            cosigners(reader.get_for_read(&account_id).await.unwrap()),
+            ["0xold"]
+        );
+
+        let mut conn = writer.pool.get().await.unwrap();
+        diesel::sql_query("DELETE FROM account_metadata WHERE account_id = $1")
+            .bind::<Text, _>(&account_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert!(
+            writer
+                .create(falcon_metadata(&account_id, "0xnew"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            cosigners(reader.get_for_read(&account_id).await.unwrap()),
+            ["0xnew"],
+            "a row registered again outranks the copy another replica cached"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn cached_read_fails_closed_when_the_database_is_unreachable() {
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let store = PostgresMetadataStore::new(&url, 2).await.expect("store");
+        let account_id = format!("0xclosed{}", Utc::now().timestamp_micros());
+        assert!(
+            store
+                .create(falcon_metadata(&account_id, "0x1"))
+                .await
+                .unwrap()
+        );
+        assert!(store.get_for_read(&account_id).await.unwrap().is_some());
+
+        store.pool.close();
+        assert!(
+            store.get_for_read(&account_id).await.is_err(),
+            "a cached copy is never served without validating it"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn filter_release_sweep_ids_sorts_ids_across_chunk_boundaries() {
+        // Block watch (issue #585) on the SQL path: one statement per
+        // chunk of 1,000 ids; released, busy, EVM and unknown rows are
+        // sorted the way the rotation's filter sorts them, whichever chunk
+        // they land in.
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let store = PostgresMetadataStore::new(&url, 2).await.expect("store");
+        let prefix = format!("0xmember{}", Utc::now().timestamp_micros());
+        let id = |n: usize| format!("{prefix}-{n:05}");
+        // 2,500 ids asked about: three chunks. Known rows sit at both sides
+        // of each boundary.
+        let ids: Vec<String> = (0..2_500).map(id).collect();
+        let sweepable = [0, 999, 1_000, 2_499];
+        for n in sweepable {
+            insert_unreleased_miden_row(&store, &id(n)).await;
+        }
+        let busy = id(1_999);
+        insert_unreleased_miden_row(&store, &busy).await;
+        store
+            .set_has_pending_candidate(&busy, true, &Utc::now().to_rfc3339())
+            .await
+            .expect("flag the busy row");
+        let released = id(2_000);
+        insert_unreleased_miden_row(&store, &released).await;
+        upsert_state_row(&store, &released, "0xbase").await;
+        store
+            .set_released_if_state(&released, Utc::now(), "0xbase", &unused_storage())
+            .await
+            .unwrap();
+        let evm = id(1_001);
+        {
+            let mut conn = store.pool.get().await.expect("conn");
+            diesel::sql_query(
+                "INSERT INTO account_metadata \
+                 (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
+                 VALUES ($1, '{\"EvmEcdsa\":{\"signers\":[\"0xaa\"]}}'::jsonb, \
+                         '{\"kind\":\"evm\",\"chain_id\":1,\"account_address\":\"0xabc\",\"multisig_validator_address\":\"0xdef\"}'::jsonb, \
+                         now(), now(), false)",
+            )
+            .bind::<Text, _>(&evm)
+            .execute(&mut conn)
+            .await
+            .expect("insert evm metadata");
+        }
+
+        let membership = store.filter_release_sweep_ids(&ids).await.unwrap();
+        assert_eq!(
+            membership.sweepable,
+            sweepable.iter().map(|n| id(*n)).collect::<Vec<_>>()
+        );
+        assert_eq!(membership.pending_candidate, vec![busy]);
+        assert_eq!(
+            store.filter_release_sweep_ids(&[]).await.unwrap(),
+            crate::metadata::ReleaseSweepMembership::default()
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
     async fn list_release_sweep_ids_walks_in_order_and_skips_released() {
@@ -1123,9 +1788,14 @@ mod tests {
             .map(|suffix| format!("{prefix}-{suffix}"))
             .collect();
         let count_before = store.count_release_sweep_accounts().await.unwrap();
+        let accounts_before = store.count().await.unwrap();
         for id in &ids {
             insert_unreleased_miden_row(&store, id).await;
         }
+        assert_eq!(
+            store.count().await.unwrap(),
+            accounts_before + ids.len() as u64
+        );
         let released_id = format!("{prefix}-b");
         upsert_state_row(&store, &released_id, "0xbase").await;
         assert_eq!(
@@ -1144,7 +1814,11 @@ mod tests {
             .expect("flag the busy row");
         let evm_id = format!("{prefix}-ac-evm");
         {
-            let mut conn = store.pool.get().await.expect("conn");
+            let mut conn = store
+                .pool
+                .get_timed(crate::metrics::labels::PoolKind::Metadata)
+                .await
+                .expect("conn");
             diesel::sql_query(
                 "INSERT INTO account_metadata \
                  (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -1383,6 +2057,137 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn a_replica_clock_far_ahead_cannot_fence_session_writes() {
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let store = PostgresMetadataStore::new(&url, 2).await.expect("store");
+        let account_id = format!("0xahead{}", Utc::now().timestamp_micros());
+        insert_account_row(&store, &account_id).await;
+        let floor_key = crate::session::replay_floor_key(&[4; 33]);
+        let far_ahead =
+            crate::builder::clock::test::MockClock::new(Utc::now() + chrono::Duration::days(30));
+
+        store
+            .purge_session_floors(3_600_000, &far_ahead)
+            .await
+            .unwrap();
+
+        let now = Utc::now().timestamp_millis();
+        assert_eq!(
+            store
+                .advance_session_floor(
+                    &account_id,
+                    &floor_key,
+                    now,
+                    300_000,
+                    &crate::builder::clock::test::MockClock::default(),
+                )
+                .await
+                .unwrap(),
+            SessionFloorOutcome::Advanced,
+            "the fence follows the database clock, not the replica's"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn a_missing_floor_fence_row_fails_closed() {
+        #[derive(diesel::QueryableByName)]
+        struct Fence {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            watermark_ms: i64,
+        }
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let store = PostgresMetadataStore::new(&url, 2).await.expect("store");
+        let account_id = format!("0xnofence{}", Utc::now().timestamp_micros());
+        insert_account_row(&store, &account_id).await;
+        let mut conn = store.pool.get().await.expect("conn");
+        let fence: Fence = diesel::sql_query(
+            "DELETE FROM replay_fence WHERE fence = 'session_floor' RETURNING watermark_ms",
+        )
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+
+        let outcome = store
+            .advance_session_floor(
+                &account_id,
+                &crate::session::replay_floor_key(&[6; 33]),
+                Utc::now().timestamp_millis(),
+                300_000,
+                &crate::builder::clock::test::MockClock::default(),
+            )
+            .await;
+
+        diesel::sql_query(format!(
+            "INSERT INTO replay_fence (fence, watermark_ms) VALUES ('session_floor', {})",
+            fence.watermark_ms
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert!(
+            outcome.is_err(),
+            "no fence row: the write fails closed, got {outcome:?}"
+        );
+    }
+
+    /// Timestamps are relative to now: the fence is shared by every test and
+    /// only rises, so a live floor must sit above anything an earlier test
+    /// raised it to.
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn purge_removes_only_stale_session_floors() {
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let store = PostgresMetadataStore::new(&url, 2).await.expect("store");
+        let account_id = format!("0xpurge{}", Utc::now().timestamp_micros());
+        insert_account_row(&store, &account_id).await;
+        let stale = crate::session::replay_floor_key(&[2; 33]);
+        let live = crate::session::replay_floor_key(&[3; 33]);
+        let now = Utc::now().timestamp_millis();
+        let hour_ms = 3_600_000;
+        let old = now - 10 * hour_ms;
+        let recent = now + 60_000;
+        for (floor, timestamp) in [
+            ("0xaa", old),
+            (stale.as_str(), old),
+            (live.as_str(), recent),
+        ] {
+            assert!(
+                store
+                    .update_last_auth_timestamp_cas(&account_id, floor, timestamp)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        store
+            .purge_session_floors(hour_ms, &crate::builder::clock::test::MockClock::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            stored_auth_timestamp(&store, &account_id, "0xaa").await,
+            old,
+            "wallet floors are never purged"
+        );
+        assert_eq!(
+            stored_auth_timestamp(&store, &account_id, &live).await,
+            recent
+        );
+        assert!(
+            store
+                .update_last_auth_timestamp_cas(&account_id, &stale, old - 1)
+                .await
+                .unwrap(),
+            "the stale session floor is gone"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
     async fn cas_records_only_strictly_increasing_timestamps() {
         let url = test_database_url().await;
         let _guard = pg_serial_lock().lock().await;
@@ -1572,14 +2377,20 @@ mod tests {
         // Step forward only to the per-signer backfill, not through the newer
         // Miden 0.16 reset, which would delete the fixtures seeded above. The
         // `RevertedMigration` guard re-applies the remainder on drop, so it is
-        // deliberately not defused here.
+        // deliberately not defused here. The wallet floor function the store
+        // calls is installed alongside; its migration is idempotent.
         {
             let url = url.clone();
             tokio::task::spawn_blocking(move || {
                 use diesel::Connection;
+                use diesel::connection::SimpleConnection;
                 let mut conn =
                     diesel::PgConnection::establish(&url).expect("sync connection for migrate");
                 apply_per_signer_migration(&mut conn);
+                conn.batch_execute(include_str!(
+                    "../../migrations/2026-11-04-000001_advance_wallet_floor/up.sql"
+                ))
+                .expect("install the wallet floor function");
             })
             .await
             .expect("blocking migrate task");
@@ -1655,6 +2466,187 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn create_inserts_only_when_the_account_is_absent() {
+        let url = test_database_url().await;
+        let store = PostgresMetadataStore::new(&url, 2).await.expect("store");
+        let account_id = format!("0xcreate{}", Utc::now().timestamp_micros());
+        let now = Utc::now().to_rfc3339();
+        let metadata = |cosigner: &str| AccountMetadata {
+            account_id: account_id.clone(),
+            auth: Auth::MidenFalconRpo {
+                cosigner_commitments: vec![cosigner.to_string()],
+            },
+            network_config: NetworkConfig::miden_default(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            has_pending_candidate: false,
+            paused_at: None,
+            paused_reason: None,
+            released_at: None,
+        };
+        let first = format!("0x{}", "aa".repeat(32));
+        let second = format!("0x{}", "bb".repeat(32));
+
+        assert!(store.create(metadata(&first)).await.expect("first create"));
+        assert!(
+            !store
+                .create(metadata(&second))
+                .await
+                .expect("second create"),
+            "a second create for the same account must not claim it"
+        );
+        assert_eq!(
+            store
+                .get(&account_id)
+                .await
+                .expect("read")
+                .expect("row")
+                .auth,
+            metadata(&first).auth,
+            "the losing create must leave the first one's row untouched"
+        );
+
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
+        diesel::sql_query("DELETE FROM account_metadata WHERE account_id = $1")
+            .bind::<Text, _>(&account_id)
+            .execute(&mut conn)
+            .await
+            .expect("cleanup");
+    }
+
+    #[derive(diesel::QueryableByName)]
+    struct QueryPlanRow {
+        #[diesel(sql_type = Text)]
+        #[diesel(column_name = "QUERY PLAN")]
+        line: String,
+    }
+
+    /// The per-signer `Miden` auth rows are found by either cosigner, next to
+    /// single-scheme rows, and the lookup reaches them through
+    /// `idx_account_metadata_miden_cosigners` (issue #563).
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn cosigner_lookup_finds_per_signer_auth_rows_through_their_index() {
+        use guardian_shared::SignatureScheme;
+        let url = test_database_url().await;
+        let _guard = pg_serial_lock().lock().await;
+        let store = PostgresMetadataStore::new(&url, 2).await.expect("store");
+        let stamp = Utc::now().timestamp_micros();
+        let commitment = |byte: &str| format!("0x{}{:0>16x}", byte.repeat(24), stamp);
+        let (falcon, ecdsa, unknown) = (commitment("a1"), commitment("b2"), commitment("c3"));
+        let mixed_id = format!("0xmixed{stamp}");
+        let legacy_id = format!("0xlegacy{stamp}");
+        let now = Utc::now().to_rfc3339();
+        let metadata = |account_id: &str, auth: Auth| AccountMetadata {
+            account_id: account_id.to_string(),
+            auth,
+            network_config: NetworkConfig::miden_default(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            has_pending_candidate: false,
+            paused_at: None,
+            paused_reason: None,
+            released_at: None,
+        };
+        let mixed = Auth::Miden {
+            cosigners: vec![
+                crate::metadata::auth::MidenCosigner {
+                    commitment: falcon.clone(),
+                    scheme: SignatureScheme::Falcon,
+                },
+                crate::metadata::auth::MidenCosigner {
+                    commitment: ecdsa.clone(),
+                    scheme: SignatureScheme::Ecdsa,
+                },
+            ],
+            guardian_scheme: SignatureScheme::Ecdsa,
+        };
+        assert!(
+            store
+                .create(metadata(&mixed_id, mixed.clone()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .create(metadata(
+                    &legacy_id,
+                    Auth::MidenEcdsa {
+                        cosigner_commitments: vec![ecdsa.clone()],
+                    },
+                ))
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get(&mixed_id).await.unwrap().unwrap().auth, mixed);
+
+        let mut found = store.find_by_cosigner_commitment(&ecdsa).await.unwrap();
+        found.sort();
+        let mut expected = vec![legacy_id.clone(), mixed_id.clone()];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(
+            store.find_by_cosigner_commitment(&falcon).await.unwrap(),
+            vec![mixed_id.clone()]
+        );
+        assert!(
+            store
+                .find_by_cosigner_commitment(&unknown)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // With sequential scans priced out the planner must answer from the
+        // two lookup indexes, which it can only do while each arm of the
+        // query matches its index expression.
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
+        diesel::sql_query("SET enable_seqscan TO off")
+            .execute(&mut conn)
+            .await
+            .expect("disable seqscan");
+        let plan: Vec<QueryPlanRow> = diesel::sql_query(format!("EXPLAIN {COSIGNER_LOOKUP_SQL}"))
+            .bind::<Text, _>(&falcon)
+            .load(&mut conn)
+            .await
+            .expect("explain lookup");
+        let plan = plan
+            .into_iter()
+            .map(|row| row.line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        diesel::sql_query("RESET enable_seqscan")
+            .execute(&mut conn)
+            .await
+            .expect("reset seqscan");
+        assert!(
+            plan.contains("idx_account_metadata_miden_cosigners"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("idx_account_metadata_cosigner_commitments"),
+            "{plan}"
+        );
+
+        for account_id in [&mixed_id, &legacy_id] {
+            diesel::sql_query("DELETE FROM account_metadata WHERE account_id = $1")
+                .bind::<Text, _>(account_id)
+                .execute(&mut conn)
+                .await
+                .expect("cleanup");
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires Postgres; reverts and re-applies the newest migration; run ./scripts/test-postgres.sh"]
     async fn migration_preserves_floor_for_non_canonical_signer_metadata() {
         let url = test_database_url().await;
@@ -1725,8 +2717,43 @@ mod tests {
         }
     }
 
+    /// Poll `pg_stat_activity` until another backend is waiting on a lock in
+    /// a statement against `account_metadata`, panicking after 10 seconds.
+    async fn wait_until_blocked_on_account_metadata(store: &PostgresMetadataStore) {
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("observer conn");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let blocked: i64 = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "(SELECT count(*) FROM pg_stat_activity \
+                  WHERE datname = current_database() \
+                    AND pid <> pg_backend_pid() \
+                    AND wait_event_type = 'Lock' \
+                    AND query ILIKE '%account_metadata%')",
+            ))
+            .get_result(&mut conn)
+            .await
+            .expect("pg_stat_activity read");
+            if blocked > 0 {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the clear never blocked on the submission's row lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     async fn flag(store: &PostgresMetadataStore, account_id: &str) -> bool {
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         account_metadata::table
             .filter(account_metadata::account_id.eq(account_id))
             .select(account_metadata::has_pending_candidate)
@@ -1743,7 +2770,11 @@ mod tests {
         let account_id = format!("0xsetrace{}", Utc::now().timestamp_micros());
         let now = Utc::now().to_rfc3339();
 
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -1778,7 +2809,11 @@ mod tests {
             "generic metadata upsert must not clear candidate ownership",
         );
 
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         diesel::sql_query("DELETE FROM account_metadata WHERE account_id = $1")
             .bind::<Text, _>(&account_id)
             .execute(&mut conn)
@@ -1794,7 +2829,11 @@ mod tests {
         let account_id = format!("0xwedge{}", Utc::now().timestamp_micros());
         let now = Utc::now().to_rfc3339();
 
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         diesel::sql_query(
             "INSERT INTO account_metadata \
              (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
@@ -1826,7 +2865,11 @@ mod tests {
             "flag must stay set while a candidate-status delta exists",
         );
 
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
         diesel::sql_query("DELETE FROM deltas WHERE account_id = $1")
             .bind::<Text, _>(&account_id)
             .execute(&mut conn)
@@ -1843,7 +2886,104 @@ mod tests {
             "flag must clear once no candidate-status delta remains",
         );
 
-        let mut conn = store.pool.get().await.expect("conn");
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
+        diesel::sql_query("DELETE FROM account_metadata WHERE account_id = $1")
+            .bind::<Text, _>(&account_id)
+            .execute(&mut conn)
+            .await
+            .expect("cleanup");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres; run ./scripts/test-postgres.sh"]
+    async fn clear_pending_candidate_waits_for_an_in_flight_submission() {
+        let url = test_database_url().await;
+        let store = std::sync::Arc::new(PostgresMetadataStore::new(&url, 4).await.expect("store"));
+        let account_id = format!("0xclearrace{}", Utc::now().timestamp_micros());
+        let now = Utc::now().to_rfc3339();
+
+        // The state a retained candidate leaves behind: flag still set, no
+        // candidate row.
+        let mut conn = store
+            .pool
+            .get_timed(crate::metrics::labels::PoolKind::Metadata)
+            .await
+            .expect("conn");
+        diesel::sql_query(
+            "INSERT INTO account_metadata \
+             (account_id, auth, network_config, created_at, updated_at, has_pending_candidate) \
+             VALUES ($1, '{}'::jsonb, '{}'::jsonb, now(), now(), true)",
+        )
+        .bind::<Text, _>(&account_id)
+        .execute(&mut conn)
+        .await
+        .expect("insert metadata");
+
+        // A submission in the shape of `submit_candidate`: lock the metadata
+        // row, insert the candidate, set the flag, and hold the transaction
+        // open while the worker's clear runs against it.
+        let clear_store = store.clone();
+        let observer = store.clone();
+        let clear_account = account_id.clone();
+        let clear_now = now.clone();
+        let txn_account = account_id.clone();
+        let clear = conn
+            .transaction::<_, diesel::result::Error, _>(|conn| {
+                async move {
+                    account_metadata::table
+                        .filter(account_metadata::account_id.eq(&txn_account))
+                        .select(account_metadata::account_id)
+                        .for_update()
+                        .first::<String>(conn)
+                        .await?;
+                    diesel::sql_query(
+                        "INSERT INTO deltas \
+                         (account_id, nonce, prev_commitment, delta_payload, status, status_kind, status_timestamp) \
+                         VALUES ($1, 1, '0x0', '{}'::jsonb, '{\"status\":\"candidate\"}'::jsonb, 'candidate', now())",
+                    )
+                    .bind::<Text, _>(&txn_account)
+                    .execute(conn)
+                    .await?;
+                    diesel::update(account_metadata::table)
+                        .filter(account_metadata::account_id.eq(&txn_account))
+                        .set(account_metadata::has_pending_candidate.eq(true))
+                        .execute(conn)
+                        .await?;
+                    let clear = tokio::spawn(async move {
+                        clear_store
+                            .clear_pending_candidate_if_none(&clear_account, &clear_now)
+                            .await
+                    });
+                    // Commit only once the clear is observably waiting on
+                    // this transaction's row lock: a clear that started
+                    // after the commit would pass against the old
+                    // single-statement implementation too.
+                    wait_until_blocked_on_account_metadata(&observer).await;
+                    Ok(clear)
+                }
+                .scope_boxed()
+            })
+            .await
+            .expect("submission commits");
+        clear
+            .await
+            .expect("clear task")
+            .expect("clear after the submission");
+
+        assert!(
+            flag(&store, &account_id).await,
+            "a clear that raced the submission must not unset its flag",
+        );
+
+        diesel::sql_query("DELETE FROM deltas WHERE account_id = $1")
+            .bind::<Text, _>(&account_id)
+            .execute(&mut conn)
+            .await
+            .expect("cleanup deltas");
         diesel::sql_query("DELETE FROM account_metadata WHERE account_id = $1")
             .bind::<Text, _>(&account_id)
             .execute(&mut conn)

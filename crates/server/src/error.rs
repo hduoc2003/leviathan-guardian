@@ -5,6 +5,27 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::fmt;
 
+/// The reason code a generic denial reports, whichever module refused.
+pub const GENERIC_REASON_CODE: &str = "policy_denied";
+
+use guardian_shared::execution::refusal_codes;
+
+/// Why Guardian refuses to execute a proposal and leaves it to local execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalExecutionReason {
+    /// Only the client that finishes the GUARDIAN handoff can execute a guardian switch.
+    SwitchGuardian,
+}
+
+impl LocalExecutionReason {
+    /// Stable lower-snake-case `meta.reason` label.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LocalExecutionReason::SwitchGuardian => "switch_guardian",
+        }
+    }
+}
+
 /// Primary error type for GUARDIAN operations
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardianError {
@@ -63,6 +84,29 @@ pub enum GuardianError {
     RpcUnavailable(String),
     RpcValidationFailed(String),
     SignerNotAuthorized(String),
+    /// Delegated-signer (session) credentials on a wallet-only route (#219).
+    WalletSignatureRequired,
+    /// The submitted state must be the account's current on-chain state, and
+    /// the chain does not hold it yet: retry once its transaction lands.
+    StateNotOnChain {
+        submitted: String,
+    },
+    /// The delegated signer's session reached its `expires_at`.
+    SessionExpired,
+    /// The delegated signer's session was revoked by logout or revoke-all.
+    SessionRevoked,
+    /// A session request in a format this server no longer accepts (the
+    /// version 1 `x-auth-format: session`). Terminal: the client must sign
+    /// with a supported version, not retry or fall back to its wallet.
+    UnsupportedAuthVersion,
+    /// The request's timestamp is further from server time than its window
+    /// allows (60 s for session reads, 5 minutes otherwise): the client's
+    /// clock is off. Terminal until the clock is fixed, but it says nothing
+    /// about the credentials, so clients keep their session.
+    TimestampOutOfWindow {
+        drift_ms: u64,
+        window_ms: u64,
+    },
     InvalidEvmProposal(String),
     InsufficientSignatures {
         required: usize,
@@ -115,6 +159,43 @@ pub enum GuardianError {
         paused_at: DateTime<Utc>,
         paused_reason: Option<String>,
     },
+    /// A policy module refused the request. Stable code `GUARDIAN_MODULE_DENIED`, HTTP 403,
+    /// gRPC `PERMISSION_DENIED`; `module` is the operator-chosen instance id.
+    ModuleDenied {
+        module: String,
+        reason_code: String,
+        layer: String,
+        /// The module's text for the requester, already checked; only for instances with
+        /// `client_reason = "full"`.
+        client_message: Option<String>,
+    },
+    /// A denial from an instance with `client_reason = "generic"`: same code and status as
+    /// [`GuardianError::ModuleDenied`], but nothing about which module refused or why.
+    ModuleDeniedGeneric,
+    /// A fail-closed policy module could not decide. Stable code
+    /// `GUARDIAN_MODULE_UNAVAILABLE`, HTTP 503, gRPC `UNAVAILABLE`, retryable. `module` is absent
+    /// for an instance whose denials are generic, so a failure names no more than a denial would.
+    ModuleUnavailable {
+        module: Option<String>,
+    },
+    /// No policy module instance with this id. Stable code `GUARDIAN_MODULE_NOT_FOUND`, HTTP 404.
+    ModuleNotFound {
+        module: String,
+    },
+    /// The instance's catalog entry does not allow operators to disable it. Stable code
+    /// `GUARDIAN_MODULE_NOT_DISABLEABLE`, HTTP 409.
+    ModuleNotDisableable {
+        module: String,
+    },
+    /// An operator params write named the params version it was made against, and the params
+    /// have changed since. Stable code `GUARDIAN_MODULE_PARAMS_STALE`, HTTP 409. Read them
+    /// again and reapply the change.
+    ModuleParamsStale,
+    /// An operator's policy module write was refused: invalid params, a reason too long, a
+    /// module the write cannot apply to, the evaluation budget. Stable code `invalid_input`,
+    /// HTTP 400. Only operators reach it, so unlike other errors the reason goes back to them,
+    /// in `meta.detail`.
+    ModuleWriteRefused(String),
     /// A new account asked to register with a signature scheme this Guardian
     /// does not accept (`GUARDIAN_ALLOWED_ACCOUNT_SCHEMES`). Stable code
     /// `signature_scheme_not_allowed`, HTTP 403 Forbidden, gRPC
@@ -142,6 +223,60 @@ pub enum GuardianError {
     CandidateLanded {
         account_id: String,
         nonce: u64,
+    },
+    /// This server does not offer Guardian execution: no prover is
+    /// configured, the capability is disabled, or canonicalization is off. Stable code `GUARDIAN_PROVING_UNAVAILABLE`,
+    /// HTTP 409, gRPC `FAILED_PRECONDITION`.
+    ProvingUnavailable,
+    /// The proposal was created without a stored transaction request, so
+    /// only a transaction-capable party can execute it. Stable code
+    /// `GUARDIAN_PROPOSAL_MISSING_TRANSACTION_REQUEST`, HTTP 409, gRPC
+    /// `FAILED_PRECONDITION`.
+    ProposalMissingTransactionRequest,
+    /// Guardian leaves the proposal to local execution, for the reason `meta.reason` names: a
+    /// `switch_guardian` proposal, which only the client can finish (register the account at
+    /// the new GUARDIAN and switch its endpoint). Stable code
+    /// `GUARDIAN_PROPOSAL_EXECUTES_LOCALLY`, HTTP 409, gRPC `FAILED_PRECONDITION`.
+    ProposalExecutesLocally {
+        proposal_type: String,
+        reason: LocalExecutionReason,
+    },
+    /// The proposal's valid cosigner signatures are below its effective
+    /// threshold. Stable code `GUARDIAN_PROPOSAL_NOT_READY`, HTTP 409, gRPC
+    /// `FAILED_PRECONDITION`.
+    ProposalNotReady {
+        required: usize,
+        valid: usize,
+    },
+    /// A proposal's stored transaction request exceeds the per-request size cap. Stable code
+    /// `GUARDIAN_PROPOSAL_REQUEST_TOO_LARGE`, HTTP 413, gRPC `INVALID_ARGUMENT`.
+    ProposalRequestTooLarge {
+        bytes: u64,
+        limit: u64,
+    },
+    /// The account's viable proposals already hold as many request bytes as it may store.
+    /// Stable code `GUARDIAN_ACCOUNT_REQUEST_CAPACITY_EXCEEDED`, HTTP 409, gRPC
+    /// `FAILED_PRECONDITION`.
+    AccountRequestCapacityExceeded {
+        limit: u64,
+        used: u64,
+    },
+    /// Another Guardian execution holds the account's reservation. Stable
+    /// code `GUARDIAN_EXECUTION_CONFLICT`, HTTP 409, gRPC `ABORTED`;
+    /// `meta.blocking_proposal_id` names the blocker.
+    ExecutionConflict {
+        blocking_proposal_id: String,
+    },
+    /// Another request holds the account's execution lease but has not reserved the account
+    /// yet, so there is no proposal to name, or the process already admits as many executions as
+    /// `GUARDIAN_EXECUTION_MAX_CONCURRENT` allows. Stable code `GUARDIAN_EXECUTION_BUSY`, HTTP
+    /// 409, gRPC `ABORTED`, `meta.retryable: true`.
+    ExecutionBusy,
+    /// The proposal exists but was never executed by Guardian. Stable code
+    /// `GUARDIAN_EXECUTION_NOT_FOUND`, HTTP 404, gRPC `NOT_FOUND`.
+    ExecutionNotFound {
+        account_id: String,
+        proposal_id: String,
     },
 }
 
@@ -186,6 +321,12 @@ impl GuardianError {
             GuardianError::RpcUnavailable(_) => StatusCode::BAD_GATEWAY,
             GuardianError::RpcValidationFailed(_) => StatusCode::BAD_GATEWAY,
             GuardianError::SignerNotAuthorized(_) => StatusCode::FORBIDDEN,
+            GuardianError::WalletSignatureRequired => StatusCode::FORBIDDEN,
+            GuardianError::StateNotOnChain { .. } => StatusCode::CONFLICT,
+            GuardianError::SessionExpired => StatusCode::UNAUTHORIZED,
+            GuardianError::SessionRevoked => StatusCode::UNAUTHORIZED,
+            GuardianError::UnsupportedAuthVersion => StatusCode::BAD_REQUEST,
+            GuardianError::TimestampOutOfWindow { .. } => StatusCode::UNAUTHORIZED,
             GuardianError::InvalidEvmProposal(_) => StatusCode::BAD_REQUEST,
             GuardianError::InsufficientSignatures { .. } => StatusCode::BAD_REQUEST,
             GuardianError::RateLimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -201,8 +342,25 @@ impl GuardianError {
             GuardianError::DataUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             GuardianError::AccountPaused { .. } => StatusCode::CONFLICT,
             GuardianError::SignatureSchemeNotAllowed { .. } => StatusCode::FORBIDDEN,
+            GuardianError::ModuleDenied { .. } | GuardianError::ModuleDeniedGeneric => {
+                StatusCode::FORBIDDEN
+            }
+            GuardianError::ModuleUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            GuardianError::ModuleNotFound { .. } => StatusCode::NOT_FOUND,
+            GuardianError::ModuleNotDisableable { .. } => StatusCode::CONFLICT,
+            GuardianError::ModuleParamsStale => StatusCode::CONFLICT,
+            GuardianError::ModuleWriteRefused(_) => StatusCode::BAD_REQUEST,
             GuardianError::AccountReleased { .. } => StatusCode::CONFLICT,
             GuardianError::CandidateLanded { .. } => StatusCode::CONFLICT,
+            GuardianError::ProvingUnavailable => StatusCode::CONFLICT,
+            GuardianError::ProposalMissingTransactionRequest => StatusCode::CONFLICT,
+            GuardianError::ProposalExecutesLocally { .. } => StatusCode::CONFLICT,
+            GuardianError::ProposalNotReady { .. } => StatusCode::CONFLICT,
+            GuardianError::ProposalRequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            GuardianError::AccountRequestCapacityExceeded { .. } => StatusCode::CONFLICT,
+            GuardianError::ExecutionConflict { .. } => StatusCode::CONFLICT,
+            GuardianError::ExecutionBusy => StatusCode::CONFLICT,
+            GuardianError::ExecutionNotFound { .. } => StatusCode::NOT_FOUND,
         }
     }
 
@@ -233,6 +391,12 @@ impl GuardianError {
             GuardianError::RpcUnavailable(_) => tonic::Code::Unavailable,
             GuardianError::RpcValidationFailed(_) => tonic::Code::Unavailable,
             GuardianError::SignerNotAuthorized(_) => tonic::Code::PermissionDenied,
+            GuardianError::WalletSignatureRequired => tonic::Code::PermissionDenied,
+            GuardianError::StateNotOnChain { .. } => tonic::Code::FailedPrecondition,
+            GuardianError::SessionExpired => tonic::Code::Unauthenticated,
+            GuardianError::SessionRevoked => tonic::Code::Unauthenticated,
+            GuardianError::UnsupportedAuthVersion => tonic::Code::InvalidArgument,
+            GuardianError::TimestampOutOfWindow { .. } => tonic::Code::Unauthenticated,
             GuardianError::InvalidEvmProposal(_) => tonic::Code::InvalidArgument,
             GuardianError::InsufficientSignatures { .. } => tonic::Code::FailedPrecondition,
             GuardianError::RateLimitExceeded { .. } => tonic::Code::ResourceExhausted,
@@ -251,8 +415,25 @@ impl GuardianError {
             GuardianError::DataUnavailable(_) => tonic::Code::Unavailable,
             GuardianError::AccountPaused { .. } => tonic::Code::FailedPrecondition,
             GuardianError::SignatureSchemeNotAllowed { .. } => tonic::Code::PermissionDenied,
+            GuardianError::ModuleDenied { .. } | GuardianError::ModuleDeniedGeneric => {
+                tonic::Code::PermissionDenied
+            }
+            GuardianError::ModuleUnavailable { .. } => tonic::Code::Unavailable,
+            GuardianError::ModuleNotFound { .. } => tonic::Code::NotFound,
+            GuardianError::ModuleNotDisableable { .. } => tonic::Code::FailedPrecondition,
+            GuardianError::ModuleParamsStale => tonic::Code::Aborted,
+            GuardianError::ModuleWriteRefused(_) => tonic::Code::InvalidArgument,
             GuardianError::AccountReleased { .. } => tonic::Code::FailedPrecondition,
             GuardianError::CandidateLanded { .. } => tonic::Code::FailedPrecondition,
+            GuardianError::ProvingUnavailable => tonic::Code::FailedPrecondition,
+            GuardianError::ProposalMissingTransactionRequest => tonic::Code::FailedPrecondition,
+            GuardianError::ProposalExecutesLocally { .. } => tonic::Code::FailedPrecondition,
+            GuardianError::ProposalNotReady { .. } => tonic::Code::FailedPrecondition,
+            GuardianError::ProposalRequestTooLarge { .. } => tonic::Code::InvalidArgument,
+            GuardianError::AccountRequestCapacityExceeded { .. } => tonic::Code::FailedPrecondition,
+            GuardianError::ExecutionConflict { .. } => tonic::Code::Aborted,
+            GuardianError::ExecutionBusy => tonic::Code::Aborted,
+            GuardianError::ExecutionNotFound { .. } => tonic::Code::NotFound,
         }
     }
 
@@ -287,6 +468,12 @@ impl GuardianError {
             GuardianError::RpcUnavailable(_) => "rpc_unavailable",
             GuardianError::RpcValidationFailed(_) => "rpc_validation_failed",
             GuardianError::SignerNotAuthorized(_) => "signer_not_authorized",
+            GuardianError::WalletSignatureRequired => "wallet_signature_required",
+            GuardianError::StateNotOnChain { .. } => "state_not_on_chain",
+            GuardianError::SessionExpired => "session_expired",
+            GuardianError::SessionRevoked => "session_revoked",
+            GuardianError::UnsupportedAuthVersion => "unsupported_auth_version",
+            GuardianError::TimestampOutOfWindow { .. } => "timestamp_out_of_window",
             GuardianError::InvalidEvmProposal(_) => "invalid_evm_proposal",
             GuardianError::InsufficientSignatures { .. } => "insufficient_signatures",
             GuardianError::RateLimitExceeded { .. } => "rate_limit_exceeded",
@@ -300,8 +487,33 @@ impl GuardianError {
             GuardianError::DataUnavailable(_) => "data_unavailable",
             GuardianError::AccountPaused { .. } => "GUARDIAN_ACCOUNT_PAUSED",
             GuardianError::SignatureSchemeNotAllowed { .. } => "signature_scheme_not_allowed",
+            GuardianError::ModuleDenied { .. } | GuardianError::ModuleDeniedGeneric => {
+                "GUARDIAN_MODULE_DENIED"
+            }
+            GuardianError::ModuleUnavailable { .. } => "GUARDIAN_MODULE_UNAVAILABLE",
+            GuardianError::ModuleNotFound { .. } => "GUARDIAN_MODULE_NOT_FOUND",
+            GuardianError::ModuleNotDisableable { .. } => "GUARDIAN_MODULE_NOT_DISABLEABLE",
+            GuardianError::ModuleParamsStale => "GUARDIAN_MODULE_PARAMS_STALE",
+            GuardianError::ModuleWriteRefused(_) => "invalid_input",
             GuardianError::AccountReleased { .. } => "GUARDIAN_ACCOUNT_RELEASED",
             GuardianError::CandidateLanded { .. } => "GUARDIAN_CANDIDATE_LANDED",
+            GuardianError::ProvingUnavailable => refusal_codes::PROVING_UNAVAILABLE,
+            GuardianError::ProposalMissingTransactionRequest => {
+                refusal_codes::PROPOSAL_MISSING_TRANSACTION_REQUEST
+            }
+            GuardianError::ProposalExecutesLocally { .. } => {
+                refusal_codes::PROPOSAL_EXECUTES_LOCALLY
+            }
+            GuardianError::ProposalNotReady { .. } => refusal_codes::PROPOSAL_NOT_READY,
+            GuardianError::ProposalRequestTooLarge { .. } => {
+                refusal_codes::PROPOSAL_REQUEST_TOO_LARGE
+            }
+            GuardianError::AccountRequestCapacityExceeded { .. } => {
+                refusal_codes::ACCOUNT_REQUEST_CAPACITY_EXCEEDED
+            }
+            GuardianError::ExecutionConflict { .. } => refusal_codes::EXECUTION_CONFLICT,
+            GuardianError::ExecutionBusy => refusal_codes::EXECUTION_BUSY,
+            GuardianError::ExecutionNotFound { .. } => refusal_codes::EXECUTION_NOT_FOUND,
         }
     }
 
@@ -361,6 +573,24 @@ impl GuardianError {
             GuardianError::InsufficientOperatorPermission { .. } => {
                 "You don't have permission to do that."
             }
+            GuardianError::WalletSignatureRequired => {
+                "This action needs your wallet's signature, not the session's. Please sign with your wallet."
+            }
+            GuardianError::StateNotOnChain { .. } => {
+                "The account's latest transaction hasn't reached the chain yet. Please try again shortly."
+            }
+            GuardianError::SessionExpired => {
+                "Your Guardian session has expired. Please start a new session."
+            }
+            GuardianError::SessionRevoked => {
+                "Your Guardian session was ended. Please start a new session."
+            }
+            GuardianError::UnsupportedAuthVersion => {
+                "This app's Guardian client is out of date. Please update it."
+            }
+            GuardianError::TimestampOutOfWindow { .. } => {
+                "Your device's clock is off. Please set it to the correct time and try again."
+            }
             GuardianError::ProposalAlreadySigned { .. } => {
                 "You've already signed this transaction."
             }
@@ -377,6 +607,22 @@ impl GuardianError {
             GuardianError::AccountPaused { .. } => {
                 "This account is paused and can't approve transactions right now."
             }
+            GuardianError::ModuleDenied { .. } | GuardianError::ModuleDeniedGeneric => {
+                "This Guardian's policy doesn't allow this request."
+            }
+            GuardianError::ModuleUnavailable { .. } => {
+                "A policy check is unavailable right now. Please try again shortly."
+            }
+            GuardianError::ModuleNotFound { .. } => "That policy module doesn't exist.",
+            GuardianError::ModuleNotDisableable { .. } => {
+                "That policy module can't be switched off from the dashboard."
+            }
+            GuardianError::ModuleParamsStale => {
+                "Those policy settings changed since you loaded them. Reload and apply your change again."
+            }
+            GuardianError::ModuleWriteRefused(_) => {
+                "Guardian refused that policy module request; the details say why."
+            }
             GuardianError::SignatureSchemeNotAllowed { .. } => {
                 "This Guardian doesn't accept new accounts with that signature scheme."
             }
@@ -385,6 +631,36 @@ impl GuardianError {
             }
             GuardianError::CandidateLanded { .. } => {
                 "This transaction already went through, so it can't be abandoned."
+            }
+            GuardianError::ProvingUnavailable => {
+                "This Guardian doesn't execute transactions. Execute it from your wallet instead."
+            }
+            GuardianError::ProposalMissingTransactionRequest => {
+                "This transaction wasn't created for Guardian to execute. Execute it from your wallet instead."
+            }
+            GuardianError::ProposalExecutesLocally {
+                reason: LocalExecutionReason::SwitchGuardian,
+                ..
+            } => {
+                "A guardian switch is executed by the wallet that finishes the handoff. Execute it from your wallet instead."
+            }
+            GuardianError::ProposalNotReady { .. } => {
+                "This transaction still needs more signatures."
+            }
+            GuardianError::ProposalRequestTooLarge { .. } => {
+                "This transaction is too large for Guardian to store."
+            }
+            GuardianError::AccountRequestCapacityExceeded { .. } => {
+                "This account has too many large pending transactions. Finish or cancel one first."
+            }
+            GuardianError::ExecutionConflict { .. } => {
+                "Guardian is already executing another transaction for this account."
+            }
+            GuardianError::ExecutionBusy => {
+                "Guardian can't start this execution right now. Try again shortly."
+            }
+            GuardianError::ExecutionNotFound { .. } => {
+                "Guardian hasn't been asked to execute this transaction."
             }
             GuardianError::AccountDataUnavailable(_) => {
                 "This account's data is temporarily unavailable. Please try again."
@@ -421,8 +697,11 @@ impl GuardianError {
                 | GuardianError::SigningError(_)
                 | GuardianError::RpcUnavailable(_)
                 | GuardianError::RpcValidationFailed(_)
+                | GuardianError::StateNotOnChain { .. }
                 | GuardianError::RateLimitExceeded { .. }
                 | GuardianError::DataUnavailable(_)
+                | GuardianError::ModuleUnavailable { .. }
+                | GuardianError::ExecutionBusy
         )
     }
 }
@@ -523,6 +802,27 @@ impl fmt::Display for GuardianError {
             GuardianError::RpcUnavailable(msg) => write!(f, "RPC unavailable: {msg}"),
             GuardianError::RpcValidationFailed(msg) => write!(f, "RPC validation failed: {msg}"),
             GuardianError::SignerNotAuthorized(msg) => write!(f, "Signer not authorized: {msg}"),
+            GuardianError::WalletSignatureRequired => write!(
+                f,
+                "Wallet signature required: delegated-signer credentials are not accepted on this route"
+            ),
+            GuardianError::StateNotOnChain { submitted } => write!(
+                f,
+                "State {submitted} is not the account's on-chain state yet; retry once its transaction lands"
+            ),
+            GuardianError::SessionExpired => write!(f, "Session expired"),
+            GuardianError::SessionRevoked => write!(f, "Session revoked"),
+            GuardianError::UnsupportedAuthVersion => write!(
+                f,
+                "Unsupported session request format; sign with x-auth-format: session-v2"
+            ),
+            GuardianError::TimestampOutOfWindow {
+                drift_ms,
+                window_ms,
+            } => write!(
+                f,
+                "Request timestamp outside allowed window: {drift_ms}ms drift (max {window_ms}ms)"
+            ),
             GuardianError::InvalidEvmProposal(msg) => write!(f, "Invalid EVM proposal: {msg}"),
             GuardianError::InsufficientSignatures { required, got } => {
                 write!(f, "Insufficient signatures: required {required}, got {got}")
@@ -554,6 +854,42 @@ impl fmt::Display for GuardianError {
                 Some(reason) => write!(f, "Account is paused: {reason}"),
                 None => write!(f, "Account is paused"),
             },
+            GuardianError::ModuleDenied {
+                module,
+                reason_code,
+                layer,
+                ..
+            } => write!(
+                f,
+                "Policy module '{module}' denied the request ({layer} layer): {reason_code}"
+            ),
+            GuardianError::ModuleDeniedGeneric => {
+                write!(f, "A policy module denied the request (generic denial)")
+            }
+            GuardianError::ModuleUnavailable {
+                module: Some(module),
+            } => {
+                write!(f, "Policy module '{module}' is unavailable")
+            }
+            GuardianError::ModuleUnavailable { module: None } => {
+                write!(f, "A policy module is unavailable")
+            }
+            GuardianError::ModuleNotFound { module } => {
+                write!(f, "Policy module '{module}' not found")
+            }
+            GuardianError::ModuleWriteRefused(detail) => {
+                write!(f, "Policy module write refused: {detail}")
+            }
+            GuardianError::ModuleParamsStale => write!(
+                f,
+                "Module params changed since the version this write was made against"
+            ),
+            GuardianError::ModuleNotDisableable { module } => {
+                write!(
+                    f,
+                    "Policy module '{module}' cannot be disabled by an operator"
+                )
+            }
             GuardianError::SignatureSchemeNotAllowed {
                 scheme,
                 allowed_schemes,
@@ -572,6 +908,51 @@ impl fmt::Display for GuardianError {
                 "Candidate at nonce {nonce} for account '{}' already \
                  landed on-chain; cannot abandon",
                 crate::account_address::display(account_id)
+            ),
+            GuardianError::ProvingUnavailable => {
+                write!(f, "Guardian execution is not available on this server")
+            }
+            GuardianError::ProposalMissingTransactionRequest => write!(
+                f,
+                "Proposal carries no stored transaction request and cannot be executed by Guardian"
+            ),
+            GuardianError::ProposalExecutesLocally {
+                proposal_type,
+                reason: LocalExecutionReason::SwitchGuardian,
+            } => write!(
+                f,
+                "A {proposal_type} proposal is executed by the client that finishes the GUARDIAN \
+                 handoff; execute it locally"
+            ),
+            GuardianError::ProposalNotReady { required, valid } => write!(
+                f,
+                "Proposal is not ready: {valid} valid cosigner signatures, {required} required"
+            ),
+            GuardianError::ProposalRequestTooLarge { bytes, limit } => write!(
+                f,
+                "The stored transaction request is {bytes} bytes; the limit is {limit}"
+            ),
+            GuardianError::AccountRequestCapacityExceeded { limit, used } => write!(
+                f,
+                "The account's pending proposals already store {used} of {limit} request bytes"
+            ),
+            GuardianError::ExecutionConflict {
+                blocking_proposal_id,
+            } => write!(
+                f,
+                "Account is reserved by the execution of proposal '{blocking_proposal_id}'"
+            ),
+            GuardianError::ExecutionBusy => write!(
+                f,
+                "Another request holds the account's execution lease and has not reserved it yet, or \
+                 the server runs its maximum number of executions"
+            ),
+            GuardianError::ExecutionNotFound {
+                account_id,
+                proposal_id,
+            } => write!(
+                f,
+                "No execution of proposal '{proposal_id}' for account '{account_id}'"
             ),
         }
     }
@@ -635,11 +1016,44 @@ struct ErrorMeta {
     /// `signature_scheme_not_allowed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     allowed_schemes: Option<Vec<String>>,
+    /// Policy module instance id. Populated only for `GUARDIAN_MODULE_DENIED` and
+    /// `GUARDIAN_MODULE_UNAVAILABLE`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    module: Option<String>,
+    /// Machine-readable denial reason. Populated only for `GUARDIAN_MODULE_DENIED`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<String>,
+    /// `global` or `account`: which parameter layer denied. Only for `GUARDIAN_MODULE_DENIED`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer: Option<String>,
+    /// The denying module's text for the requester. Only for a full `GUARDIAN_MODULE_DENIED`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_message: Option<String>,
     /// RFC 3339 UTC timestamp of the guardian-switch release. Populated
     /// only for `GUARDIAN_ACCOUNT_RELEASED`.
     #[serde(skip_serializing_if = "Option::is_none")]
     released_at: Option<String>,
+    /// Proposal whose execution holds the account's reservation. Populated
+    /// only for `GUARDIAN_EXECUTION_CONFLICT`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocking_proposal_id: Option<String>,
+    /// Proposal type Guardian refuses to execute. Populated only for
+    /// `GUARDIAN_PROPOSAL_EXECUTES_LOCALLY`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposal_type: Option<String>,
+    /// Why the request was refused: `switch_guardian` for
+    /// `GUARDIAN_PROPOSAL_EXECUTES_LOCALLY`. Absent for every other error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    /// Why an operator's policy module write was refused. Populated only for that refusal
+    /// (`invalid_input` from a module route).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
+
+/// Longest `meta.detail` a module write refusal carries. The reason can include a module's own
+/// validation message, which a third-party module controls.
+const MODULE_WRITE_DETAIL_MAX_CHARS: usize = 1000;
 
 /// The single error object on the wire: `{ code, message, meta }`. Identical
 /// shape on the HTTP error body and the gRPC `Status.details` (feature
@@ -698,6 +1112,40 @@ impl GuardianError {
             } => (Some(scheme.clone()), Some(allowed_schemes.clone())),
             _ => (None, None),
         };
+        let client_message = match self {
+            GuardianError::ModuleDenied { client_message, .. } => client_message.clone(),
+            _ => None,
+        };
+        let (module, reason_code, layer) = match self {
+            GuardianError::ModuleDenied {
+                module,
+                reason_code,
+                layer,
+                ..
+            } => (
+                Some(module.clone()),
+                Some(reason_code.clone()),
+                Some(layer.clone()),
+            ),
+            GuardianError::ModuleDeniedGeneric => (None, Some(GENERIC_REASON_CODE.into()), None),
+            GuardianError::ModuleUnavailable { module } => (module.clone(), None, None),
+            GuardianError::ModuleNotFound { module } => (Some(module.clone()), None, None),
+            GuardianError::ModuleNotDisableable { module } => (Some(module.clone()), None, None),
+            _ => (None, None, None),
+        };
+        let blocking_proposal_id = match self {
+            GuardianError::ExecutionConflict {
+                blocking_proposal_id,
+            } => Some(blocking_proposal_id.clone()),
+            _ => None,
+        };
+        let (proposal_type, reason) = match self {
+            GuardianError::ProposalExecutesLocally {
+                proposal_type,
+                reason,
+            } => (Some(proposal_type.clone()), Some(reason.as_str())),
+            _ => (None, None),
+        };
         ErrorMeta {
             retryable: self.retryable(),
             retry_after_secs,
@@ -707,6 +1155,19 @@ impl GuardianError {
             scheme,
             allowed_schemes,
             released_at,
+            module,
+            reason_code,
+            layer,
+            client_message,
+            blocking_proposal_id,
+            proposal_type,
+            reason,
+            detail: match self {
+                GuardianError::ModuleWriteRefused(detail) => {
+                    Some(detail.chars().take(MODULE_WRITE_DETAIL_MAX_CHARS).collect())
+                }
+                _ => None,
+            },
         }
     }
 
@@ -726,7 +1187,9 @@ impl IntoResponse for GuardianError {
     fn into_response(self) -> Response {
         let status = self.http_status();
         // FR-003: the diagnostic Display string is logged for operators, never
-        // returned on the wire (removes the disclosure risk by construction).
+        // returned on the wire (removes the disclosure risk by construction). The one
+        // exception is `ModuleWriteRefused`, which only operators reach: its reason goes
+        // out in `meta.detail`, capped, never through Display.
         if status.is_server_error() {
             tracing::error!(code = self.code(), detail = %self, "guardian error (HTTP 5xx)");
         } else {
@@ -1033,6 +1496,30 @@ mod tests {
     }
 
     #[test]
+    fn a_generic_module_denial_names_nothing_but_the_generic_reason() {
+        let body = serde_json::to_value(GuardianError::ModuleDeniedGeneric.error_body()).unwrap();
+        assert_eq!(body["code"], "GUARDIAN_MODULE_DENIED");
+        assert_eq!(
+            body["meta"],
+            serde_json::json!({ "retryable": false, "reason_code": "policy_denied" })
+        );
+        assert_eq!(
+            GuardianError::ModuleDeniedGeneric.http_status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let full = GuardianError::ModuleDenied {
+            module: "caps".into(),
+            reason_code: "amount_cap_exceeded".into(),
+            layer: "account".into(),
+            client_message: Some("Ask your treasury admin.".into()),
+        };
+        let body = serde_json::to_value(full.error_body()).unwrap();
+        assert_eq!(body["meta"]["module"], "caps");
+        assert_eq!(body["meta"]["client_message"], "Ask your treasury admin.");
+    }
+
+    #[test]
     fn signature_scheme_not_allowed_meta_names_the_scheme_and_allowed_set() {
         let body = serde_json::to_value(scheme_not_allowed().error_body()).unwrap();
         assert_eq!(body["code"], "signature_scheme_not_allowed");
@@ -1248,6 +1735,29 @@ mod tests {
     }
 
     // --- IntoResponse / tonic::Status ---
+
+    #[test]
+    fn a_module_write_refusal_tells_the_operator_why_in_meta_only() {
+        let refusal = GuardianError::ModuleWriteRefused("module caps: cap is not a number".into());
+        let body = serde_json::to_value(refusal.error_body()).unwrap();
+        assert_eq!(body["code"], "invalid_input");
+        assert_eq!(body["meta"]["detail"], "module caps: cap is not a number");
+        assert!(!body["message"].as_str().unwrap().contains("caps"));
+        let other =
+            serde_json::to_value(GuardianError::InvalidInput("/var/secret".into()).error_body())
+                .unwrap();
+        assert!(
+            other["meta"].get("detail").is_none(),
+            "no other error carries a detail"
+        );
+        let long = GuardianError::ModuleWriteRefused("x".repeat(5_000));
+        let body = serde_json::to_value(long.error_body()).unwrap();
+        assert_eq!(
+            body["meta"]["detail"].as_str().unwrap().chars().count(),
+            MODULE_WRITE_DETAIL_MAX_CHARS,
+            "a module's message cannot make the response arbitrarily large"
+        );
+    }
 
     #[test]
     fn into_response_returns_correct_status() {
@@ -1541,6 +2051,12 @@ mod tests {
             GuardianError::RpcUnavailable("https://rpc.internal:8080".into()),
             GuardianError::RpcValidationFailed("https://rpc.internal".into()),
             GuardianError::SignerNotAuthorized("0xSIGNER".into()),
+            GuardianError::WalletSignatureRequired,
+            GuardianError::StateNotOnChain {
+                submitted: "0xSTATE".into(),
+            },
+            GuardianError::SessionExpired,
+            GuardianError::SessionRevoked,
             GuardianError::InvalidEvmProposal("0xCALLDATA".into()),
             GuardianError::InsufficientSignatures {
                 required: 3,
@@ -1568,6 +2084,10 @@ mod tests {
             GuardianError::CandidateLanded {
                 account_id: "0xDEADBEEFACCOUNT".into(),
                 nonce: 42,
+            },
+            GuardianError::TimestampOutOfWindow {
+                drift_ms: 61_000,
+                window_ms: 60_000,
             },
         ]
     }

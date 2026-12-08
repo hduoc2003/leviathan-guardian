@@ -38,11 +38,17 @@ interface BaseProposalMetadata {
   saltHex?: string;
   requiredSignatures?: number;
   /**
-   * Base64-serialized Miden `ChainAnchor` at the block the proposal's
-   * transaction summary binds, the proposer's sync height when it built the
-   * request. Required, and checked against the summary's block commitment: a
-   * rebuild binds the block it names. The proposal executes at the chain tip,
-   * not at the anchor; 0.18.0-rc.1 clients still re-execute at it.
+   * The block the proposal's transaction summary binds: the proposer's sync
+   * height when it built the request, or the block a custom producer's request
+   * names. Not signed: this SDK reads the block from the summary and refuses a
+   * proposal whose value disagrees (`BoundBlockMismatchError`), as the Rust SDK
+   * does. Every proposal this SDK creates writes it.
+   */
+  boundBlockNum?: number;
+  /**
+   * Legacy: the base64 Miden `ChainAnchor` 0.18 clients wrote instead of
+   * `boundBlockNum`. This SDK never sets or reads it; the codec passes it
+   * through so an old proposal exports and imports unchanged.
    */
   chainAnchor?: string;
 }
@@ -51,6 +57,17 @@ export interface UpdateSignersProposalMetadata extends BaseProposalMetadata {
   proposalType: 'add_signer' | 'remove_signer' | 'change_threshold';
   targetThreshold: number;
   targetSignerCommitments: string[];
+  /**
+   * The scheme of each target signer (`'falcon'` / `'ecdsa'`), index-aligned with
+   * `targetSignerCommitments`; `signerSchemes` on the wire. Absent, every target signer takes
+   * the scheme the account stores for the first approver the proposal keeps (the first
+   * approver when it keeps none), which is what a proposal from before per-signer schemes
+   * wrote when it rewrote no approver. This SDK, like the Rust SDK, omits it only when every
+   * target signer uses the proposer's scheme and that rule reads them back. Kept as served and
+   * parsed when the proposal is rebuilt, so a malformed entry fails that proposal's
+   * verification rather than the listing.
+   */
+  targetSignerSchemes?: string[];
 }
 
 export interface SwitchGuardianProposalMetadata extends BaseProposalMetadata {

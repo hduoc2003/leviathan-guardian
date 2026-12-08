@@ -31,6 +31,8 @@ use crate::storage::postgres::{self, PostgresService};
 const ENV_DB_POOL_MAX_SIZE: &str = "GUARDIAN_DB_POOL_MAX_SIZE";
 #[cfg(feature = "postgres")]
 const ENV_METADATA_DB_POOL_MAX_SIZE: &str = "GUARDIAN_METADATA_DB_POOL_MAX_SIZE";
+#[cfg(feature = "postgres")]
+const ENV_METADATA_CACHE_MAX_BYTES: &str = "GUARDIAN_METADATA_CACHE_MAX_BYTES";
 
 /// Builder for creating the storage backend and metadata store.
 #[derive(Default)]
@@ -121,7 +123,9 @@ impl StorageMetadataBuilder {
             let migration_url = postgres::preflight_tls(raw_url)?;
             postgres::run_migrations(&migration_url).await?;
             let storage = PostgresService::new(raw_url, database_pool_max_size).await?;
-            let metadata = PostgresMetadataStore::new(raw_url, metadata_pool_max_size).await?;
+            let metadata = PostgresMetadataStore::new(raw_url, metadata_pool_max_size)
+                .await?
+                .with_read_cache_max_bytes(resolve_cache_max_bytes()?);
             let auditor: SharedAuditor = Arc::new(PostgresAuditor::new(metadata.pool_handle()));
 
             let (storage, cipher) = wrap_with_encryption(storage).await?;
@@ -147,6 +151,12 @@ impl StorageMetadataBuilder {
                 .metadata_path
                 .ok_or_else(|| "GUARDIAN_METADATA_PATH is required".to_string())?;
 
+            let read_records = crate::coordination::FileReadRecords::open(
+                &metadata_path.join("session_read_seen"),
+            )?;
+            // Block watch keeps its cursor next to the metadata, so a
+            // restart resumes the feed where it stopped (issue #585).
+            let block_watch_dir = metadata_path.join("block_watch");
             let storage = FilesystemService::new(storage_path).await?;
             let metadata = FilesystemMetadataStore::new(metadata_path).await?;
             // Filesystem-only deployment: no Postgres for `admin_actions`.
@@ -162,7 +172,11 @@ impl StorageMetadataBuilder {
             // The in-memory stats store never touches disk, so the
             // cipher is not needed on this path.
             let (storage, _cipher) = wrap_with_encryption(storage).await?;
-            let coordination = crate::coordination::CoordinationHandles::in_memory();
+            let mut coordination =
+                crate::coordination::CoordinationHandles::in_memory_with_block_watch_dir(
+                    block_watch_dir,
+                )?;
+            coordination.read_records = Arc::new(read_records);
 
             Ok((storage, Arc::new(metadata), auditor, coordination))
         }
@@ -343,6 +357,21 @@ fn resolve_pool_size(
                 Err(format!("{env_var_name} must contain valid UTF-8"))
             }
         },
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn resolve_cache_max_bytes() -> Result<u64, String> {
+    match std::env::var(ENV_METADATA_CACHE_MAX_BYTES) {
+        Ok(value) => value.trim().parse::<u64>().map_err(|_| {
+            format!("{ENV_METADATA_CACHE_MAX_BYTES} must be a non-negative integer, got '{value}'")
+        }),
+        Err(std::env::VarError::NotPresent) => {
+            Ok(crate::metadata::postgres::DEFAULT_READ_CACHE_MAX_BYTES)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{ENV_METADATA_CACHE_MAX_BYTES} must contain valid UTF-8"
+        )),
     }
 }
 
@@ -530,6 +559,49 @@ mod tests {
         let _env = EncEnvGuard::clear().set(ENV_KEY_FILE, "/nonexistent/guardian-keys.json");
         let result = resolve_storage_key_provider().await;
         assert!(matches!(&result, Err(message) if message.contains("unavailable")));
+    }
+
+    #[tokio::test]
+    async fn storage_wrapped_without_a_key_source_stores_a_delta_as_given() {
+        use crate::delta_object::{DeltaObject, DeltaStatus};
+        use crate::delta_summary::{DashboardDeltaCategory, DeltaMetadata, NoteCounts};
+        use crate::storage::filesystem::FilesystemService;
+
+        let _lock = ENCRYPTION_ENV_LOCK.lock().await;
+        let _env = EncEnvGuard::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let open = || FilesystemService::new(dir.path().to_path_buf());
+        let delta = DeltaObject {
+            account_id: "acct1".to_string(),
+            nonce: 1,
+            delta_payload: serde_json::json!({ "move": 1 }),
+            status: DeltaStatus::canonical("2026-11-19T10:00:00Z".to_string()),
+            metadata: Some(
+                DeltaMetadata {
+                    category: DashboardDeltaCategory::AssetTransfer,
+                    assets: Vec::new(),
+                    counterparty: None,
+                    note_counts: NoteCounts::default(),
+                    proposal: None,
+                    modules: None,
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let stored = serde_json::to_value(&delta).unwrap();
+
+        let (storage, cipher) = wrap_with_encryption(open().await.unwrap()).await.unwrap();
+        storage.submit_delta(&delta).await.unwrap();
+
+        assert!(cipher.is_none());
+        let raw = open().await.unwrap();
+        for read in [
+            raw.pull_delta("acct1", 1).await.unwrap(),
+            storage.pull_delta("acct1", 1).await.unwrap(),
+        ] {
+            assert_eq!(serde_json::to_value(&read).unwrap(), stored);
+        }
     }
 
     #[test]

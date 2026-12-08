@@ -1,18 +1,38 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { isProposalActionable, type Proposal } from './types/proposal.js';
+import { isProposalActionable, type Proposal, type ProposalType } from './types/proposal.js';
+import type { ProcedureName } from './procedures.js';
 import { Multisig } from './multisig.js';
-import { GuardianHttpClient, type Signer } from '@openzeppelin/guardian-client';
+import {
+  GuardianExecutionRefusedError,
+  LocalExecutionRequiredError,
+  ProposalNotHeldLocallyError,
+} from './multisig/guardianExecution.js';
+import {
+  GuardianMixedSchemesUnsupportedError,
+  KeySchemeMismatchError,
+  SignerSchemeMismatchError,
+} from './account/signers.js';
+import {
+  GuardianHttpClient,
+  GuardianHttpError,
+  type ProposalExecution,
+  type Signer,
+} from '@openzeppelin/guardian-client';
+import { BoundBlockMismatchError } from './multisig/authArgErrors.js';
 import {
   buildUpdateProcedureThresholdTransactionRequest,
   buildUpdateGuardianTransactionRequest,
   buildUpdateSignersTransactionRequest,
-  chainAnchorFromBase64,
-  executeForSummary,
   executeForSummaryAtTip,
   isStaleChainError,
   prepareTipExecution,
+  requestBoundBlockNum,
   syncToBoundBlock,
   summaryApprovalExpirationBlockNum,
+  summaryBoundBlockNum,
   summarySalt,
 } from './transaction.js';
 
@@ -62,22 +82,23 @@ vi.mock('./recovery/publicNoteBackfill.js', () => ({
   backfillPublicNotesByTag: mockBackfillPublicNotesByTag,
 }));
 
-const { MOCK_CHAIN_ANCHOR_B64, MOCK_SALT_HEX, MOCK_ANCHOR_BLOCK_NUM, createMockChainAnchor } = vi.hoisted(() => {
+const {
+  MOCK_CHAIN_ANCHOR_B64,
+  MOCK_SALT_HEX,
+  MOCK_BOUND_BLOCK_NUM,
+} = vi.hoisted(() => {
   const MOCK_CHAIN_ANCHOR_B64 = 'bW9jay1jaGFpbi1hbmNob3I=';
-  // A rebuildable proposal carries its salt as well as its anchor: the request declares
+  // A rebuildable proposal carries its salt as well as its bound block: the request declares
   // the salt and miden-client commits it into the auth arg, so the summary holds a
   // commitment that cannot be inverted back to it. Same value the `summarySalt` mock
   // returns, so pinning it here changes no expectation downstream.
   const MOCK_SALT_HEX = '0x' + 'd'.repeat(64);
-  const MOCK_ANCHOR_BLOCK_NUM = 4242;
-  const createMockChainAnchor = () =>
-    ({
-      commitment: () => ({ toHex: () => '0x' + 'b'.repeat(64) }),
-      blockNum: () => MOCK_ANCHOR_BLOCK_NUM,
-      free: () => {},
-      serialize: () => new Uint8Array([9, 9, 9]),
-    }) as never;
-  return { MOCK_CHAIN_ANCHOR_B64, MOCK_SALT_HEX, MOCK_ANCHOR_BLOCK_NUM, createMockChainAnchor };
+  const MOCK_BOUND_BLOCK_NUM = 4242;
+  return {
+    MOCK_CHAIN_ANCHOR_B64,
+    MOCK_SALT_HEX,
+    MOCK_BOUND_BLOCK_NUM,
+  };
 });
 
 // Mock the Miden SDK
@@ -103,7 +124,25 @@ vi.mock('@miden-sdk/miden-sdk', () => ({
   },
   NoteFile: {
     deserialize: mockNoteFileDeserialize,
+    fromInputNote: vi.fn((inputNote: unknown) => ({
+      kind: 'full',
+      inputNote,
+      serialize: () => new Uint8Array([1]),
+    })),
+    fromExpectedNote: vi.fn((details: unknown, tag: unknown, afterBlockNum: number) => ({
+      kind: 'expected',
+      details,
+      tag,
+      afterBlockNum,
+      serialize: () => new Uint8Array([2]),
+    })),
   },
+  InputNote: {
+    authenticated: vi.fn((note: unknown, proof: unknown) => ({ note, proof })),
+  },
+  NoteDetails: vi.fn().mockImplementation(function (assets: unknown, recipient: unknown) {
+    return { assets, recipient };
+  }),
   Note: {
     deserialize: mockNoteDeserialize,
   },
@@ -119,6 +158,7 @@ vi.mock('@miden-sdk/miden-sdk', () => ({
         toHex: () => '0x' + 'b'.repeat(64),
       }),
       userParams: () => [0, 0, 0, 1, 2, 3, 4],
+      expirationDelta: () => 0,
       serialize: () => new Uint8Array([1, 2, 3]),
     })),
   },
@@ -170,13 +210,12 @@ vi.mock('./transaction/consumeNotes.js', () => ({
 
 // Mock transaction module
 vi.mock('./transaction.js', () => ({
-  executeForSummary: vi.fn(),
   executeForSummaryAtTip: vi.fn(),
   prepareTipExecution: vi.fn(),
   syncToBoundBlock: vi.fn(),
   isStaleChainError: vi.fn(() => false),
-  chainAnchorToBase64: vi.fn(() => MOCK_CHAIN_ANCHOR_B64),
-  chainAnchorFromBase64: vi.fn(() => createMockChainAnchor()),
+  requestBoundBlockNum: vi.fn(() => MOCK_BOUND_BLOCK_NUM),
+  summaryBoundBlockNum: vi.fn(() => MOCK_BOUND_BLOCK_NUM),
   summarySalt: vi.fn(() => ({
     toHex: () => MOCK_SALT_HEX,
   })),
@@ -240,13 +279,27 @@ vi.mock('./utils/encoding.js', async () => {
 });
 
 // Keep the real assertCompleteDetectedConfig so refreshConfigFromAccount's
-// fail-closed validation is exercised.
+// fail-closed validation is exercised. Fixtures that do not spell out
+// `signers` read every approver (and the guardian) as Falcon.
 vi.mock('./inspector.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./inspector.js')>();
   return {
     ...actual,
     AccountInspector: {
-      fromAccount: mockDetectConfig,
+      fromAccount: (account: unknown) => {
+        const detected = mockDetectConfig(account);
+        if (!detected || detected.signers) {
+          return detected;
+        }
+        return {
+          ...detected,
+          signers: detected.signerCommitments.map((commitment: string) => ({
+            commitment,
+            scheme: 'falcon',
+          })),
+          guardianScheme: detected.guardianScheme ?? 'falcon',
+        };
+      },
       getSignerPublicKeyCommitments: mockGetSignerCommitments,
       getGuardianPublicKeyCommitment: mockGetGuardianCommitment,
     },
@@ -258,6 +311,85 @@ const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
 const MIDEN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
+
+// The commitment of the default account snapshot: the state an execution
+// runs on when the store holds no newer record, and the base the fixtures
+// have GUARDIAN pin proposals to.
+const LOCAL_ACCOUNT_COMMITMENT = '0x' + 'b'.repeat(64);
+
+/** The bodies the client posted to the GUARDIAN route ending in `path`. */
+function pushesTo(path: string): any[] {
+  return mockFetch.mock.calls
+    .filter(([url]) => String(url).endsWith(path))
+    .map(([, init]) => JSON.parse((init as RequestInit).body as string));
+}
+
+/** The execution pushes (`POST /delta`) the client made. */
+function executionPushes(): any[] {
+  return pushesTo('/delta');
+}
+
+/**
+ * A proposal as GUARDIAN serves it (`GET /delta/proposal`), pinned to
+ * `prevCommitment`: what the pinned-base check reads before executing.
+ */
+function servedProposal(prevCommitment: string = LOCAL_ACCOUNT_COMMITMENT, nonce = 1): any {
+  return {
+    ok: true,
+    json: async () => ({
+      account_id: '0x' + 'a'.repeat(30),
+      nonce,
+      prev_commitment: prevCommitment,
+      delta_payload: { tx_summary: { data: 'AQID' }, signatures: [] },
+      status: {
+        status: 'pending',
+        timestamp: '2024-01-01T00:00:00Z',
+        proposer_id: '0x' + 'a'.repeat(64),
+        cosigner_sigs: [],
+      },
+    }),
+  };
+}
+
+/** A GUARDIAN refusal (`ok: false`) with a stable error code. */
+function guardianRefusal(status: number, code: string): any {
+  return {
+    ok: false,
+    status,
+    statusText: 'refused',
+    headers: new Headers(),
+    text: async () =>
+      JSON.stringify({ code, message: `GUARDIAN refused: ${code}`, meta: { retryable: false } }),
+  };
+}
+
+/**
+ * Make the store's account carry `config`: execution reads the signer config
+ * from the store, so a test that builds the multisig with one config must
+ * hold the same config in the store it executes on.
+ */
+function storeHoldsConfig(config: {
+  threshold: number;
+  signerCommitments: string[];
+  guardianCommitment: string;
+  // Omitted, the inspector mock reads every approver and the guardian as Falcon.
+  signers?: Array<{ commitment: string; scheme: 'falcon' | 'ecdsa' }>;
+  guardianScheme?: 'falcon' | 'ecdsa';
+}): void {
+  mockDetectConfig.mockReturnValue({
+    threshold: config.threshold,
+    numSigners: config.signerCommitments.length,
+    signerCommitments: config.signerCommitments,
+    guardianCommitment: config.guardianCommitment,
+    vaultBalances: [],
+    procedureThresholds: new Map(),
+    ...(config.signers ? { signers: config.signers } : {}),
+    ...(config.guardianScheme ? { guardianScheme: config.guardianScheme } : {}),
+  });
+}
+
+const falconSpec = (commitment: string) => ({ commitment, scheme: 'falcon' as const });
+const ecdsaSpec = (commitment: string) => ({ commitment, scheme: 'ecdsa' as const });
 
 function mockedAccount(commitmentHex: string, nonce = 0): any {
   return {
@@ -299,15 +431,6 @@ describe('Multisig', () => {
 
   beforeEach(() => {
     mockFetch.mockReset();
-    vi.mocked(executeForSummary).mockResolvedValue({
-      summary: {
-        toCommitment: () => ({
-          toHex: () => '0x' + 'c'.repeat(64),
-        }),
-        serialize: () => new Uint8Array([1, 2, 3]),
-      },
-      anchor: createMockChainAnchor(),
-    } as any);
     vi.mocked(executeForSummaryAtTip).mockResolvedValue({
       toCommitment: () => ({
         toHex: () => '0x' + 'c'.repeat(64),
@@ -348,6 +471,8 @@ describe('Multisig', () => {
 
     guardian.setSigner(mockSigner);
     vi.mocked(summarySalt).mockReturnValue({ toHex: () => MOCK_SALT_HEX } as never);
+    vi.mocked(summaryBoundBlockNum).mockReturnValue(MOCK_BOUND_BLOCK_NUM);
+    vi.mocked(requestBoundBlockNum).mockReturnValue(MOCK_BOUND_BLOCK_NUM);
 
     mockAccount = {
       id: () => ({
@@ -356,6 +481,9 @@ describe('Multisig', () => {
         suffix: () => ({ asInt: () => BigInt(2) }),
       }),
       serialize: () => new Uint8Array([1, 2, 3]),
+      to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+      // A fresh account: the proposal-nonce default labels with nonce 1.
+      nonce: () => ({ asInt: () => BigInt(0) }),
     };
 
     // The `MidenClient` surface the SDK is allowed to reach. The four
@@ -619,7 +747,7 @@ describe('Multisig', () => {
         signatures: [],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey: '0x' + '1'.repeat(64),
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -703,6 +831,123 @@ describe('Multisig', () => {
 
       const multisig = createTestMultisig(config);
       expect(multisig.signerCommitment).toBe(mockSigner.commitment);
+    });
+  });
+
+  describe('getEffectiveThreshold', () => {
+    const baseConfig = {
+      threshold: 2,
+      signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64), '0x' + 'd'.repeat(64)],
+      guardianCommitment: '0x' + 'c'.repeat(64),
+    };
+
+    it('does not lower a P2ID transfer below the create_note threshold', () => {
+      const multisig = createTestMultisig({
+        ...baseConfig,
+        procedureThresholds: [{ procedure: 'send_asset', threshold: 1 }],
+      });
+      expect(multisig.getEffectiveThreshold('p2id')).toBe(2);
+    });
+
+    it('takes the higher of the send_asset and create_note thresholds for a P2ID transfer', () => {
+      const lowered = createTestMultisig({
+        ...baseConfig,
+        procedureThresholds: [
+          { procedure: 'send_asset', threshold: 1 },
+          { procedure: 'create_note', threshold: 1 },
+        ],
+      });
+      expect(lowered.getEffectiveThreshold('p2id')).toBe(1);
+
+      const raised = createTestMultisig({
+        ...baseConfig,
+        procedureThresholds: [
+          { procedure: 'send_asset', threshold: 1 },
+          { procedure: 'create_note', threshold: 3 },
+        ],
+      });
+      expect(raised.getEffectiveThreshold('p2id')).toBe(3);
+    });
+
+    interface ThresholdVector {
+      name: string;
+      threshold: number;
+      overrides: Record<string, number>;
+      expected: Record<string, number>;
+    }
+
+    const vectors = JSON.parse(
+      readFileSync(
+        fileURLToPath(
+          new URL('../../../fixtures/miden-multisig-client/threshold-vectors.json', import.meta.url),
+        ),
+        'utf8',
+      ),
+    ) as ThresholdVector[];
+
+    for (const vector of vectors) {
+      it(`matches the shared Rust threshold vector: ${vector.name}`, () => {
+        const multisig = createTestMultisig({
+          ...baseConfig,
+          threshold: vector.threshold,
+          procedureThresholds: Object.entries(vector.overrides).map(([procedure, threshold]) => ({
+            procedure: procedure as ProcedureName,
+            threshold,
+          })),
+        });
+        for (const [proposalType, expected] of Object.entries(vector.expected)) {
+          expect(multisig.getEffectiveThreshold(proposalType as ProposalType), proposalType).toBe(
+            expected,
+          );
+        }
+      });
+    }
+  });
+
+  describe('relayCollectedApprovals', () => {
+    const caller = '0x' + '1'.repeat(64);
+    const other = '0x' + 'a'.repeat(64);
+    const approval = (signerId: string, fill: string) => ({
+      signerId,
+      signature: { scheme: 'falcon' as const, signature: '0x' + fill.repeat(128) },
+      timestamp: '2024-01-01T00:00:00Z',
+    });
+    const pending = (cosignerSigs: ReturnType<typeof approval>[]): any => ({
+      status: { status: 'pending', timestamp: '2024-01-01T00:00:00Z', proposerId: caller, cosignerSigs },
+    });
+    const config = {
+      threshold: 2,
+      signerCommitments: [caller, other],
+      guardianCommitment: '0x' + 'c'.repeat(64),
+    };
+
+    it("relays the caller's own approval first", async () => {
+      const multisig = createTestMultisig(config);
+      const theirs = approval(other, 'e');
+      const mine = approval(caller, 'f');
+      const sign = vi
+        .spyOn(guardian, 'signDeltaProposal')
+        .mockResolvedValueOnce(pending([mine]))
+        .mockResolvedValueOnce(pending([mine, theirs]));
+
+      await (multisig as any).relayCollectedApprovals('0x' + 'c'.repeat(64), [theirs, mine], pending([]));
+
+      expect(sign.mock.calls.map(([request]) => request.signature)).toEqual([
+        mine.signature,
+        theirs.signature,
+      ]);
+    });
+
+    it('stops when GUARDIAN stores a relayed approval under another signer', async () => {
+      const multisig = createTestMultisig(config);
+      const theirs = approval(other, 'e');
+      vi.spyOn(guardian, 'signDeltaProposal').mockResolvedValueOnce(
+        pending([{ ...theirs, signerId: caller }]),
+      );
+
+      await expect(
+        (multisig as any).relayCollectedApprovals('0x' + 'c'.repeat(64), [theirs], pending([])),
+      ).rejects.toThrow(/stored the relayed approval/);
     });
   });
 
@@ -1448,6 +1693,7 @@ describe('Multisig', () => {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64)],
         guardianCommitment: '0x' + 'c'.repeat(64),
+        signatureScheme: 'ecdsa' as const,
       };
 
       const ecdsaSigner: Signer = {
@@ -1507,6 +1753,57 @@ describe('Multisig', () => {
       await expect(multisig.registerOnGuardian('base64initialstate')).resolves.toBeUndefined();
     });
 
+    it('does not retry a registration GUARDIAN refuses as not on chain', async () => {
+      const multisig = createTestMultisig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      mockFetch.mockResolvedValueOnce(guardianRefusal(409, 'state_not_on_chain'));
+
+      await expect(multisig.registerOnGuardian()).rejects.toMatchObject({
+        code: 'state_not_on_chain',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('gives up waiting for a switched state that never reaches the chain, without registering', async () => {
+      const multisig = createTestMultisig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      mockRpcGetAccountDetails.mockResolvedValue({
+        commitment: () => ({ toHex: () => '0x' + '9'.repeat(64) }),
+      });
+
+      vi.useFakeTimers();
+      try {
+        const wait = (multisig as any).waitForOnChainState(LOCAL_ACCOUNT_COMMITMENT);
+        const refused = expect(wait).rejects.toThrow(/has not reached the chain/);
+        await vi.runAllTimersAsync();
+        await refused;
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockRpcGetAccountDetails).toHaveBeenCalledTimes(10);
+    });
+
+    it('does not retry any other registration refusal', async () => {
+      const multisig = createTestMultisig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      mockFetch.mockResolvedValueOnce(guardianRefusal(409, 'commitment_mismatch'));
+
+      await expect(multisig.registerOnGuardian()).rejects.toMatchObject({
+        code: 'commitment_mismatch',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
     it('should throw on GUARDIAN registration failure', async () => {
       const config = {
         threshold: 1,
@@ -1539,7 +1836,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 1,
             signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -1646,7 +1943,7 @@ describe('Multisig', () => {
       });
       const created = await multisig.createProposal(1, 'AQID', {
         proposalType: 'add_signer',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         targetThreshold: 1,
         targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -1693,7 +1990,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposalType: 'add_signer',
-            chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
             saltHex: MOCK_SALT_HEX,
             targetThreshold: 1,
             targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -1740,7 +2037,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposalType: 'add_signer',
-            chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
             saltHex: MOCK_SALT_HEX,
             targetThreshold: 1,
             targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -1760,7 +2057,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 1,
               signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -1834,7 +2131,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 1,
               signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2000,6 +2297,124 @@ describe('Multisig', () => {
       });
       const after = await multisig.syncProposals();
       expect(after.map((p) => p.id)).toEqual(['0x' + 'd'.repeat(64)]);
+    });
+
+    it('judges listed proposals by the signer config after its chain sync', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: [mockSigner.commitment, '0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config, mockSigner, '0x' + 'a'.repeat(30));
+      let undone = false;
+      mockWebClient.syncChain.mockImplementation(async () => {
+        undone = true;
+      });
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      mockDetectConfig.mockImplementation(() => ({
+        threshold: undone ? 2 : 1,
+        numSigners: config.signerCommitments.length,
+        signerCommitments: config.signerCommitments,
+        guardianCommitment: config.guardianCommitment,
+        vaultBalances: [],
+        procedureThresholds: new Map(),
+      }));
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ proposals: [pendingDeltaProposal('AQID')] }),
+      });
+
+      const [listed] = await multisig.syncProposals();
+
+      expect(listed.signatures).toHaveLength(1);
+      expect(listed.status).toBe('pending');
+    });
+
+    it('judges an offline signature by the signer config after its chain sync', async () => {
+      // The chain sync undoes a dropped transaction that had lowered the
+      // threshold: before it the store says 2, after it 3. Two signatures
+      // must leave the proposal pending.
+      const config = {
+        threshold: 2,
+        signerCommitments: [mockSigner.commitment, '0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config, mockSigner, '0x' + 'a'.repeat(30));
+      const proposalId = '0x' + 'c'.repeat(64);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ proposals: [pendingDeltaProposal('AQID')] }),
+      });
+      const [seeded] = await multisig.syncProposals();
+      expect(seeded.signatures).toHaveLength(1);
+
+      let undone = false;
+      mockWebClient.syncChain.mockImplementation(async () => {
+        undone = true;
+      });
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      mockDetectConfig.mockImplementation(() => ({
+        threshold: undone ? 3 : 2,
+        numSigners: config.signerCommitments.length,
+        signerCommitments: config.signerCommitments,
+        guardianCommitment: config.guardianCommitment,
+        vaultBalances: [],
+        procedureThresholds: new Map(),
+      }));
+
+      await multisig.signProposalOffline(proposalId);
+
+      const signed = multisig.listProposals().find((p) => p.id === proposalId);
+      expect(signed?.signatures).toHaveLength(2);
+      expect(signed?.status).toBe('pending');
+    });
+
+    it('checks offline signatures against the signer set after its chain sync', async () => {
+      // Before the chain sync the store still holds a dropped signer change
+      // that removed 0xaa..; the sync undoes it. The existing signature from
+      // 0xaa.. is valid against the restored set and must be kept.
+      const removed = '0x' + 'a'.repeat(64);
+      const config = {
+        threshold: 3,
+        signerCommitments: [mockSigner.commitment, removed, '0x' + 'b'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config, mockSigner, '0x' + 'a'.repeat(30));
+      const proposalId = '0x' + 'c'.repeat(64);
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      let phase: 'seeded' | 'dropped' | 'undone' = 'seeded';
+      mockDetectConfig.mockImplementation(() => {
+        const signerCommitments =
+          phase === 'dropped' ? config.signerCommitments.filter((c) => c !== removed) : config.signerCommitments;
+        return {
+          threshold: phase === 'dropped' ? 2 : 3,
+          numSigners: signerCommitments.length,
+          signerCommitments,
+          guardianCommitment: config.guardianCommitment,
+          vaultBalances: [],
+          procedureThresholds: new Map(),
+        };
+      });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ proposals: [pendingDeltaProposal('AQID')] }),
+      });
+      const [seeded] = await multisig.syncProposals();
+      expect(seeded.signatures).toHaveLength(1);
+
+      phase = 'dropped';
+      mockWebClient.syncChain.mockImplementation(async () => {
+        phase = 'undone';
+      });
+
+      await multisig.signProposalOffline(proposalId);
+
+      const signed = multisig.listProposals().find((p) => p.id === proposalId);
+      expect(signed?.signatures.map((entry) => entry.signerId).sort()).toEqual(
+        [mockSigner.commitment, removed].sort(),
+      );
+      expect(signed?.status).toBe('pending');
     });
 
     it('should not prune a reported proposal signed offline while a stale empty listing was in flight', async () => {
@@ -2171,6 +2586,35 @@ describe('Multisig', () => {
       expect(multisig.listProposals()).toEqual([]);
     });
 
+    it('should abandon a sync whose GUARDIAN is replaced during its last store read', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ proposals: [pendingDeltaProposal('AQID')] }),
+      });
+      let releaseRead!: (value: unknown) => void;
+      let reads = 0;
+      mockWebClient.accounts.get.mockImplementation(() => {
+        reads += 1;
+        return reads < 2
+          ? Promise.resolve(null)
+          : new Promise((resolve) => { releaseRead = resolve; });
+      });
+
+      const sync = multisig.syncProposals();
+      await vi.waitFor(() => expect(reads).toBe(2));
+      multisig.setGuardianClient(new GuardianHttpClient('http://other-guardian:3000'));
+      releaseRead(null);
+
+      await expect(sync).rejects.toThrow('GUARDIAN client was replaced');
+      expect(multisig.listProposals()).toEqual([]);
+    });
+
     it('should not prune from the old GUARDIAN reported set after a repoint', async () => {
       const config = {
         threshold: 1,
@@ -2251,7 +2695,7 @@ describe('Multisig', () => {
       });
       const created = await multisig.createProposal(2, 'AQIDBA==', {
         proposalType: 'add_signer',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         targetThreshold: 1,
         targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -2299,7 +2743,7 @@ describe('Multisig', () => {
             signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 1,
             signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2352,7 +2796,7 @@ describe('Multisig', () => {
             signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 1,
             signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2406,7 +2850,7 @@ describe('Multisig', () => {
                 signatures: [],
                 metadata: {
                   proposal_type: 'add_signer',
-                  chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                  bound_block_num: MOCK_BOUND_BLOCK_NUM,
                   salt: MOCK_SALT_HEX,
                   target_threshold: 1,
                   signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2439,10 +2883,8 @@ describe('Multisig', () => {
       });
     });
 
-    /// A structurally valid anchor pinned to the wrong block must be rejected
-    /// before anything executes against it: its commitment disagrees with the
-    /// block commitment signed into the tx_summary.
-    it('should reject a proposal whose chain anchor does not match the summary block commitment', async () => {
+    /// A proposal a 0.18.0 client made names no bound block; the summary does.
+    it('rebuilds a built-in proposal that names no bound block at the block its summary binds', async () => {
       const config = {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64)],
@@ -2464,7 +2906,6 @@ describe('Multisig', () => {
                 signatures: [],
                 metadata: {
                   proposal_type: 'add_signer',
-                  chain_anchor: MOCK_CHAIN_ANCHOR_B64,
                   salt: MOCK_SALT_HEX,
                   target_threshold: 1,
                   signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2482,26 +2923,13 @@ describe('Multisig', () => {
         }),
       });
 
-      // Deserializes fine, but pins a different block than the one bound into
-      // the summary (mock summary blockCommitment is 'b' * 64).
-      const freed = vi.fn();
-      vi.mocked(chainAnchorFromBase64).mockReturnValueOnce({
-        commitment: () => ({ toHex: () => '0x' + 'e'.repeat(64) }),
-        free: freed,
-        serialize: () => new Uint8Array([9, 9, 9]),
-      } as never);
+      vi.mocked(summaryBoundBlockNum).mockReturnValue(4300);
 
-      const reExecutionsBefore = vi.mocked(executeForSummaryAtTip).mock.calls.length;
       const [listed] = await multisig.syncProposals();
-      expect(listed.verification).toMatchObject({
-        status: 'failed',
-        retryable: false,
-        message: expect.stringContaining(
-          'chain anchor does not match the block commitment bound into the tx_summary'
-        ),
+      expect(listed.verification).toEqual({ status: 'verified' });
+      expect(vi.mocked(buildUpdateSignersTransactionRequest).mock.calls[0][3]).toMatchObject({
+        boundBlockNum: 4300,
       });
-      expect(vi.mocked(executeForSummaryAtTip).mock.calls.length).toBe(reExecutionsBefore);
-      expect(freed).toHaveBeenCalledTimes(1);
     });
 
     /// Issue #462: one proposal whose binding fails (here: a served salt that
@@ -2523,7 +2951,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 1,
             signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2581,10 +3009,10 @@ describe('Multisig', () => {
     });
 
     /// Issue #409: a cosigner syncing at a later block than the proposer must
-    /// still reproduce the signed summary. Verification therefore re-executes
-    /// at the anchor decoded from the proposal's own metadata — never at this
-    /// client's sync height — and releases that anchor once done.
-    it('should re-execute a pending proposal at the tip, bound to the block its anchor names (issues #409, #462)', async () => {
+    /// still reproduce the signed summary. Verification therefore rebuilds at
+    /// the block the proposal's own metadata names, never at this client's
+    /// sync height.
+    it('should re-execute a pending proposal at the tip, bound to the block its boundBlockNum names (issues #409, #462)', async () => {
       const config = {
         threshold: 2,
         signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
@@ -2606,7 +3034,7 @@ describe('Multisig', () => {
                 signatures: [],
                 metadata: {
                   proposal_type: 'add_signer',
-                  chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                  bound_block_num: MOCK_BOUND_BLOCK_NUM,
                   salt: MOCK_SALT_HEX,
                   target_threshold: 1,
                   signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2624,18 +3052,6 @@ describe('Multisig', () => {
         }),
       });
 
-      // The anchor decoded from this proposal's metadata, pinned to the block
-      // bound into the summary (mock summary blockCommitment is 'b' * 64).
-      const freed = vi.fn();
-      const proposalAnchor = {
-        commitment: () => ({ toHex: () => '0x' + 'b'.repeat(64) }),
-        blockNum: () => MOCK_ANCHOR_BLOCK_NUM,
-        free: freed,
-        serialize: () => new Uint8Array([9, 9, 9]),
-      };
-      vi.mocked(chainAnchorFromBase64).mockClear();
-      vi.mocked(chainAnchorFromBase64).mockReturnValueOnce(proposalAnchor as never);
-      vi.mocked(executeForSummary).mockClear();
       vi.mocked(executeForSummaryAtTip).mockClear();
       vi.mocked(buildUpdateSignersTransactionRequest).mockClear();
 
@@ -2643,25 +3059,21 @@ describe('Multisig', () => {
       expect(proposals).toHaveLength(1);
       expect(proposals[0].verification).toEqual({ status: 'verified' });
 
-      expect(chainAnchorFromBase64).toHaveBeenCalledWith(MOCK_CHAIN_ANCHOR_B64);
-      // Rebuilt bound to the block the decoded anchor names, not the sync height...
+      // Rebuilt bound to the block the metadata names, not the sync height...
       expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledTimes(1);
       expect(vi.mocked(buildUpdateSignersTransactionRequest).mock.calls[0][3]).toMatchObject({
-        boundBlockNum: MOCK_ANCHOR_BLOCK_NUM,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
       });
       // ...after syncing to that block, so a cosigner that has only just
       // loaded the account has the chain state the rebuild reads...
-      expect(vi.mocked(syncToBoundBlock).mock.calls[0][1]).toBe(MOCK_ANCHOR_BLOCK_NUM);
+      expect(vi.mocked(syncToBoundBlock).mock.calls[0][1]).toBe(MOCK_BOUND_BLOCK_NUM);
       expect(vi.mocked(syncToBoundBlock).mock.invocationCallOrder[0]).toBeLessThan(
         vi.mocked(buildUpdateSignersTransactionRequest).mock.invocationCallOrder[0],
       );
-      // ...and re-executed exactly once at the tip: never at the anchor, whose
-      // block's account state a node prunes (issue #462), and never via the
-      // proposer's capture-and-derive variant.
+      // ...and re-executed exactly once at the tip, never at the bound block,
+      // whose account state a node prunes (issue #462).
       expect(executeForSummaryAtTip).toHaveBeenCalledTimes(1);
       expect(vi.mocked(executeForSummaryAtTip).mock.calls[0]).toHaveLength(3);
-      expect(executeForSummary).not.toHaveBeenCalled();
-      expect(freed).toHaveBeenCalledTimes(1);
       // The listing brought the store to the tip once, before re-executing:
       // an execution loads the fee faucet at the store's sync height.
       expect(mockWebClient.syncChain).toHaveBeenCalledTimes(1);
@@ -2692,7 +3104,7 @@ describe('Multisig', () => {
                 signatures: [],
                 metadata: {
                   proposal_type: 'add_signer',
-                  chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                  bound_block_num: MOCK_BOUND_BLOCK_NUM,
                   salt: MOCK_SALT_HEX,
                   target_threshold: 1,
                   signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2710,18 +3122,6 @@ describe('Multisig', () => {
         }),
       });
 
-      // The anchor decoded from this proposal's metadata, pinned to the block
-      // bound into the summary (mock summary blockCommitment is 'b' * 64).
-      const freed = vi.fn();
-      const proposalAnchor = {
-        commitment: () => ({ toHex: () => '0x' + 'b'.repeat(64) }),
-        blockNum: () => MOCK_ANCHOR_BLOCK_NUM,
-        free: freed,
-        serialize: () => new Uint8Array([9, 9, 9]),
-      };
-      vi.mocked(chainAnchorFromBase64).mockClear();
-      vi.mocked(chainAnchorFromBase64).mockReturnValueOnce(proposalAnchor as never);
-      vi.mocked(executeForSummary).mockClear();
       vi.mocked(executeForSummaryAtTip).mockClear();
       vi.mocked(buildUpdateSignersTransactionRequest).mockClear();
 
@@ -2739,6 +3139,223 @@ describe('Multisig', () => {
         retryable: true,
       });
       expect(mockWebClient.syncChain).toHaveBeenCalledTimes(1);
+    });
+
+    it('syncs the chain at most once per listing, however many proposals bind blocks above the sync height', async () => {
+      const actual = await vi.importActual<typeof import('./transaction/summary.js')>(
+        './transaction/summary.js',
+      );
+      vi.mocked(syncToBoundBlock).mockImplementation(actual.syncToBoundBlock);
+      vi.mocked(isStaleChainError).mockImplementation(actual.isStaleChainError);
+      vi.mocked(summaryBoundBlockNum).mockReturnValue(1_000_000);
+
+      const multisig = createTestMultisig({
+        threshold: 2,
+        signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      // 3- and 4-byte summaries commit differently, so the two do not alias.
+      const boundFarAhead = (nonce: number, summary: string) => ({
+        account_id: '0x' + 'a'.repeat(30),
+        nonce,
+        prev_commitment: '0x' + 'b'.repeat(64),
+        delta_payload: {
+          tx_summary: { data: summary },
+          signatures: [],
+          metadata: {
+            proposal_type: 'add_signer',
+            bound_block_num: 1_000_000,
+            salt: MOCK_SALT_HEX,
+            target_threshold: 1,
+            signer_commitments: ['0x' + 'a'.repeat(64)],
+            description: '',
+          },
+        },
+        status: {
+          status: 'pending',
+          timestamp: '2024-01-01T00:00:00Z',
+          proposer_id: '0x' + 'c'.repeat(64),
+          cosigner_sigs: [],
+        },
+      });
+      const listing = () => ({
+        ok: true,
+        json: async () => ({ proposals: [boundFarAhead(1, 'AQID'), boundFarAhead(2, 'AQIDBA==')] }),
+      });
+      mockFetch.mockResolvedValueOnce(listing()).mockResolvedValueOnce(listing());
+      mockWebClient.syncChain.mockClear();
+
+      const proposals = await multisig.syncProposals();
+      expect(mockWebClient.syncChain).toHaveBeenCalledTimes(1);
+      expect(proposals).toHaveLength(2);
+      for (const proposal of proposals) {
+        expect(proposal.verification).toMatchObject({ status: 'failed', retryable: true });
+      }
+
+      mockWebClient.syncChain.mockClear();
+      mockImportNotesFromProposals.mockResolvedValue([]);
+      const result = await multisig.recoverNotes({
+        transportDrain: false,
+        publicBackfill: false,
+        syncAfter: false,
+      });
+      expect(mockWebClient.syncChain).toHaveBeenCalledTimes(1);
+      expect(result.proposalImport?.map((outcome) => outcome.status)).toEqual(['invalid', 'invalid']);
+    });
+
+    describe('when verification itself syncs the chain', () => {
+      // Verifying a consume_notes v2 proposal authenticates its notes, which
+      // can sync the chain and undo a dropped change that had lowered the
+      // threshold: 1 before, 2 after. Readiness must follow the store after it.
+      const signer = '0x' + 'a'.repeat(64);
+      const noteId = '0x' + '77'.repeat(32);
+
+      function thresholdRestoredByVerification(): void {
+        mockNoteDeserialize.mockReturnValue({ id: () => ({ toString: () => noteId }) });
+        mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+        let undone = false;
+        mockDetectConfig.mockImplementation(() => ({
+          threshold: undone ? 2 : 1,
+          numSigners: 2,
+          signerCommitments: [signer, '0x' + 'b'.repeat(64)],
+          guardianCommitment: '0x' + 'c'.repeat(64),
+          vaultBalances: [],
+          procedureThresholds: new Map(),
+        }));
+        mockEnsureNotesAuthenticated.mockImplementationOnce(async () => {
+          undone = true;
+        });
+      }
+
+      const config = {
+        threshold: 1,
+        signerCommitments: [signer, '0x' + 'b'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+
+      it('judges an imported proposal after it', async () => {
+        const multisig = createTestMultisig(config);
+        thresholdRestoredByVerification();
+
+        const imported = await multisig.importProposal(
+          JSON.stringify({
+            accountId: '0x' + 'a'.repeat(30),
+            nonce: 1,
+            commitment: '0x' + 'c'.repeat(64),
+            txSummaryBase64: 'AQID',
+            signatures: [{ commitment: signer, signatureHex: '0x' + 'e'.repeat(128), scheme: 'falcon' }],
+            metadata: {
+              proposalType: 'consume_notes',
+              metadataVersion: 2,
+              noteIds: [noteId],
+              notes: ['bm90ZQ=='],
+              boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+              saltHex: MOCK_SALT_HEX,
+              description: '',
+            },
+          }),
+        );
+
+        expect(mockEnsureNotesAuthenticated).toHaveBeenCalled();
+        expect(imported.verification.status).toBe('verified');
+        expect(imported.signatures).toHaveLength(1);
+        expect(imported.status).toBe('pending');
+      });
+
+      it('judges an offline signature after it', async () => {
+        const third = '0x' + 'd'.repeat(64);
+        const multisig = createTestMultisig(
+          { ...config, signerCommitments: [mockSigner.commitment, signer, third], threshold: 2 },
+          mockSigner,
+          '0x' + 'a'.repeat(30),
+        );
+        mockNoteDeserialize.mockReturnValue({ id: () => ({ toString: () => noteId }) });
+        mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+        let undone = false;
+        mockDetectConfig.mockImplementation(() => ({
+          threshold: undone ? 3 : 2,
+          numSigners: 3,
+          signerCommitments: [mockSigner.commitment, signer, third],
+          guardianCommitment: '0x' + 'c'.repeat(64),
+          vaultBalances: [],
+          procedureThresholds: new Map(),
+        }));
+        const imported = await multisig.importProposal(
+          JSON.stringify({
+            accountId: '0x' + 'a'.repeat(30),
+            nonce: 1,
+            commitment: '0x' + 'c'.repeat(64),
+            txSummaryBase64: 'AQID',
+            signatures: [{ commitment: signer, signatureHex: '0x' + 'e'.repeat(128), scheme: 'falcon' }],
+            metadata: {
+              proposalType: 'consume_notes',
+              metadataVersion: 2,
+              noteIds: [noteId],
+              notes: ['bm90ZQ=='],
+              boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+              saltHex: MOCK_SALT_HEX,
+              description: '',
+            },
+          }),
+        );
+        mockEnsureNotesAuthenticated.mockImplementationOnce(async () => {
+          undone = true;
+        });
+
+        await multisig.signProposalOffline(imported.id);
+
+        const signed = multisig.listProposals().find((p) => p.id === imported.id);
+        expect(signed?.signatures).toHaveLength(2);
+        expect(signed?.status).toBe('pending');
+      });
+
+      it('judges a listed proposal after it', async () => {
+        const multisig = createTestMultisig(config);
+        thresholdRestoredByVerification();
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            proposals: [
+              {
+                account_id: '0x' + 'a'.repeat(30),
+                nonce: 1,
+                prev_commitment: '0x' + 'b'.repeat(64),
+                delta_payload: {
+                  tx_summary: { data: 'AQID' },
+                  signatures: [],
+                  metadata: {
+                    proposal_type: 'consume_notes',
+                    consume_notes_metadata_version: 2,
+                    note_ids: [noteId],
+                    consume_notes_notes: ['bm90ZQ=='],
+                    bound_block_num: MOCK_BOUND_BLOCK_NUM,
+                    salt: MOCK_SALT_HEX,
+                    description: '',
+                  },
+                },
+                status: {
+                  status: 'pending',
+                  timestamp: '2024-01-01T00:00:00Z',
+                  proposer_id: '0x' + 'c'.repeat(64),
+                  cosigner_sigs: [
+                    {
+                      signer_id: signer,
+                      signature: { scheme: 'falcon', signature: '0x' + 'e'.repeat(128) },
+                      timestamp: '2024-01-01T00:00:00Z',
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        });
+
+        const [listed] = await multisig.syncProposals();
+
+        expect(mockEnsureNotesAuthenticated).toHaveBeenCalled();
+        expect(listed.verification.status).toBe('verified');
+        expect(listed.status).toBe('pending');
+      });
     });
 
     /// Issue #409, second cause: miden-client consumes a note as authenticated
@@ -2773,7 +3390,7 @@ describe('Multisig', () => {
                   consume_notes_metadata_version: 2,
                   note_ids: [noteId],
                   consume_notes_notes: ['bm90ZQ=='],
-                  chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                  bound_block_num: MOCK_BOUND_BLOCK_NUM,
                   salt: MOCK_SALT_HEX,
                   description: '',
                 },
@@ -2837,7 +3454,7 @@ describe('Multisig', () => {
                 signatures: [],
                 metadata: {
                   proposal_type: 'add_signer',
-                  chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                  bound_block_num: MOCK_BOUND_BLOCK_NUM,
                   salt: MOCK_SALT_HEX,
                   target_threshold: 1,
                   signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2878,7 +3495,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 1,
               signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -2927,7 +3544,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 2,
               signer_commitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
@@ -2976,7 +3593,236 @@ describe('Multisig', () => {
     });
   });
 
+  describe('policy discovery', () => {
+    const config = {
+      threshold: 1,
+      signerCommitments: ['0x' + 'a'.repeat(64)],
+      guardianCommitment: '0x' + 'c'.repeat(64),
+    };
+    const payP2id = {
+      type: 'p2id' as const,
+      recipientId: '0xrecipient',
+      faucetId: '0xfaucet',
+      amount: 100n,
+      options: { nonce: 1 },
+    };
+    const lastRequest = () => {
+      const [url, init] = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const body = (init as RequestInit | undefined)?.body;
+      return { url: String(url), body: body === undefined ? undefined : JSON.parse(String(body)) };
+    };
+
+    it('checks a transaction built as proposing would build it, storing nothing', async () => {
+      const multisig = createTestMultisig(config);
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ allowed: true, complete: false }) });
+
+      const result = await multisig.checkTransaction(payP2id);
+
+      expect(result).toEqual({ allowed: true, complete: false });
+      const { url, body } = lastRequest();
+      expect(url).toContain('/delta/proposal/check');
+      expect(body.delta_payload.metadata).toMatchObject({
+        proposal_type: 'p2id',
+        recipient_id: '0xrecipient',
+        faucet_id: '0xfaucet',
+        amount: '100',
+      });
+      expect(multisig.listProposals()).toEqual([]);
+    });
+
+    it('rejects a refused check with the refusal creation would return', async () => {
+      const multisig = createTestMultisig(config);
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        headers: new Headers(),
+        status: 403,
+        statusText: 'Forbidden',
+        text: async () =>
+          JSON.stringify({
+            code: 'GUARDIAN_MODULE_DENIED',
+            message: "This Guardian's policy doesn't allow this request.",
+            meta: { retryable: false, reason_code: 'policy_denied' },
+          }),
+      });
+
+      const error = await multisig.checkTransaction(payP2id).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(GuardianHttpError);
+      expect((error as GuardianHttpError).moduleRefusal()).toMatchObject({
+        kind: 'denied',
+        reasonCode: 'policy_denied',
+        module: null,
+      });
+      expect(multisig.listProposals()).toEqual([]);
+    });
+
+    it('lists the policies GUARDIAN discloses for the account', async () => {
+      const multisig = createTestMultisig(config);
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          policies: [
+            { module_id: 'caps', hooks: ['before_transaction_approved'], description: 'At most 5 per transaction' },
+          ],
+        }),
+      });
+
+      const policies = await multisig.getPolicies();
+
+      expect(policies).toEqual([
+        { moduleId: 'caps', hooks: ['before_transaction_approved'], description: 'At most 5 per transaction' },
+      ]);
+      expect(lastRequest().url).toContain('/policies');
+    });
+  });
+
   describe('createProposal', () => {
+    it('refuses on a guardian_executable client, which must store the request with the summary', async () => {
+      const multisig = new Multisig(
+        mockAccount,
+        {
+          threshold: 1,
+          signerCommitments: ['0x' + 'a'.repeat(64)],
+          guardianCommitment: '0x' + 'c'.repeat(64),
+        },
+        guardian,
+        mockSigner,
+        mockWebClient,
+        undefined,
+        MIDEN_RPC_ENDPOINT,
+        undefined,
+        undefined,
+        'guardian_executable',
+      );
+      await expect(multisig.createProposal(1, 'AQID', { proposalType: 'custom' } as never)).rejects.toThrow(
+        /Guardian cannot execute/,
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('refuses to decide on a store record whose signer set reads incomplete', async () => {
+      const multisig = createTestMultisig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      mockDetectConfig.mockReturnValue({
+        threshold: 1,
+        numSigners: 2,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+        vaultBalances: [],
+        procedureThresholds: new Map(),
+      });
+
+      await expect(
+        multisig.createProposal(1, 'AQID', {
+          proposalType: 'p2id',
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+          saltHex: MOCK_SALT_HEX,
+          description: '',
+        } as never),
+      ).rejects.toThrow(/incomplete signer set/);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('surfaces a policy refusal at creation as the typed GuardianHttpError', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      storeHoldsConfig(config);
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        headers: new Headers(),
+        status: 403,
+        statusText: 'Forbidden',
+        text: async () =>
+          JSON.stringify({
+            code: 'GUARDIAN_MODULE_DENIED',
+            message: "This Guardian's policy doesn't allow this request.",
+            meta: { retryable: false, module: 'caps', reason_code: 'amount_cap_exceeded', layer: 'global' },
+          }),
+      });
+
+      const error = await multisig
+        .createProposal(1, 'AQID', {
+          proposalType: 'p2id',
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+          saltHex: MOCK_SALT_HEX,
+          description: '',
+          recipientId: '0x' + '1'.repeat(30),
+          faucetId: '0x' + '2'.repeat(30),
+          amount: '1',
+        } as never)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(GuardianHttpError);
+      expect((error as GuardianHttpError).moduleRefusal()).toMatchObject({
+        kind: 'denied',
+        module: 'caps',
+        reasonCode: 'amount_cap_exceeded',
+      });
+      expect(multisig.listProposals()).toEqual([]);
+    });
+
+    it('parses the reply against the signer config in the store', async () => {
+      // The cache predates an executed add of 0xbb.. that also lowered the
+      // threshold; GUARDIAN already holds 0xbb..'s signature.
+      const added = '0x' + 'b'.repeat(64);
+      const multisig = createTestMultisig({
+        threshold: 2,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      storeHoldsConfig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64), added],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          delta: {
+            account_id: '0x' + 'a'.repeat(30),
+            nonce: 1,
+            prev_commitment: '0x' + 'b'.repeat(64),
+            delta_payload: { tx_summary: { data: 'AQID' }, signatures: [] },
+            status: {
+              status: 'pending',
+              timestamp: '2024-01-01T00:00:00Z',
+              proposer_id: '0x' + 'c'.repeat(64),
+              cosigner_sigs: [
+                {
+                  signer_id: added,
+                  signature: { scheme: 'falcon', signature: '0x' + 'e'.repeat(128) },
+                  timestamp: '2024-01-01T00:00:00Z',
+                },
+              ],
+            },
+          },
+          commitment: '0x' + 'c'.repeat(64),
+        }),
+      });
+
+      const proposal = await multisig.createProposal(1, 'AQID', {
+        proposalType: 'p2id',
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+        saltHex: MOCK_SALT_HEX,
+        description: '',
+        recipientId: '0x' + '1'.repeat(30),
+        faucetId: '0x' + '2'.repeat(30),
+        amount: '1',
+      } as never);
+
+      expect(proposal.signatures.map((entry) => entry.signerId)).toEqual([added]);
+      expect(proposal.status).toBe('ready');
+    });
+
     it('should create a new proposal', async () => {
       const config = {
         threshold: 1,
@@ -3012,7 +3858,7 @@ describe('Multisig', () => {
 
       const proposal = await multisig.createProposal(1, 'AQID', {
         proposalType: 'add_signer',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         targetThreshold: 1,
         targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -3059,7 +3905,7 @@ describe('Multisig', () => {
       await expect(
         multisig.createProposal(1, 'AQID', {
           proposalType: 'add_signer',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           targetThreshold: 1,
           targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -3112,7 +3958,7 @@ describe('Multisig', () => {
       await expect(
         multisig.createProposal(1, 'AQID', {
           proposalType: 'add_signer',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           targetThreshold: 1,
           targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -3123,18 +3969,77 @@ describe('Multisig', () => {
   });
 
   describe('createP2idProposal', () => {
-    it('should include the faucet asset in the proposal description', async () => {
-      const { executeForSummary } = await import('./transaction.js');
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          toCommitment: () => ({
-            toHex: () => '0x' + 'c'.repeat(64),
-          }),
-          serialize: () => new Uint8Array([1, 2, 3]),
-      },
-        anchor: createMockChainAnchor(),
+    it('stores the request and both bounds only on a guardian_executable client', async () => {
+      const { executeForSummaryAtTip, buildP2idTransactionRequest } = await import('./transaction.js');
+      vi.mocked(executeForSummaryAtTip).mockResolvedValue({
+        toCommitment: () => ({ toHex: () => '0x' + 'c'.repeat(64) }),
+        serialize: () => new Uint8Array([1, 2, 3]),
       } as any);
+      vi.mocked(buildP2idTransactionRequest).mockResolvedValue({
+        request: { serialize: () => new TextEncoder().encode('abc') },
+        salt: { toHex: () => '0x' + 'd'.repeat(64) },
+      } as any);
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const pushed: any[] = [];
+      mockFetch.mockImplementation(async (_url: string, init: RequestInit) => {
+        pushed.push(JSON.parse(String(init.body)));
+        return {
+          ok: true,
+          json: async () => ({
+            delta: {
+              account_id: '0x' + 'a'.repeat(30),
+              nonce: 1,
+              prev_commitment: '0x' + 'b'.repeat(64),
+              delta_payload: { tx_summary: { data: 'AQID' }, signatures: [], metadata: { proposal_type: 'p2id' } },
+              status: { status: 'pending', timestamp: '2024-01-01T00:00:00Z', proposer_id: '0x', cosigner_sigs: [] },
+            },
+            commitment: '0x' + 'c'.repeat(64),
+          }),
+        };
+      });
 
+      for (const mode of ['self_executed', 'guardian_executable'] as const) {
+        const multisig = new Multisig(
+          mockAccount,
+          config,
+          guardian,
+          mockSigner,
+          mockWebClient,
+          undefined,
+          MIDEN_RPC_ENDPOINT,
+          undefined,
+          undefined,
+          mode,
+        );
+        await multisig.createP2idProposal('0xrecipient', '0xfaucet', 100n, { nonce: 1 }).catch(() => undefined);
+      }
+      mockFetch.mockReset();
+
+      const [selfExecuted, guardianExecutable] = pushed.map((body) => body.delta_payload);
+      expect(selfExecuted).not.toHaveProperty('transaction_request');
+      expect(guardianExecutable.transaction_request).toMatchObject({
+        format_version: 1,
+        protocol_line: '0.19',
+        checksum: '0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+        bytes: 'YWJj',
+      });
+      // Creation calls only: each creation is followed by a verification rebuild pinned to its
+      // bound block.
+      const creations = vi
+        .mocked(buildP2idTransactionRequest)
+        .mock.calls.map((call) => call[5] as Record<string, unknown>)
+        .filter((options) => options.boundBlockNum === undefined)
+        .slice(-2);
+      expect(creations[0].approvalExpirationDelta).toBeUndefined();
+      expect(creations[0].transactionExpirationDelta).toBeUndefined();
+      expect(creations[1]).toMatchObject({ approvalExpirationDelta: 28_800, transactionExpirationDelta: 256 });
+    });
+
+    it('should include the faucet asset in the proposal description', async () => {
       const config = {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64)],
@@ -3152,7 +4057,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'p2id',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             recipient_id: '0xrecipient',
             faucet_id: '0xfaucet',
@@ -3182,17 +4087,8 @@ describe('Multisig', () => {
     });
 
     it('threads a private noteType into the request and wire metadata (issue #322)', async () => {
-      const { executeForSummary, buildP2idTransactionRequest } = await import('./transaction.js');
+      const { buildP2idTransactionRequest } = await import('./transaction.js');
       const { NoteType } = await import('@miden-sdk/miden-sdk');
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          toCommitment: () => ({
-            toHex: () => '0x' + 'c'.repeat(64),
-          }),
-          serialize: () => new Uint8Array([1, 2, 3]),
-      },
-        anchor: createMockChainAnchor(),
-      } as any);
 
       const config = {
         threshold: 1,
@@ -3211,7 +4107,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'p2id',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             recipient_id: '0xrecipient',
             faucet_id: '0xfaucet',
@@ -3264,16 +4160,7 @@ describe('Multisig', () => {
     });
 
     it('threads P2IDE reclaim/timelock heights into the request and wire metadata (issue #366)', async () => {
-      const { executeForSummary, buildP2idTransactionRequest } = await import('./transaction.js');
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          toCommitment: () => ({
-            toHex: () => '0x' + 'c'.repeat(64),
-          }),
-          serialize: () => new Uint8Array([1, 2, 3]),
-        },
-        anchor: createMockChainAnchor(),
-      } as any);
+      const { buildP2idTransactionRequest } = await import('./transaction.js');
 
       const config = {
         threshold: 1,
@@ -3337,17 +4224,6 @@ describe('Multisig', () => {
     });
 
     it('omits the heights from wire metadata for a plain P2ID send (pre-#366 shape)', async () => {
-      const { executeForSummary } = await import('./transaction.js');
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          toCommitment: () => ({
-            toHex: () => '0x' + 'c'.repeat(64),
-          }),
-          serialize: () => new Uint8Array([1, 2, 3]),
-        },
-        anchor: createMockChainAnchor(),
-      } as any);
-
       const config = {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64)],
@@ -3513,7 +4389,7 @@ describe('Multisig', () => {
       const proposal = {
         metadata: {
           proposalType: 'p2id',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           recipientId: '0x' + 'b'.repeat(30),
           faucetId: '0x' + 'c'.repeat(30),
           amount: '100',
@@ -3538,18 +4414,1247 @@ describe('Multisig', () => {
     });
   });
 
-  describe('createChangeThresholdProposal', () => {
-    it('passes the signer scheme to update-signers requests', async () => {
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          toCommitment: () => ({
-            toHex: () => '0x' + 'c'.repeat(64),
-          }),
-          serialize: () => new Uint8Array([1, 2, 3]),
+  describe('exportP2idNoteToBytes', () => {
+    const config = {
+      threshold: 1,
+      signerCommitments: ['0x' + '1'.repeat(64)],
+      guardianCommitment: '0x' + '3'.repeat(64),
+    };
+    const NOTE_ID = '0x' + 'ab'.repeat(32);
+    const note = {
+      id: () => ({ toString: () => NOTE_ID }),
+      assets: () => 'assets',
+      recipient: () => 'recipient',
+      metadata: () => ({ tag: () => 'tag' }),
+    };
+    const p2idProposal = {
+      id: '0x' + 'c'.repeat(64),
+      txSummary: 'AQID',
+      metadata: {
+        proposalType: 'p2id',
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+        recipientId: '0x' + 'b'.repeat(30),
+        faucetId: '0x' + 'c'.repeat(30),
+        amount: '100',
+        saltHex: '0x' + 'd'.repeat(64),
+        noteType: 'private',
       },
-        anchor: createMockChainAnchor(),
-      } as any);
+    } as any;
 
+    async function exporting(
+      createdIds: string[],
+      fetched: unknown[] | null,
+      committedTo: string = p2idProposal.id,
+    ) {
+      const { TransactionSummary, RpcClient, NoteFile, InputNote } = await import('@miden-sdk/miden-sdk');
+      const { buildP2idNoteFromMetadata } = await import('./transaction.js');
+      vi.mocked(buildP2idNoteFromMetadata).mockReturnValue(note as any);
+      const summary = {
+        toCommitment: () => ({ toHex: () => committedTo }),
+        outputNotes: () => ({
+          notes: () => createdIds.map((id) => ({ id: () => ({ toString: () => id }) })),
+        }),
+      } as any;
+      vi.mocked(TransactionSummary.deserialize).mockReturnValueOnce(summary);
+      const getNotesById = vi.fn().mockResolvedValue(fetched);
+      if (fetched !== null) {
+        vi.mocked(RpcClient).mockImplementationOnce(function () {
+          return { getNotesById } as any;
+        });
+      }
+      return { NoteFile, InputNote, getNotesById };
+    }
+
+    it('exports the note with its inclusion proof once the node has it', async () => {
+      const proof = { label: 'proof' };
+      const { NoteFile, InputNote, getNotesById } = await exporting([NOTE_ID], [{ inclusionProof: proof }]);
+
+      const bytes = await createTestMultisig(config).exportP2idNoteToBytes(p2idProposal);
+
+      expect(bytes).toEqual(new Uint8Array([1]));
+      expect(getNotesById).toHaveBeenCalledTimes(1);
+      expect(InputNote.authenticated).toHaveBeenCalledWith(note, proof);
+      expect(NoteFile.fromInputNote).toHaveBeenCalledTimes(1);
+      expect(NoteFile.fromExpectedNote).not.toHaveBeenCalled();
+    });
+
+    it('exports the note details and tag while the note is not on chain yet', async () => {
+      const { NoteFile } = await exporting([NOTE_ID], []);
+
+      const bytes = await createTestMultisig(config).exportP2idNoteToBytes(p2idProposal);
+
+      expect(bytes).toEqual(new Uint8Array([2]));
+      expect(NoteFile.fromExpectedNote).toHaveBeenCalledWith(
+        { assets: 'assets', recipient: 'recipient' },
+        'tag',
+        MOCK_BOUND_BLOCK_NUM,
+      );
+      expect(NoteFile.fromInputNote).not.toHaveBeenCalled();
+    });
+
+    it('refuses a rebuilt note the signed transaction does not create, without reading the node', async () => {
+      const { getNotesById } = await exporting(['0x' + 'ef'.repeat(32)], null);
+
+      await expect(createTestMultisig(config).exportP2idNoteToBytes(p2idProposal)).rejects.toThrow(
+        /does not create/,
+      );
+      expect(getNotesById).not.toHaveBeenCalled();
+    });
+
+    it('refuses a summary the proposal id does not commit to, without reading the node', async () => {
+      const { getNotesById } = await exporting([NOTE_ID], null, '0x' + '9'.repeat(64));
+
+      await expect(createTestMultisig(config).exportP2idNoteToBytes(p2idProposal)).rejects.toThrow(
+        /carries a summary committing to/,
+      );
+      expect(getNotesById).not.toHaveBeenCalled();
+    });
+
+    it('rejects a proposal that is not a P2ID', async () => {
+      await exporting([NOTE_ID], null);
+      await expect(
+        createTestMultisig(config).exportP2idNoteToBytes({
+          ...p2idProposal,
+          metadata: { proposalType: 'consume_notes' },
+        } as any),
+      ).rejects.toThrow(/exportP2idNoteToBytes requires a P2ID proposal/);
+    });
+  });
+
+  describe('per-signer signature schemes (issue #576)', () => {
+    const A = '0x' + 'a'.repeat(64);
+    const B = '0x' + 'b'.repeat(64);
+    const E = '0x' + 'e'.repeat(64);
+    const GUARDIAN = '0x' + 'c'.repeat(64);
+    const PROPOSAL_ID = '0x' + 'c'.repeat(64);
+
+    // A Falcon approver, an ECDSA approver, and the Falcon GUARDIAN the builder
+    // writes when `signatureScheme` is omitted.
+    const mixedConfig = {
+      threshold: 1,
+      signerCommitments: [A, { commitment: B, scheme: 'ecdsa' as const }],
+      guardianCommitment: GUARDIAN,
+    };
+    // All approvers ECDSA, `signatureScheme` omitted: a Falcon GUARDIAN.
+    const falconGuardianConfig = {
+      threshold: 1,
+      signerCommitments: [
+        { commitment: A, scheme: 'ecdsa' as const },
+        { commitment: B, scheme: 'ecdsa' as const },
+      ],
+      guardianCommitment: GUARDIAN,
+    };
+
+    // Built per test: `mockSigner` is only assigned in beforeEach.
+    const ecdsaSigner = (): Signer => ({
+      ...mockSigner,
+      publicKey: '0x' + '2'.repeat(66),
+      scheme: 'ecdsa',
+    });
+
+    function configureOk(): any {
+      return {
+        ok: true,
+        json: async () => ({ success: true, message: 'Account configured' }),
+      };
+    }
+
+    function configuredAuth(): unknown {
+      const [body] = pushesTo('/configure');
+      return body.auth;
+    }
+
+    /** The proposal creations (`POST /delta/proposal`) the client made. */
+    function proposalCreations(): any[] {
+      return mockFetch.mock.calls
+        .filter(
+          ([url, init]) =>
+            String(url).endsWith('/delta/proposal') && (init as RequestInit)?.method === 'POST',
+        )
+        .map(([, init]) => JSON.parse((init as RequestInit).body as string));
+    }
+
+    function proposalPushResponse(proposalType: string): any {
+      return {
+        ok: true,
+        json: async () => ({
+          delta: {
+            account_id: '0x' + 'a'.repeat(30),
+            nonce: 1,
+            prev_commitment: '0x' + 'b'.repeat(64),
+            delta_payload: {
+              tx_summary: { data: 'AQID' },
+              signatures: [],
+              metadata: { proposal_type: proposalType, description: '' },
+            },
+            status: {
+              status: 'pending',
+              timestamp: '2024-01-01T00:00:00Z',
+              proposer_id: '0x' + 'c'.repeat(64),
+              cosigner_sigs: [],
+            },
+          },
+          commitment: PROPOSAL_ID,
+        }),
+      };
+    }
+
+    /** A pending signer update GUARDIAN lists, with `metadata` on the wire. */
+    function listedSignerUpdate(metadata: Record<string, unknown>): any {
+      return {
+        ok: true,
+        json: async () => ({
+          proposals: [
+            {
+              account_id: '0x' + 'a'.repeat(30),
+              nonce: 1,
+              prev_commitment: '0x' + 'b'.repeat(64),
+              delta_payload: {
+                tx_summary: { data: 'AQID' },
+                signatures: [],
+                metadata: {
+                  proposal_type: 'add_signer',
+                  bound_block_num: MOCK_BOUND_BLOCK_NUM,
+                  salt: MOCK_SALT_HEX,
+                  description: '',
+                  target_threshold: 1,
+                  ...metadata,
+                },
+              },
+              status: {
+                status: 'pending',
+                timestamp: '2024-01-01T00:00:00Z',
+                proposer_id: '0x' + 'c'.repeat(64),
+                cosigner_sigs: [],
+              },
+            },
+          ],
+        }),
+      };
+    }
+
+    function lastUpdateSignersTargets(): unknown {
+      const calls = vi.mocked(buildUpdateSignersTransactionRequest).mock.calls;
+      return calls[calls.length - 1][2];
+    }
+
+    it('exposes each approver with its scheme next to the bare commitments', () => {
+      const multisig = createTestMultisig(mixedConfig);
+
+      expect(multisig.signerCommitments).toEqual([A, B]);
+      expect(multisig.signers).toEqual([falconSpec(A), ecdsaSpec(B)]);
+    });
+
+    it('exposes the GUARDIAN scheme, defaulting to Falcon like the account builder', () => {
+      expect(createTestMultisig(mixedConfig).guardianScheme).toBe('falcon');
+      expect(
+        createTestMultisig({ ...mixedConfig, signatureScheme: 'ecdsa' as const }).guardianScheme,
+      ).toBe('ecdsa');
+    });
+
+    describe('registerOnGuardian', () => {
+      it('registers a mixed-scheme account with the per-signer Miden auth', async () => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(configureOk());
+
+        await multisig.registerOnGuardian();
+
+        expect(configuredAuth()).toEqual({
+          Miden: {
+            cosigners: [falconSpec(A), ecdsaSpec(B)],
+            guardian_scheme: 'falcon',
+          },
+        });
+      });
+
+      it("registers approvers that share a scheme other than the GUARDIAN's with the Miden auth", async () => {
+        // The single-scheme variants name one scheme for the approvers and the
+        // GUARDIAN alike, so MidenEcdsa would have GUARDIAN acknowledge under
+        // ECDSA an account that verifies its GUARDIAN as Falcon.
+        const signer = ecdsaSigner();
+        guardian.setSigner(signer);
+        const multisig = createTestMultisig(falconGuardianConfig, signer);
+        mockFetch.mockResolvedValueOnce(configureOk());
+
+        await multisig.registerOnGuardian();
+
+        expect(configuredAuth()).toEqual({
+          Miden: { cosigners: [ecdsaSpec(A), ecdsaSpec(B)], guardian_scheme: 'falcon' },
+        });
+      });
+
+      it("picks the single-scheme variant from the account's schemes, not the signer's", async () => {
+        // A Falcon signer registering an all-ECDSA account keeps the wire shape
+        // servers up to 0.18.3 accept.
+        const multisig = createTestMultisig({
+          ...falconGuardianConfig,
+          signatureScheme: 'ecdsa' as const,
+        });
+        mockFetch.mockResolvedValueOnce(configureOk());
+
+        await multisig.registerOnGuardian();
+
+        expect(configuredAuth()).toEqual({ MidenEcdsa: { cosigner_commitments: [A, B] } });
+      });
+
+      it('registers the schemes the store holds, not the cached ones', async () => {
+        const multisig = createTestMultisig({ ...mixedConfig, signerCommitments: [A, B] });
+        mockWebClient.accounts.get.mockResolvedValue({
+          ...mockAccount,
+          ...mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1),
+        });
+        storeHoldsConfig({
+          threshold: 1,
+          signerCommitments: [A, B],
+          guardianCommitment: GUARDIAN,
+          signers: [falconSpec(A), ecdsaSpec(B)],
+          guardianScheme: 'ecdsa',
+        });
+        mockFetch.mockResolvedValueOnce(configureOk());
+
+        await multisig.registerOnGuardian();
+
+        expect(configuredAuth()).toEqual({
+          Miden: { cosigners: [falconSpec(A), ecdsaSpec(B)], guardian_scheme: 'ecdsa' },
+        });
+      });
+
+      // What the published v0.18.3 image answers, verbatim: axum's JSON
+      // rejection, plain text.
+      const oldServerRejection = (): any => ({
+        ok: false,
+        status: 422,
+        statusText: 'Unprocessable Entity',
+        headers: new Headers(),
+        text: async () =>
+          'Failed to deserialize the JSON body into the target type: auth: unknown variant ' +
+          '`Miden`, expected one of `MidenFalconRpo`, `MidenEcdsa`, `EvmEcdsa` at line 1 column 38',
+      });
+
+      it('names a GUARDIAN that predates per-signer schemes', async () => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(oldServerRejection());
+
+        const error = await multisig.registerOnGuardian().catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(GuardianMixedSchemesUnsupportedError);
+        expect(error).toMatchObject({ code: 'mixed_schemes_unsupported' });
+        expect((error as Error).message).toMatch(/servers up to 0\.18\.3/);
+        expect((error as Error).cause).toBeInstanceOf(GuardianHttpError);
+        expect((error as Error).cause).toMatchObject({ status: 422 });
+      });
+
+      it('passes every other refusal through unchanged', async () => {
+        // A per-signer registration GUARDIAN refuses on its merits.
+        const mixed = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(guardianRefusal(403, 'authorization_failed'));
+        const refused = await mixed.registerOnGuardian().catch((e: unknown) => e);
+        expect(refused).toBeInstanceOf(GuardianHttpError);
+        expect(refused).toMatchObject({ code: 'authorization_failed' });
+
+        // A single-scheme registration is never reported as a per-signer one.
+        const uniform = createTestMultisig({ ...mixedConfig, signerCommitments: [A, B] });
+        mockFetch.mockResolvedValueOnce(oldServerRejection());
+        const rejected = await uniform.registerOnGuardian().catch((e: unknown) => e);
+        expect(rejected).toBeInstanceOf(GuardianHttpError);
+        expect(rejected).not.toBeInstanceOf(GuardianMixedSchemesUnsupportedError);
+
+        // Nor is a per-signer registration a body parser refuses for another reason.
+        mockFetch.mockResolvedValueOnce({
+          ...oldServerRejection(),
+          text: async () =>
+            'Failed to deserialize the JSON body into the target type: missing field `initial_state`',
+        });
+        const malformed = await mixed.registerOnGuardian().catch((e: unknown) => e);
+        expect(malformed).toBeInstanceOf(GuardianHttpError);
+        expect(malformed).not.toBeInstanceOf(GuardianMixedSchemesUnsupportedError);
+      });
+    });
+
+    describe('signer updates', () => {
+      it("add: keeps each approver's stored scheme and names every scheme on a mixed account", async () => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('add_signer'));
+
+        const proposal = await multisig.createAddSignerProposal(E, { nonce: 1 });
+
+        expect(buildUpdateSignersTransactionRequest).toHaveBeenNthCalledWith(
+          1,
+          mockWebClient,
+          1,
+          [falconSpec(A), ecdsaSpec(B), falconSpec(E)],
+          { accountId: expect.any(String), signatureScheme: 'falcon' },
+        );
+        const [created] = proposalCreations();
+        expect(created.delta_payload.metadata).toMatchObject({
+          signer_commitments: [A, B, E],
+          signer_schemes: ['falcon', 'ecdsa', 'falcon'],
+        });
+        expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledTimes(1);
+        expect(proposal.verification).toEqual({ status: 'unchecked' });
+      });
+
+      it('add: gives a SignerSpec its own scheme', async () => {
+        const multisig = createTestMultisig({ ...mixedConfig, signerCommitments: [A, B] });
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('add_signer'));
+
+        await multisig.createAddSignerProposal({ commitment: E, scheme: 'ecdsa' }, { nonce: 1 });
+
+        expect(vi.mocked(buildUpdateSignersTransactionRequest).mock.calls[0][2]).toEqual([
+          falconSpec(A),
+          falconSpec(B),
+          ecdsaSpec(E),
+        ]);
+        expect(proposalCreations()[0].delta_payload.metadata.signer_schemes).toEqual([
+          'falcon',
+          'falcon',
+          'ecdsa',
+        ]);
+      });
+
+      it('keeps the single-scheme wire shape when every target uses the proposer scheme', async () => {
+        const multisig = createTestMultisig({ ...mixedConfig, signerCommitments: [A, B] });
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('add_signer'));
+
+        const proposal = await multisig.createAddSignerProposal(E, { nonce: 1 });
+
+        expect(proposalCreations()[0].delta_payload.metadata).not.toHaveProperty('signer_schemes');
+        expect(proposal.metadata).not.toHaveProperty('targetSignerSchemes');
+      });
+
+      it('remove: names the schemes unless the kept approvers read them back', async () => {
+        const multisig = createTestMultisig({ ...mixedConfig, threshold: 1 });
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('remove_signer'));
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('remove_signer'));
+
+        // Only the Falcon approver is kept, which is the proposer's scheme.
+        await multisig.createRemoveSignerProposal(B, { nonce: 1 });
+        // Only the ECDSA approver is kept: a reader without names would give it
+        // the proposer's Falcon, so the scheme is named.
+        await multisig.createRemoveSignerProposal(A, { nonce: 1 });
+
+        const [keptFalcon, keptEcdsa] = proposalCreations().map(
+          (created) => created.delta_payload.metadata,
+        );
+        expect(keptFalcon.signer_commitments).toEqual([A]);
+        expect(keptFalcon).not.toHaveProperty('signer_schemes');
+        expect(keptEcdsa.signer_commitments).toEqual([B]);
+        expect(keptEcdsa.signer_schemes).toEqual(['ecdsa']);
+        expect(vi.mocked(buildUpdateSignersTransactionRequest).mock.calls.map((call) => call[2])).toEqual([
+          [falconSpec(A)],
+          [ecdsaSpec(B)],
+        ]);
+      });
+
+      it('remove: finds the signer whatever its hex case or prefix', async () => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('remove_signer'));
+
+        await multisig.createRemoveSignerProposal('B'.repeat(64), { nonce: 1 });
+
+        expect(vi.mocked(buildUpdateSignersTransactionRequest).mock.calls[0][2]).toEqual([
+          falconSpec(A),
+        ]);
+      });
+
+      it('change threshold: keeps both schemes of a mixed account', async () => {
+        const multisig = createTestMultisig({ ...mixedConfig, threshold: 2 });
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('change_threshold'));
+
+        await multisig.createChangeThresholdProposal(1, { nonce: 1 });
+
+        expect(vi.mocked(buildUpdateSignersTransactionRequest).mock.calls[0][2]).toEqual([
+          falconSpec(A),
+          ecdsaSpec(B),
+        ]);
+        expect(proposalCreations()[0].delta_payload.metadata.signer_schemes).toEqual([
+          'falcon',
+          'ecdsa',
+        ]);
+      });
+    });
+
+    describe('rebuilding a signer update', () => {
+      it('rebuilds a listed signer update from its signer_schemes', async () => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(
+          listedSignerUpdate({
+            signer_commitments: [A, B, E],
+            signer_schemes: ['falcon', 'ecdsa', 'ecdsa'],
+          }),
+        );
+
+        const [listed] = await multisig.syncProposals();
+
+        expect(listed.verification).toEqual({ status: 'verified' });
+        expect(lastUpdateSignersTargets()).toEqual([falconSpec(A), ecdsaSpec(B), ecdsaSpec(E)]);
+        expect(listed.metadata).toMatchObject({ targetSignerSchemes: ['falcon', 'ecdsa', 'ecdsa'] });
+      });
+
+      it("rebuilds an unnamed signer update under the schemes the account stores, not the reader's", async () => {
+        // A Falcon reader of an all-ECDSA account: the proposal predates
+        // per-signer schemes, and its ECDSA proposer wrote ECDSA for every signer.
+        const multisig = createTestMultisig({
+          ...falconGuardianConfig,
+          signatureScheme: 'ecdsa' as const,
+        });
+        mockFetch.mockResolvedValueOnce(listedSignerUpdate({ signer_commitments: [A, B, E] }));
+
+        const [listed] = await multisig.syncProposals();
+
+        expect(listed.verification).toEqual({ status: 'verified' });
+        expect(lastUpdateSignersTargets()).toEqual([ecdsaSpec(A), ecdsaSpec(B), ecdsaSpec(E)]);
+      });
+
+      it('refuses an unnamed signer update that would rewrite a kept approver', async () => {
+        // What an SDK before per-signer schemes proposes on a mixed account: its
+        // own scheme for every approver, so the ECDSA approver would become Falcon.
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(listedSignerUpdate({ signer_commitments: [A, B, E] }));
+
+        const [listed] = await multisig.syncProposals();
+
+        expect(listed.verification).toMatchObject({
+          status: 'failed',
+          retryable: false,
+          message: expect.stringContaining(`${B} (stored 'ecdsa', proposed 'falcon')`),
+        });
+        expect(buildUpdateSignersTransactionRequest).not.toHaveBeenCalled();
+
+        const signing = await multisig.signProposal(PROPOSAL_ID).catch((e: unknown) => e);
+        expect(signing).toBeInstanceOf(SignerSchemeMismatchError);
+        expect(signing).toMatchObject({
+          code: 'signer_scheme_mismatch',
+          changes: [{ commitment: B, stored: 'ecdsa', proposed: 'falcon' }],
+        });
+        expect(mockSigner.signCommitment).not.toHaveBeenCalled();
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
+
+      it('refuses a named signer update that would rewrite a kept approver', async () => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(
+          listedSignerUpdate({ signer_commitments: [A, B], signer_schemes: ['falcon', 'falcon'] }),
+        );
+
+        const [listed] = await multisig.syncProposals();
+
+        expect(listed.verification).toMatchObject({
+          status: 'failed',
+          message: expect.stringContaining(`${B} (stored 'ecdsa', proposed 'falcon')`),
+        });
+      });
+
+      it.each([
+        [['falcon'], /names 1 signerSchemes for 3 signer commitments/],
+        [['falcon', 'ecdsa', 'rsa'], /unsupported signature scheme 'rsa'/],
+        ['falcon', /must be an array of scheme names/],
+      ])('fails verification for signer_schemes %j', async (signerSchemes, message) => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(
+          listedSignerUpdate({ signer_commitments: [A, B, E], signer_schemes: signerSchemes }),
+        );
+
+        const [listed] = await multisig.syncProposals();
+
+        expect(listed.verification).toMatchObject({
+          status: 'failed',
+          retryable: false,
+          message: expect.stringMatching(message),
+        });
+        expect(buildUpdateSignersTransactionRequest).not.toHaveBeenCalled();
+      });
+
+      it('reads scheme names in any case, as the Rust SDK does', async () => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(
+          listedSignerUpdate({
+            signer_commitments: [A, B, E],
+            signer_schemes: ['FALCON', 'Ecdsa', 'ecdsa'],
+          }),
+        );
+
+        const [listed] = await multisig.syncProposals();
+
+        expect(listed.verification).toEqual({ status: 'verified' });
+        expect(lastUpdateSignersTargets()).toEqual([falconSpec(A), ecdsaSpec(B), ecdsaSpec(E)]);
+      });
+    });
+
+    describe('execution', () => {
+      const ackPubkey = '0x' + '4'.repeat(66);
+      const ackSignature = '0x' + '6'.repeat(130);
+      const falconApproval = '0x' + 'e'.repeat(128);
+      const ecdsaApproval = '0x' + '5'.repeat(130);
+      const ecdsaApprovalKey = '0x' + '3'.repeat(66);
+
+      function cacheReadyProposal(multisig: Multisig, proposal: Record<string, unknown>): void {
+        (multisig as any).proposals.set(PROPOSAL_ID, {
+          id: PROPOSAL_ID,
+          accountId: multisig.accountId,
+          nonce: 1,
+          status: 'ready',
+          txSummary: 'AQID',
+          ...proposal,
+        });
+      }
+
+      it('counts only approvals made under the scheme the account stores for their signer', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const config = { threshold: 1, signerCommitments: [A], guardianCommitment: GUARDIAN };
+        const multisig = createTestMultisig(config);
+        storeHoldsConfig({ ...config, signers: [falconSpec(A)], guardianScheme: 'falcon' });
+        cacheReadyProposal(multisig, {
+          signatures: [
+            {
+              signerId: A,
+              signature: { scheme: 'ecdsa', signature: ecdsaApproval, publicKey: ecdsaApprovalKey },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ],
+          metadata: {
+            proposalType: 'p2id',
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+            saltHex: MOCK_SALT_HEX,
+            recipientId: '0x' + '7'.repeat(30),
+            faucetId: '0x' + '8'.repeat(30),
+            amount: '10',
+            description: '',
+          },
+        });
+
+        await expect(multisig.executeProposal(PROPOSAL_ID)).rejects.toThrow('not ready for execution');
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(`skipping the approval of ${A}`));
+        expect(mockFetch).not.toHaveBeenCalled();
+        warn.mockRestore();
+      });
+
+      it('executes a mixed-scheme signer update, each approval under its own scheme', async () => {
+        const { buildSignatureAdviceEntry, signatureHexToBytes } = await import('./utils/signature.js');
+        vi.mocked(signatureHexToBytes).mockClear();
+        vi.mocked(buildSignatureAdviceEntry).mockClear();
+        // An ECDSA GUARDIAN and a Falcon executor: the ack falls back to the
+        // GUARDIAN's scheme when GUARDIAN does not name one.
+        const config = {
+          threshold: 2,
+          signerCommitments: [falconSpec(A), ecdsaSpec(B)],
+          guardianCommitment: GUARDIAN,
+          guardianPublicKey: '0x' + '1'.repeat(66),
+          signatureScheme: 'ecdsa' as const,
+        };
+        const multisig = createTestMultisig(config);
+        storeHoldsConfig({
+          threshold: 2,
+          signerCommitments: [A, B],
+          guardianCommitment: GUARDIAN,
+          signers: [falconSpec(A), ecdsaSpec(B)],
+          guardianScheme: 'ecdsa',
+        });
+        const approvals = [
+          {
+            signerId: A,
+            signature: { scheme: 'falcon' as const, signature: falconApproval },
+            timestamp: '2024-01-01T00:00:00Z',
+          },
+          {
+            signerId: B,
+            signature: {
+              scheme: 'ecdsa' as const,
+              signature: ecdsaApproval,
+              publicKey: ecdsaApprovalKey,
+            },
+            timestamp: '2024-01-01T00:00:00Z',
+          },
+        ];
+        cacheReadyProposal(multisig, {
+          signatures: approvals,
+          metadata: {
+            proposalType: 'change_threshold',
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+            saltHex: MOCK_SALT_HEX,
+            targetThreshold: 1,
+            targetSignerCommitments: [A, B],
+            targetSignerSchemes: ['falcon', 'ecdsa'],
+            description: '',
+          },
+        });
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            account_id: multisig.accountId,
+            nonce: 1,
+            prev_commitment: LOCAL_ACCOUNT_COMMITMENT,
+            delta_payload: { tx_summary: { data: 'AQID' }, signatures: [] },
+            status: {
+              status: 'pending',
+              timestamp: '2024-01-01T00:00:00Z',
+              proposer_id: A,
+              cosigner_sigs: [
+                {
+                  signer_id: A,
+                  timestamp: '2024-01-01T00:00:00Z',
+                  signature: { scheme: 'falcon', signature: falconApproval },
+                },
+                {
+                  signer_id: B,
+                  timestamp: '2024-01-01T00:00:00Z',
+                  signature: { scheme: 'ecdsa', signature: ecdsaApproval, public_key: ecdsaApprovalKey },
+                },
+              ],
+            },
+          }),
+        });
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            account_id: multisig.accountId,
+            nonce: 1,
+            ack_sig: ackSignature,
+            ack_pubkey: ackPubkey,
+          }),
+        });
+
+        await expect(multisig.executeProposal(PROPOSAL_ID)).resolves.toBeUndefined();
+
+        expect(mockWebClient.executeTransaction).toHaveBeenCalledTimes(1);
+        expect(lastUpdateSignersTargets()).toEqual([falconSpec(A), ecdsaSpec(B)]);
+        expect(vi.mocked(signatureHexToBytes).mock.calls).toEqual([
+          [falconApproval, 'falcon'],
+          [ecdsaApproval, 'ecdsa'],
+          [ackSignature, 'ecdsa'],
+        ]);
+        expect(
+          vi.mocked(buildSignatureAdviceEntry).mock.calls.map(([commitment]) => commitment.toHex()),
+        ).toEqual([A, B, GUARDIAN]);
+      });
+
+      it("refuses a signer update the store's schemes reject before relaying or pushing", async () => {
+        // Cached as uniform Falcon, against which the proposal verifies; the
+        // store holds the ECDSA approver the unnamed proposal would rewrite.
+        const config = { threshold: 1, signerCommitments: [A, B], guardianCommitment: GUARDIAN };
+        const multisig = createTestMultisig(config);
+        storeHoldsConfig({ ...config, signers: [falconSpec(A), ecdsaSpec(B)], guardianScheme: 'falcon' });
+        cacheReadyProposal(multisig, {
+          signatures: [
+            {
+              signerId: A,
+              signature: { scheme: 'falcon', signature: falconApproval },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ],
+          metadata: {
+            proposalType: 'change_threshold',
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+            saltHex: MOCK_SALT_HEX,
+            targetThreshold: 1,
+            targetSignerCommitments: [A, B],
+            description: '',
+          },
+        });
+        // What the execution would reach without the early refusal.
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ account_id: multisig.accountId, nonce: 1, ack_sig: ackSignature }),
+        });
+
+        const error = await multisig.executeProposal(PROPOSAL_ID).catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(SignerSchemeMismatchError);
+        expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledTimes(1);
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(mockWebClient.executeTransaction).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('switching GUARDIAN', () => {
+      const NEW_GUARDIAN = 'http://new-guardian.com';
+      const newGuardianPubkey = '0x' + '9'.repeat(64);
+
+      it("asks the new GUARDIAN for its key of the account's GUARDIAN scheme and keeps it", async () => {
+        // An ECDSA signer on an account whose GUARDIAN is Falcon.
+        const signer = ecdsaSigner();
+        guardian.setSigner(signer);
+        const multisig = createTestMultisig(falconGuardianConfig, signer);
+        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ commitment: newGuardianPubkey }) });
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('switch_guardian'));
+
+        await multisig.createSwitchGuardianProposal(NEW_GUARDIAN, newGuardianPubkey, { nonce: 1 });
+
+        expect(mockFetch).toHaveBeenCalledWith(
+          `${NEW_GUARDIAN}/pubkey?scheme=falcon`,
+          expect.objectContaining({ method: 'GET' }),
+        );
+        expect(buildUpdateGuardianTransactionRequest).toHaveBeenCalledWith(
+          mockWebClient,
+          newGuardianPubkey,
+          { accountId: expect.any(String), signatureScheme: 'falcon' },
+        );
+      });
+
+      it('builds an offline switch under the GUARDIAN scheme the node sync refreshed', async () => {
+        // Cached with a Falcon GUARDIAN; the account the sync reads back has an
+        // ECDSA one, rotated by another client. The offline proposer signs, so
+        // it is an approver.
+        const multisig = createTestMultisig({
+          threshold: 1,
+          signerCommitments: [mockSigner.commitment],
+          guardianCommitment: GUARDIAN,
+        });
+        mockWebClient.accounts.get.mockResolvedValue({
+          ...mockAccount,
+          ...mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1),
+        });
+        storeHoldsConfig({
+          threshold: 1,
+          signerCommitments: [mockSigner.commitment],
+          guardianCommitment: '0x' + 'f'.repeat(64),
+          signers: [falconSpec(mockSigner.commitment)],
+          guardianScheme: 'ecdsa',
+        });
+        mockFetch.mockImplementation(async (url: string) => {
+          if (new URL(url).origin !== NEW_GUARDIAN) {
+            throw new Error(`current GUARDIAN unreachable: ${url}`);
+          }
+          return { ok: true, json: async () => ({ commitment: newGuardianPubkey }) };
+        });
+
+        await multisig.createSwitchGuardianProposalOffline(NEW_GUARDIAN, newGuardianPubkey);
+
+        expect(mockFetch).toHaveBeenCalledWith(
+          `${NEW_GUARDIAN}/pubkey?scheme=ecdsa`,
+          expect.objectContaining({ method: 'GET' }),
+        );
+        expect(buildUpdateGuardianTransactionRequest).toHaveBeenCalledWith(
+          mockWebClient,
+          newGuardianPubkey,
+          expect.objectContaining({ signatureScheme: 'ecdsa' }),
+        );
+      });
+
+      it("executes a switch under the account's GUARDIAN scheme and registers it on the new GUARDIAN", async () => {
+        // A Falcon executor on an all-ECDSA account.
+        const config = {
+          threshold: 1,
+          signerCommitments: [A],
+          guardianCommitment: GUARDIAN,
+          signatureScheme: 'ecdsa' as const,
+        };
+        const multisig = createTestMultisig(config);
+        storeHoldsConfig({ ...config, signers: [ecdsaSpec(A)], guardianScheme: 'ecdsa' });
+        (multisig as any).proposals.set(PROPOSAL_ID, {
+          id: PROPOSAL_ID,
+          accountId: multisig.accountId,
+          nonce: 1,
+          status: 'ready',
+          txSummary: 'AQID',
+          signatures: [
+            {
+              signerId: A,
+              signature: { scheme: 'ecdsa', signature: '0x' + '5'.repeat(130), publicKey: '0x' + '3'.repeat(66) },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ],
+          metadata: {
+            proposalType: 'switch_guardian',
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+            saltHex: MOCK_SALT_HEX,
+            newGuardianPubkey,
+            newGuardianEndpoint: NEW_GUARDIAN,
+            description: '',
+          },
+        });
+        // Pinned base, new endpoint key, relay, push back, then the
+        // registration on the new GUARDIAN.
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ commitment: newGuardianPubkey }) });
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ account_id: multisig.accountId, nonce: 1, ack_sig: '0x' + '6'.repeat(130) }),
+        });
+        mockFetch.mockResolvedValueOnce(configureOk());
+        vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+        mockImportNotesFromProposals.mockReset();
+        mockImportNotesFromProposals.mockResolvedValue([]);
+        mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+        mockWebClient.accounts.get.mockResolvedValueOnce({
+          serialize: () => new Uint8Array([1, 2, 3]),
+          to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+        });
+
+        await expect(multisig.executeProposal(PROPOSAL_ID)).resolves.toBeUndefined();
+
+        expect(mockFetch).toHaveBeenCalledWith(
+          `${NEW_GUARDIAN}/pubkey?scheme=ecdsa`,
+          expect.objectContaining({ method: 'GET' }),
+        );
+        expect(buildUpdateGuardianTransactionRequest).toHaveBeenLastCalledWith(
+          mockWebClient,
+          newGuardianPubkey,
+          expect.objectContaining({ signatureScheme: 'ecdsa' }),
+        );
+        expect(mockWebClient.executeTransaction).toHaveBeenCalledTimes(1);
+        const [registration] = mockFetch.mock.calls
+          .filter(([url]) => String(url) === `${NEW_GUARDIAN}/configure`)
+          .map(([, init]) => JSON.parse((init as RequestInit).body as string));
+        expect(registration.auth).toEqual({ MidenEcdsa: { cosigner_commitments: [A] } });
+      });
+it('logs the session out on the GUARDIAN it leaves before registering on the new one', async () => {
+        // A Falcon executor on an all-ECDSA account.
+        const config = {
+          threshold: 1,
+          signerCommitments: [A],
+          guardianCommitment: GUARDIAN,
+          signatureScheme: 'ecdsa' as const,
+        };
+        const multisig = createTestMultisig(config);
+        storeHoldsConfig({ ...config, signers: [ecdsaSpec(A)], guardianScheme: 'ecdsa' });
+        (multisig as any).proposals.set(PROPOSAL_ID, {
+          id: PROPOSAL_ID,
+          accountId: multisig.accountId,
+          nonce: 1,
+          status: 'ready',
+          txSummary: 'AQID',
+          signatures: [
+            {
+              signerId: A,
+              signature: { scheme: 'ecdsa', signature: '0x' + '5'.repeat(130), publicKey: '0x' + '3'.repeat(66) },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ],
+          metadata: {
+            proposalType: 'switch_guardian',
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+            saltHex: MOCK_SALT_HEX,
+            newGuardianPubkey,
+            newGuardianEndpoint: NEW_GUARDIAN,
+            description: '',
+          },
+        });
+        // Pinned base, new endpoint key, relay, push back, then the
+        // registration on the new GUARDIAN.
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ commitment: newGuardianPubkey }) });
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ account_id: multisig.accountId, nonce: 1, ack_sig: '0x' + '6'.repeat(130) }),
+        });
+        mockFetch.mockResolvedValueOnce(configureOk());
+        vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+        mockImportNotesFromProposals.mockReset();
+        mockImportNotesFromProposals.mockResolvedValue([]);
+        mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+        mockWebClient.accounts.get.mockResolvedValueOnce({
+          serialize: () => new Uint8Array([1, 2, 3]),
+          to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+        });
+
+        const revoke = vi.spyOn(guardian, 'revokeSession').mockResolvedValue(true);
+
+        await expect(multisig.executeProposal(PROPOSAL_ID)).resolves.toBeUndefined();
+
+        expect(mockFetch).toHaveBeenCalledWith(
+          `${NEW_GUARDIAN}/pubkey?scheme=ecdsa`,
+          expect.objectContaining({ method: 'GET' }),
+        );
+        expect(buildUpdateGuardianTransactionRequest).toHaveBeenLastCalledWith(
+          mockWebClient,
+          newGuardianPubkey,
+          expect.objectContaining({ signatureScheme: 'ecdsa' }),
+        );
+        expect(mockWebClient.executeTransaction).toHaveBeenCalledTimes(1);
+        const [registration] = mockFetch.mock.calls
+          .filter(([url]) => String(url) === `${NEW_GUARDIAN}/configure`)
+          .map(([, init]) => JSON.parse((init as RequestInit).body as string));
+        expect(registration.auth).toEqual({ MidenEcdsa: { cosigner_commitments: [A] } });
+        expect(revoke).toHaveBeenCalledTimes(1);
+        const configureCall = mockFetch.mock.calls.findIndex(
+          ([url]) => String(url) === `${NEW_GUARDIAN}/configure`,
+        );
+        expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(
+          mockFetch.mock.invocationCallOrder[configureCall],
+        );
+      });
+it('completes a switch when the GUARDIAN it leaves cannot log the session out', async () => {
+        // A Falcon executor on an all-ECDSA account.
+        const config = {
+          threshold: 1,
+          signerCommitments: [A],
+          guardianCommitment: GUARDIAN,
+          signatureScheme: 'ecdsa' as const,
+        };
+        const multisig = createTestMultisig(config);
+        storeHoldsConfig({ ...config, signers: [ecdsaSpec(A)], guardianScheme: 'ecdsa' });
+        (multisig as any).proposals.set(PROPOSAL_ID, {
+          id: PROPOSAL_ID,
+          accountId: multisig.accountId,
+          nonce: 1,
+          status: 'ready',
+          txSummary: 'AQID',
+          signatures: [
+            {
+              signerId: A,
+              signature: { scheme: 'ecdsa', signature: '0x' + '5'.repeat(130), publicKey: '0x' + '3'.repeat(66) },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ],
+          metadata: {
+            proposalType: 'switch_guardian',
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+            saltHex: MOCK_SALT_HEX,
+            newGuardianPubkey,
+            newGuardianEndpoint: NEW_GUARDIAN,
+            description: '',
+          },
+        });
+        // Pinned base, new endpoint key, relay, push back, then the
+        // registration on the new GUARDIAN.
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ commitment: newGuardianPubkey }) });
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ account_id: multisig.accountId, nonce: 1, ack_sig: '0x' + '6'.repeat(130) }),
+        });
+        mockFetch.mockResolvedValueOnce(configureOk());
+        vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+        mockImportNotesFromProposals.mockReset();
+        mockImportNotesFromProposals.mockResolvedValue([]);
+        mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+        mockWebClient.accounts.get.mockResolvedValueOnce({
+          serialize: () => new Uint8Array([1, 2, 3]),
+          to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+        });
+
+        vi.spyOn(guardian, 'revokeSession').mockRejectedValue(new Error('connection refused'));
+
+        await expect(multisig.executeProposal(PROPOSAL_ID)).resolves.toBeUndefined();
+
+        expect(mockFetch).toHaveBeenCalledWith(
+          `${NEW_GUARDIAN}/pubkey?scheme=ecdsa`,
+          expect.objectContaining({ method: 'GET' }),
+        );
+        expect(buildUpdateGuardianTransactionRequest).toHaveBeenLastCalledWith(
+          mockWebClient,
+          newGuardianPubkey,
+          expect.objectContaining({ signatureScheme: 'ecdsa' }),
+        );
+        expect(mockWebClient.executeTransaction).toHaveBeenCalledTimes(1);
+        const [registration] = mockFetch.mock.calls
+          .filter(([url]) => String(url) === `${NEW_GUARDIAN}/configure`)
+          .map(([, init]) => JSON.parse((init as RequestInit).body as string));
+        expect(registration.auth).toEqual({ MidenEcdsa: { cosigner_commitments: [A] } });
+        expect(
+          mockFetch.mock.calls.some(([url]) => String(url) === `${NEW_GUARDIAN}/configure`),
+        ).toBe(true);
+      });
+      it('keeps a new GUARDIAN refusing a mixed-scheme account reachable as the cause', async () => {
+        const config = {
+          threshold: 1,
+          signerCommitments: [A, ecdsaSpec(B)],
+          guardianCommitment: GUARDIAN,
+        };
+        const multisig = createTestMultisig(config);
+        storeHoldsConfig({
+          threshold: 1,
+          signerCommitments: [A, B],
+          guardianCommitment: GUARDIAN,
+          signers: [falconSpec(A), ecdsaSpec(B)],
+          guardianScheme: 'falcon',
+        });
+        (multisig as any).proposals.set(PROPOSAL_ID, {
+          id: PROPOSAL_ID,
+          accountId: multisig.accountId,
+          nonce: 1,
+          status: 'ready',
+          txSummary: 'AQID',
+          signatures: [
+            {
+              signerId: A,
+              signature: { scheme: 'falcon', signature: '0x' + 'e'.repeat(128) },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ],
+          metadata: {
+            proposalType: 'switch_guardian',
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+            saltHex: MOCK_SALT_HEX,
+            newGuardianPubkey,
+            newGuardianEndpoint: NEW_GUARDIAN,
+            description: '',
+          },
+        });
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ commitment: newGuardianPubkey }) });
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ account_id: multisig.accountId, nonce: 1, ack_sig: '0x' + '6'.repeat(130) }),
+        });
+        mockFetch.mockResolvedValueOnce({
+          ok: false,
+          status: 422,
+          statusText: 'Unprocessable Entity',
+          headers: new Headers(),
+          text: async () =>
+            'Failed to deserialize the JSON body into the target type: auth: unknown variant `Miden`',
+        });
+        vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+        mockImportNotesFromProposals.mockReset();
+        mockImportNotesFromProposals.mockResolvedValue([]);
+        mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+        mockWebClient.accounts.get.mockResolvedValueOnce({
+          serialize: () => new Uint8Array([1, 2, 3]),
+          to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+        });
+
+        const error = await multisig.executeProposal(PROPOSAL_ID).catch((e: unknown) => e);
+
+        expect(mockWebClient.executeTransaction).toHaveBeenCalledTimes(1);
+        expect((error as Error).message).toMatch(/failed to register on new GUARDIAN/);
+        expect((error as Error).cause).toBeInstanceOf(GuardianMixedSchemesUnsupportedError);
+      });
+    });
+
+    describe("this signer's own scheme", () => {
+      // The account stores this Falcon signer's commitment as an ECDSA approver.
+      const misregistered = () => ({
+        threshold: 1,
+        signerCommitments: [
+          { commitment: mockSigner.commitment, scheme: 'ecdsa' as const },
+          { commitment: B, scheme: 'ecdsa' as const },
+        ],
+        guardianCommitment: GUARDIAN,
+        signatureScheme: 'ecdsa' as const,
+      });
+
+      it('refuses to propose when the account stores this key under another scheme', async () => {
+        const multisig = createTestMultisig(misregistered());
+        const attempts: Array<[string, () => Promise<unknown>]> = [
+          ['change threshold', () => multisig.createChangeThresholdProposal(2)],
+          ['add signer', () => multisig.createAddSignerProposal(E)],
+          ['remove signer', () => multisig.createRemoveSignerProposal(B)],
+          ['procedure threshold', () => multisig.createUpdateProcedureThresholdProposal('send_asset', 1)],
+          ['p2id', () => multisig.createP2idProposal('0x' + '7'.repeat(30), '0x' + '8'.repeat(30), 1n)],
+          ['custom', () => multisig.createCustomProposal(new Uint8Array([1]), 'my_type')],
+          ['switch', () => multisig.createSwitchGuardianProposal('http://new-guardian.com', E)],
+          ['offline switch', () => multisig.createSwitchGuardianProposalOffline('http://new-guardian.com', E)],
+          [
+            'raw proposal',
+            () =>
+              multisig.createProposal(1, 'AQID', {
+                proposalType: 'p2id',
+                recipientId: '0x' + '7'.repeat(30),
+                faucetId: '0x' + '8'.repeat(30),
+                amount: '1',
+                description: '',
+              }),
+          ],
+        ];
+
+        for (const [name, attempt] of attempts) {
+          const error = await attempt().catch((e: unknown) => e);
+          expect(error, name).toBeInstanceOf(KeySchemeMismatchError);
+          expect(error, name).toMatchObject({
+            code: 'key_scheme_mismatch',
+            commitment: mockSigner.commitment,
+            keyScheme: 'falcon',
+            storedScheme: 'ecdsa',
+          });
+        }
+        expect(buildUpdateSignersTransactionRequest).not.toHaveBeenCalled();
+        expect(buildUpdateGuardianTransactionRequest).not.toHaveBeenCalled();
+        expect(mockFetch).not.toHaveBeenCalled();
+      });
+
+      it('refuses to sign when the account stores this key under another scheme', async () => {
+        const multisig = createTestMultisig(misregistered());
+        const exported = {
+          accountId: multisig.accountId,
+          nonce: 1,
+          commitment: PROPOSAL_ID,
+          txSummaryBase64: 'AQID',
+          signatures: [],
+          metadata: {
+            proposalType: 'p2id' as const,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+            saltHex: MOCK_SALT_HEX,
+            recipientId: '0x' + '7'.repeat(30),
+            faucetId: '0x' + '8'.repeat(30),
+            amount: '1',
+            description: '',
+          },
+        };
+        await multisig.importProposal(JSON.stringify(exported));
+
+        await expect(multisig.signProposal(PROPOSAL_ID)).rejects.toBeInstanceOf(KeySchemeMismatchError);
+        await expect(multisig.signProposalOffline(PROPOSAL_ID)).rejects.toBeInstanceOf(
+          KeySchemeMismatchError,
+        );
+        expect(mockSigner.signCommitment).not.toHaveBeenCalled();
+        expect(mockFetch).not.toHaveBeenCalled();
+      });
+
+      it('checks the scheme the store holds for this key, not the cached one', async () => {
+        const stored = (scheme: 'falcon' | 'ecdsa') =>
+          storeHoldsConfig({
+            threshold: 1,
+            signerCommitments: [mockSigner.commitment, B],
+            guardianCommitment: GUARDIAN,
+            signers: [{ commitment: mockSigner.commitment, scheme }, falconSpec(B)],
+            guardianScheme: 'falcon',
+          });
+        mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+
+        // Cached as this key's own scheme, stored under the other one.
+        const matching = createTestMultisig({
+          threshold: 1,
+          signerCommitments: [mockSigner.commitment, B],
+          guardianCommitment: GUARDIAN,
+        });
+        stored('ecdsa');
+        await expect(matching.createChangeThresholdProposal(2)).rejects.toBeInstanceOf(
+          KeySchemeMismatchError,
+        );
+
+        // Cached under the other scheme, stored under this key's own.
+        const mismatched = createTestMultisig(misregistered());
+        stored('falcon');
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('change_threshold'));
+        await expect(mismatched.createChangeThresholdProposal(2, { nonce: 1 })).resolves.toBeDefined();
+      });
+
+      it('matches this key whatever the hex case the account stores it in', async () => {
+        const signer: Signer = { ...mockSigner, commitment: '0x' + 'ab'.repeat(32) };
+        guardian.setSigner(signer);
+        const multisig = createTestMultisig(
+          {
+            threshold: 1,
+            signerCommitments: [{ commitment: '0x' + 'AB'.repeat(32), scheme: 'ecdsa' as const }, ecdsaSpec(B)],
+            guardianCommitment: GUARDIAN,
+            signatureScheme: 'ecdsa' as const,
+          },
+          signer,
+        );
+
+        await expect(multisig.createChangeThresholdProposal(2)).rejects.toBeInstanceOf(
+          KeySchemeMismatchError,
+        );
+      });
+
+      it('leaves a signer that is not an approver to the checks that refuse it', async () => {
+        const multisig = createTestMultisig(mixedConfig);
+        mockFetch.mockResolvedValueOnce(proposalPushResponse('change_threshold'));
+
+        await expect(multisig.createChangeThresholdProposal(2, { nonce: 1 })).resolves.toBeDefined();
+      });
+    });
+  });
+
+  describe('createChangeThresholdProposal', () => {
+    it('builds update-signers requests from the approvers and their stored schemes', async () => {
       const ecdsaSigner: Signer = {
         ...mockSigner,
         publicKey: '0x' + '2'.repeat(66),
@@ -3561,6 +5666,7 @@ describe('Multisig', () => {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
         guardianCommitment: '0x' + 'c'.repeat(64),
+        signatureScheme: 'ecdsa' as const,
       };
 
       const mockDelta = {
@@ -3572,7 +5678,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'change_threshold',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 2,
             description: '',
@@ -3600,9 +5706,124 @@ describe('Multisig', () => {
       expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledWith(
         mockWebClient,
         2,
-        config.signerCommitments,
+        config.signerCommitments.map(ecdsaSpec),
         { accountId: expect.any(String), signatureScheme: 'ecdsa' },
       );
+    });
+  });
+
+  describe('signOnCreate', () => {
+    const PROPOSER = '0x' + '1'.repeat(64);
+    const config = {
+      threshold: 1,
+      signerCommitments: [PROPOSER, '0x' + 'a'.repeat(64)],
+      guardianCommitment: '0x' + 'c'.repeat(64),
+    };
+
+    function pushResponse(
+      cosignerSigs: unknown[],
+      summary = 'AQID',
+      commitment = '0x' + 'c'.repeat(64),
+    ): any {
+      return {
+        ok: true,
+        json: async () => ({
+          delta: {
+            account_id: '0x' + 'a'.repeat(30),
+            nonce: 1,
+            prev_commitment: '0x' + 'b'.repeat(64),
+            delta_payload: {
+              tx_summary: { data: summary },
+              signatures: [],
+              metadata: { proposal_type: 'change_threshold', description: '' },
+            },
+            status: {
+              status: 'pending',
+              timestamp: '2024-01-01T00:00:00Z',
+              proposer_id: PROPOSER,
+              cosigner_sigs: cosignerSigs,
+            },
+          },
+          commitment,
+        }),
+      };
+    }
+
+    function pushedPayload(): any {
+      const [, init] = mockFetch.mock.calls.find(
+        ([url, init]) =>
+          String(url).endsWith('/delta/proposal') && (init as RequestInit)?.method === 'POST',
+      )!;
+      return JSON.parse((init as RequestInit).body as string).delta_payload;
+    }
+
+    it('creates the proposal unsigned by default and leaves it unchecked without re-executing', async () => {
+      mockFetch.mockResolvedValueOnce(pushResponse([]));
+      const multisig = createTestMultisig(config);
+
+      const proposal = await multisig.createChangeThresholdProposal(2, { nonce: 1 });
+
+      expect(pushedPayload().signatures).toEqual([]);
+      expect(mockSigner.signCommitment).not.toHaveBeenCalled();
+      expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledTimes(1);
+      expect(executeForSummaryAtTip).toHaveBeenCalledTimes(1);
+      expect(proposal.signatures).toEqual([]);
+      expect(proposal.status).toBe('pending');
+      expect(proposal.verification).toEqual({ status: 'unchecked' });
+    });
+
+    it("pushes the proposer's approval of the summary commitment with the proposal", async () => {
+      const approval = { scheme: 'falcon', signature: '0x' + 'b'.repeat(128) };
+      mockFetch.mockResolvedValueOnce(
+        pushResponse([{ signer_id: PROPOSER, signature: approval, timestamp: '2024-01-01T00:00:00Z' }]),
+      );
+      const multisig = createTestMultisig(config);
+
+      const proposal = await multisig.createChangeThresholdProposal(2, { nonce: 1, signOnCreate: true });
+
+      expect(mockSigner.signCommitment).toHaveBeenCalledWith('0x' + 'c'.repeat(64));
+      expect(pushedPayload().signatures).toEqual([{ signer_id: PROPOSER, signature: approval }]);
+      expect(proposal.signatures.map((entry) => entry.signerId)).toEqual([PROPOSER]);
+      expect(proposal.status).toBe('ready');
+      expect(executeForSummaryAtTip).toHaveBeenCalledTimes(1);
+      expect(mockFetch.mock.calls.map(([, init]) => (init as RequestInit)?.method)).not.toContain('PUT');
+    });
+
+    it('pushes an ECDSA approval with its public key', async () => {
+      const ecdsa: Signer = { ...mockSigner, publicKey: '0x' + '2'.repeat(66), scheme: 'ecdsa' };
+      guardian.setSigner(ecdsa);
+      const approval = { scheme: 'ecdsa', signature: '0x' + 'b'.repeat(128), public_key: ecdsa.publicKey };
+      mockFetch.mockResolvedValueOnce(
+        pushResponse([{ signer_id: PROPOSER, signature: approval, timestamp: '2024-01-01T00:00:00Z' }]),
+      );
+      const multisig = createTestMultisig({ ...config, signatureScheme: 'ecdsa' as const }, ecdsa);
+
+      const proposal = await multisig.createChangeThresholdProposal(2, { nonce: 1, signOnCreate: true });
+
+      expect(pushedPayload().signatures).toEqual([
+        { signer_id: PROPOSER, signature: { scheme: 'ecdsa', signature: '0x' + 'b'.repeat(128), public_key: ecdsa.publicKey } },
+      ]);
+      expect(proposal.status).toBe('ready');
+    });
+
+    it('refuses a reply that dropped the approval because GUARDIAN already held the proposal', async () => {
+      mockFetch.mockResolvedValueOnce(pushResponse([]));
+      const multisig = createTestMultisig(config);
+
+      await expect(
+        multisig.createChangeThresholdProposal(2, { nonce: 1, signOnCreate: true }),
+      ).rejects.toThrow(/without the proposer's approval/);
+      expect(multisig.listProposals()).toEqual([]);
+    });
+
+    it('refuses a reply whose proposal is not the summary this client built', async () => {
+      mockFetch.mockResolvedValueOnce(pushResponse([], 'AQIDBA==', '0x' + 'd'.repeat(64)));
+      const multisig = createTestMultisig(config);
+
+      await expect(
+        multisig.createChangeThresholdProposal(2, { nonce: 1, signOnCreate: true }),
+      ).rejects.toThrow(/GUARDIAN returned proposal commitment 0x(d){64} but expected 0x(c){64}/);
+      expect(multisig.listProposals()).toEqual([]);
     });
   });
 
@@ -3638,16 +5859,6 @@ describe('Multisig', () => {
       });
     };
 
-    beforeEach(() => {
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          toCommitment: () => ({ toHex: () => '0x' + 'c'.repeat(64) }),
-          serialize: () => new Uint8Array([1, 2, 3]),
-        },
-        anchor: createMockChainAnchor(),
-      } as any);
-    });
-
     it('add: passes newThreshold from the options bag and appends the commitment', async () => {
       mockPushResponse('add_signer');
       const newCommitment = '0x' + 'e'.repeat(64);
@@ -3658,7 +5869,70 @@ describe('Multisig', () => {
       expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledWith(
         mockWebClient,
         3,
-        [...config.signerCommitments, newCommitment],
+        [...config.signerCommitments, newCommitment].map(falconSpec),
+        { accountId: expect.any(String), signatureScheme: mockSigner.scheme },
+      );
+    });
+
+    it("add: takes a SignerSpec in the acting signer's scheme like a bare commitment", async () => {
+      mockPushResponse('add_signer');
+      const newCommitment = '0x' + 'e'.repeat(64);
+
+      const multisig = createTestMultisig(config);
+      await multisig.createAddSignerProposal(
+        { commitment: newCommitment, scheme: 'falcon' },
+        { nonce: 1, newThreshold: 3 },
+      );
+
+      expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledWith(
+        mockWebClient,
+        3,
+        [...config.signerCommitments, newCommitment].map(falconSpec),
+        { accountId: expect.any(String), signatureScheme: 'falcon' },
+      );
+    });
+
+    it('add: targets the signer set the store holds, not a cached one', async () => {
+      // A signer was added since this multisig cached its config (an
+      // execution applied it, or another device's change was synced into
+      // the store). The new target must keep it.
+      mockPushResponse('add_signer');
+      const addedSince = '0x' + '9'.repeat(64);
+      const newCommitment = '0x' + 'e'.repeat(64);
+
+      const multisig = createTestMultisig(config);
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      storeHoldsConfig({
+        ...config,
+        signerCommitments: [...config.signerCommitments, addedSince],
+      });
+      await multisig.createAddSignerProposal(newCommitment, { nonce: 2 });
+
+      expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledWith(
+        mockWebClient,
+        config.threshold,
+        [...config.signerCommitments, addedSince, newCommitment].map(falconSpec),
+        { accountId: expect.any(String), signatureScheme: mockSigner.scheme },
+      );
+    });
+
+    it('remove: targets the signer set the store holds, not a cached one', async () => {
+      mockPushResponse('remove_signer');
+      const addedSince = '0x' + '9'.repeat(64);
+      const removed = config.signerCommitments[0];
+
+      const multisig = createTestMultisig(config);
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      storeHoldsConfig({
+        ...config,
+        signerCommitments: [...config.signerCommitments, addedSince],
+      });
+      await multisig.createRemoveSignerProposal(removed, { nonce: 2 });
+
+      expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledWith(
+        mockWebClient,
+        config.threshold,
+        [...config.signerCommitments.filter((c) => c !== removed), addedSince].map(falconSpec),
         { accountId: expect.any(String), signatureScheme: mockSigner.scheme },
       );
     });
@@ -3711,7 +5985,7 @@ describe('Multisig', () => {
       expect(buildUpdateSignersTransactionRequest).toHaveBeenCalledWith(
         mockWebClient,
         1,
-        [config.signerCommitments[0], config.signerCommitments[1]],
+        [config.signerCommitments[0], config.signerCommitments[1]].map(falconSpec),
         { accountId: expect.any(String), signatureScheme: mockSigner.scheme },
       );
     });
@@ -3771,15 +6045,136 @@ describe('Multisig', () => {
     });
   });
 
+  describe('proposal nonce default (the account nonce plus one)', () => {
+    const config = {
+      threshold: 1,
+      signerCommitments: ['0x' + 'a'.repeat(64)],
+      guardianCommitment: '0x' + 'c'.repeat(64),
+    };
+
+    /** The proposal pushes (`POST /delta/proposal`) the client made. */
+    function proposalPushes(): any[] {
+      return pushesTo('/delta/proposal');
+    }
+
+    function acceptedAt(nonce: number) {
+      return {
+        ok: true,
+        json: async () => ({
+          delta: {
+            account_id: '0x' + 'a'.repeat(30),
+            nonce,
+            prev_commitment: LOCAL_ACCOUNT_COMMITMENT,
+            delta_payload: {
+              tx_summary: { data: 'AQID' },
+              signatures: [],
+              metadata: {
+                proposal_type: 'p2id',
+                bound_block_num: MOCK_BOUND_BLOCK_NUM,
+                salt: MOCK_SALT_HEX,
+                recipient_id: '0xrecipient',
+                faucet_id: '0xfaucet',
+                amount: '100',
+                description: '',
+              },
+            },
+            status: {
+              status: 'pending',
+              timestamp: '2024-01-01T00:00:00Z',
+              proposer_id: '0x' + 'c'.repeat(64),
+              cosigner_sigs: [],
+            },
+          },
+          commitment: '0x' + 'c'.repeat(64),
+        }),
+      };
+    }
+
+    it("labels a proposal with the store account's nonce plus one", async () => {
+      const multisig = createTestMultisig(config);
+      mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 41));
+      mockFetch.mockResolvedValueOnce(acceptedAt(42));
+
+      const proposal = await multisig.createP2idProposal('0xrecipient', '0xfaucet', 100n);
+
+      expect(proposalPushes().map((push) => push.nonce)).toEqual([42]);
+      expect(proposal.nonce).toBe(42);
+    });
+
+    it('labels from the account snapshot when the store holds no record', async () => {
+      // The snapshot is a fresh account (nonce 0): its first transaction
+      // will carry nonce 1, so that is the label.
+      const multisig = createTestMultisig(config);
+      mockFetch.mockResolvedValueOnce(acceptedAt(1));
+
+      await multisig.createP2idProposal('0xrecipient', '0xfaucet', 100n);
+
+      expect(proposalPushes().map((push) => push.nonce)).toEqual([1]);
+    });
+
+    it('keeps an explicit nonce, still naming the state the summary was built on', async () => {
+      const multisig = createTestMultisig(config);
+      mockFetch.mockResolvedValueOnce(acceptedAt(7));
+      // The signer config refresh reads the store first, then the label.
+      mockWebClient.accounts.get
+        .mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 41))
+        .mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 41));
+
+      await multisig.createP2idProposal('0xrecipient', '0xfaucet', 100n, { nonce: 7 });
+
+      const [push] = proposalPushes();
+      expect(push.nonce).toBe(7);
+      expect(push.delta_payload.base_commitment).toBe(LOCAL_ACCOUNT_COMMITMENT);
+    });
+
+    it('names the store account a built summary was built on as its base (#517)', async () => {
+      const multisig = createTestMultisig(config);
+      const builtOn = '0x' + 'D'.repeat(64);
+      mockWebClient.accounts.get
+        .mockResolvedValueOnce(mockedAccount(builtOn, 41))
+        .mockResolvedValueOnce(mockedAccount(builtOn, 41));
+      mockFetch.mockResolvedValueOnce(acceptedAt(42));
+
+      await multisig.createP2idProposal('0xrecipient', '0xfaucet', 100n);
+
+      const [push] = proposalPushes();
+      expect(push.nonce).toBe(42);
+      expect(push.delta_payload.base_commitment).toBe('0x' + 'd'.repeat(64));
+    });
+
+    it('names no base for a summary its caller built', async () => {
+      const multisig = createTestMultisig(config);
+      mockFetch.mockResolvedValueOnce(acceptedAt(7));
+
+      await multisig.createProposal(7, 'AQID', {
+        proposalType: 'p2id',
+        recipientId: '0xrecipient',
+        faucetId: '0xfaucet',
+        amount: '100',
+        description: '',
+      }).catch(() => undefined);
+
+      const [push] = proposalPushes();
+      expect(push.nonce).toBe(7);
+      expect('base_commitment' in push.delta_payload).toBe(false);
+    });
+
+    it('refuses to label when the next nonce does not fit a safe integer', async () => {
+      const multisig = createTestMultisig(config);
+      // 2^53 exactly: the next nonce, 2^53 + 1, is past MAX_SAFE_INTEGER.
+      mockWebClient.accounts.get.mockResolvedValueOnce(
+        mockedAccount(LOCAL_ACCOUNT_COMMITMENT, Number.MAX_SAFE_INTEGER + 1),
+      );
+
+      await expect(
+        multisig.createP2idProposal('0xrecipient', '0xfaucet', 100n),
+      ).rejects.toThrow(/too large to label a proposal with as a number; pass options\.nonce/);
+      expect(proposalPushes()).toEqual([]);
+    });
+  });
+
   describe('createSwitchGuardianProposal', () => {
     it('should verify new endpoint commitment before creating proposal', async () => {
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          serialize: () => new Uint8Array([1, 2, 3]),
-      },
-        anchor: createMockChainAnchor(),
-      } as any);
-
       const config = {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64)],
@@ -3815,6 +6210,9 @@ describe('Multisig', () => {
       const proposal = await multisig.createSwitchGuardianProposal('http://new-guardian.com', newGuardianPubkey);
 
       expect(proposal.metadata?.proposalType).toBe('switch_guardian');
+      expect(pushesTo('/delta/proposal').at(-1).delta_payload.base_commitment).toMatch(
+        /^0x[0-9a-f]{64}$/,
+      );
       if (proposal.metadata?.proposalType === 'switch_guardian') {
         expect(proposal.metadata.newGuardianEndpoint).toBe('http://new-guardian.com');
       }
@@ -3822,6 +6220,49 @@ describe('Multisig', () => {
         'http://new-guardian.com/pubkey?scheme=falcon',
         expect.objectContaining({ method: 'GET' })
       );
+    });
+
+    it('records the threshold the store holds, not a cached one', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      storeHoldsConfig({ ...config, threshold: 2 });
+      const newGuardianPubkey = '0x' + '1'.repeat(64);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ commitment: newGuardianPubkey }),
+      });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          delta: {
+            account_id: multisig.accountId,
+            nonce: 1,
+            prev_commitment: '0x' + 'b'.repeat(64),
+            delta_payload: { tx_summary: { data: 'AQID' }, signatures: [] },
+            status: {
+              status: 'pending',
+              timestamp: '2024-01-01T00:00:00Z',
+              proposer_id: '0x' + 'c'.repeat(64),
+              cosigner_sigs: [],
+            },
+          },
+          commitment: '0x' + 'c'.repeat(64),
+        }),
+      });
+
+      const proposal = await multisig.createSwitchGuardianProposal(
+        'http://new-guardian.com',
+        newGuardianPubkey,
+        { nonce: 2 },
+      );
+
+      expect(proposal.metadata?.requiredSignatures).toBe(2);
     });
 
     it('rejects a new GUARDIAN that is one of the approvers before contacting its endpoint', async () => {
@@ -3839,13 +6280,6 @@ describe('Multisig', () => {
     });
 
     it('should reject switch proposal when endpoint commitment does not match', async () => {
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          serialize: () => new Uint8Array([1, 2, 3]),
-      },
-        anchor: createMockChainAnchor(),
-      } as any);
-
       const config = {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64)],
@@ -3865,13 +6299,6 @@ describe('Multisig', () => {
     });
 
     it('should use the signer scheme when resolving new GUARDIAN commitments', async () => {
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          serialize: () => new Uint8Array([1, 2, 3]),
-      },
-        anchor: createMockChainAnchor(),
-      } as any);
-
       const ecdsaSigner: Signer = {
         ...mockSigner,
         publicKey: '0x' + '2'.repeat(66),
@@ -3883,6 +6310,7 @@ describe('Multisig', () => {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64)],
         guardianCommitment: '0x' + 'c'.repeat(64),
+        signatureScheme: 'ecdsa' as const,
       };
 
       const multisig = createTestMultisig(config, ecdsaSigner);
@@ -3922,6 +6350,70 @@ describe('Multisig', () => {
         newGuardianCommitment,
         { accountId: expect.any(String), signatureScheme: 'ecdsa' },
       );
+    });
+
+    it('builds a self_executed switch on a guardian_executable client', async () => {
+      vi.mocked(executeForSummaryAtTip).mockResolvedValue({
+        serialize: () => new Uint8Array([1, 2, 3]),
+      } as any);
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const newGuardianCommitment = '0x' + '1'.repeat(64);
+      const pushed: any[] = [];
+      mockFetch.mockImplementation(async (url: string, init: RequestInit) => {
+        if (new URL(url).pathname === '/pubkey') {
+          return { ok: true, json: async () => ({ commitment: newGuardianCommitment }) };
+        }
+        pushed.push(JSON.parse(String(init.body)));
+        return {
+          ok: true,
+          json: async () => ({
+            delta: {
+              account_id: '0x' + 'a'.repeat(30),
+              nonce: 1,
+              prev_commitment: '0x' + 'b'.repeat(64),
+              delta_payload: { tx_summary: { data: 'AQID' }, signatures: [] },
+              status: { status: 'pending', timestamp: '2024-01-01T00:00:00Z', proposer_id: '0x', cosigner_sigs: [] },
+            },
+            commitment: '0x' + 'c'.repeat(64),
+          }),
+        };
+      });
+      const multisig = new Multisig(
+        mockAccount,
+        config,
+        guardian,
+        mockSigner,
+        mockWebClient,
+        undefined,
+        MIDEN_RPC_ENDPOINT,
+        undefined,
+        undefined,
+        'guardian_executable',
+      );
+      vi.mocked(buildUpdateGuardianTransactionRequest).mockClear();
+
+      await multisig.createSwitchGuardianProposal('http://new-guardian.com', newGuardianCommitment, { nonce: 1 });
+      await multisig.createSwitchGuardianProposal('http://new-guardian.com', newGuardianCommitment, {
+        nonce: 1,
+        approvalExpirationDelta: 500,
+      });
+      mockFetch.mockReset();
+
+      expect(pushed).toHaveLength(2);
+      for (const body of pushed) {
+        expect(body.delta_payload).not.toHaveProperty('transaction_request');
+      }
+      const bounds = vi
+        .mocked(buildUpdateGuardianTransactionRequest)
+        .mock.calls.map((call) => call[2]);
+      expect(bounds[0].approvalExpirationDelta).toBeUndefined();
+      expect(bounds[0].transactionExpirationDelta).toBeUndefined();
+      expect(bounds[1].approvalExpirationDelta).toBe(500);
+      expect(bounds[1].transactionExpirationDelta).toBeUndefined();
     });
   });
 
@@ -3977,6 +6469,47 @@ describe('Multisig', () => {
       expect(multisig.listProposals().map((p) => p.id)).toEqual([exported.commitment]);
     });
 
+    it('labels with the nonce of the account the sync refreshed, plus one', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: [mockSigner.commitment],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      stubFetchWithDeadCurrentGuardian();
+      // The node sync refreshes the account to nonce 4 before the proposal
+      // is built, so the default label is 5, not the snapshot's 1. The
+      // refresh re-detects the config from that account, so the detector
+      // must report this test's signer.
+      mockDetectConfig.mockReturnValue({
+        threshold: 1,
+        numSigners: 1,
+        signerCommitments: [mockSigner.commitment],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+        vaultBalances: [],
+        procedureThresholds: new Map(),
+      });
+      mockWebClient.accounts.get.mockResolvedValue({
+        ...mockAccount,
+        ...mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1),
+      });
+      mockWebClient.syncChain.mockImplementationOnce(async () => {
+        mockWebClient.accounts.get.mockResolvedValue({
+          ...mockAccount,
+          ...mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 4),
+        });
+      });
+
+      const exported = await multisig.createSwitchGuardianProposalOffline(
+        NEW_GUARDIAN_ENDPOINT,
+        newGuardianPubkey,
+      );
+
+      // Read after the sync (4 + 1), not from the account before it (1 + 1).
+      expect(exported.nonce).toBe(5);
+      expect(mockWebClient.syncChain).toHaveBeenCalled();
+    });
+
     it('creates, signs, and caches the proposal without contacting the current GUARDIAN', async () => {
       const config = {
         threshold: 1,
@@ -3999,7 +6532,8 @@ describe('Multisig', () => {
       if (exported.metadata.proposalType === 'switch_guardian') {
         expect(exported.metadata.newGuardianEndpoint).toBe(NEW_GUARDIAN_ENDPOINT);
         expect(exported.metadata.newGuardianPubkey).toBe(newGuardianPubkey);
-        expect(exported.metadata.chainAnchor).toBe(MOCK_CHAIN_ANCHOR_B64);
+        expect(exported.metadata.boundBlockNum).toBe(MOCK_BOUND_BLOCK_NUM);
+        expect(exported.metadata.chainAnchor).toBeUndefined();
         expect(exported.metadata.saltHex).toBe('0x' + 'd'.repeat(64));
       }
 
@@ -4115,6 +6649,7 @@ describe('Multisig', () => {
 
         // Proposer (signer A) creates the proposal fully offline.
         const proposerClient = createTestMultisig(config);
+        storeHoldsConfig(config);
         const exported = await proposerClient.createSwitchGuardianProposalOffline(
           NEW_GUARDIAN_ENDPOINT,
           newGuardianPubkey,
@@ -4135,9 +6670,12 @@ describe('Multisig', () => {
 
         // Execution succeeds with the current GUARDIAN unreachable: the
         // canonicalization push is best-effort, and registration goes to the
-        // new GUARDIAN only.
+        // new GUARDIAN only. The store is read for the state the switch
+        // executes on, then refreshed after it.
+        mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
         mockWebClient.accounts.get.mockResolvedValueOnce({
           serialize: () => new Uint8Array([1, 2, 3]),
+          to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
         });
         await expect(proposerClient.executeProposal(readyProposal.id)).resolves.toBeUndefined();
 
@@ -4156,16 +6694,6 @@ describe('Multisig', () => {
 
   describe('createUpdateProcedureThresholdProposal', () => {
     it('should create procedure-threshold update proposals', async () => {
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          toCommitment: () => ({
-            toHex: () => '0x' + 'c'.repeat(64),
-          }),
-          serialize: () => new Uint8Array([1, 2, 3]),
-      },
-        anchor: createMockChainAnchor(),
-      } as any);
-
       const config = {
         threshold: 2,
         signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
@@ -4183,7 +6711,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'update_procedure_threshold',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 1,
             target_procedure: 'send_asset',
@@ -4222,16 +6750,6 @@ describe('Multisig', () => {
     });
 
     it('passes the signer scheme to ECDSA procedure-threshold updates', async () => {
-      vi.mocked(executeForSummary).mockResolvedValue({
-        summary: {
-          toCommitment: () => ({
-            toHex: () => '0x' + 'c'.repeat(64),
-          }),
-          serialize: () => new Uint8Array([1, 2, 3]),
-      },
-        anchor: createMockChainAnchor(),
-      } as any);
-
       const ecdsaSigner: Signer = {
         ...mockSigner,
         publicKey: '0x' + '2'.repeat(66),
@@ -4243,6 +6761,7 @@ describe('Multisig', () => {
         threshold: 2,
         signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
         guardianCommitment: '0x' + 'c'.repeat(64),
+        signatureScheme: 'ecdsa' as const,
       };
 
       const multisig = createTestMultisig(config, ecdsaSigner);
@@ -4256,7 +6775,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'update_procedure_threshold',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 1,
             target_procedure: 'send_asset',
@@ -4327,7 +6846,7 @@ describe('Multisig', () => {
 
       await multisig.createProposal(1, 'AQID', {
         proposalType: 'add_signer',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         targetThreshold: 1,
         targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -4352,7 +6871,7 @@ describe('Multisig', () => {
           ...mockDelta.delta_payload,
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             description: '',
             target_threshold: 1,
@@ -4408,7 +6927,7 @@ describe('Multisig', () => {
 
       await multisig.createProposal(1, 'AQID', {
         proposalType: 'add_signer',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         targetThreshold: 1,
         targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -4449,7 +6968,7 @@ describe('Multisig', () => {
                 signatures: [],
                 metadata: {
                   proposal_type: 'add_signer',
-                  chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                  bound_block_num: MOCK_BOUND_BLOCK_NUM,
                   salt: MOCK_SALT_HEX,
                   description: '',
                   target_threshold: 1,
@@ -4500,7 +7019,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposalType: 'add_signer',
-              chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+              boundBlockNum: MOCK_BOUND_BLOCK_NUM,
               saltHex: MOCK_SALT_HEX,
               targetThreshold: 1,
               targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -4537,7 +7056,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposalType: 'add_signer',
-            chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
             saltHex: MOCK_SALT_HEX,
             targetThreshold: 1,
             targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -4548,7 +7067,7 @@ describe('Multisig', () => {
 
       proposal.metadata = {
         proposalType: 'add_signer',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         targetThreshold: 2,
         targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -4564,6 +7083,94 @@ describe('Multisig', () => {
       await expect(multisig.signProposalOffline(proposal.id)).rejects.toThrow(
         'Invalid proposal: metadata does not match tx_summary'
       );
+    });
+  });
+
+  describe('a proposal carrying a stored request', () => {
+    const ENVELOPE = {
+      format_version: 1,
+      protocol_line: '0.19',
+      checksum: '0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      bytes: 'YWJj',
+    };
+
+    function served(transactionRequest: typeof ENVELOPE | undefined, cosignerSigs: unknown[]) {
+      return {
+        account_id: '0x' + 'a'.repeat(30),
+        nonce: 1,
+        prev_commitment: '0x' + 'b'.repeat(64),
+        delta_payload: {
+          tx_summary: { data: 'AQID' },
+          signatures: [],
+          metadata: {
+            proposal_type: 'add_signer',
+            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            salt: MOCK_SALT_HEX,
+            target_threshold: 1,
+            signer_commitments: ['0x' + 'a'.repeat(64)],
+            description: '',
+          },
+          ...(transactionRequest ? { transaction_request: transactionRequest } : {}),
+        },
+        status: {
+          status: 'pending',
+          timestamp: '2024-01-01T00:00:00Z',
+          proposer_id: '0x' + 'c'.repeat(64),
+          cosigner_sigs: cosignerSigs,
+        },
+      };
+    }
+
+    const FIRST_SIGNATURE = {
+      signer_id: '0x' + 'a'.repeat(64),
+      signature: { scheme: 'falcon', signature: '0x' + 'e'.repeat(128) },
+      timestamp: '2024-01-01T00:00:00Z',
+    };
+    const ourSignature = () => ({
+      signer_id: mockSigner.commitment,
+      signature: { scheme: 'falcon', signature: '0x' + 'b'.repeat(128) },
+      timestamp: '2024-01-01T01:00:00Z',
+    });
+
+    async function listSignAndExport(transactionRequest: typeof ENVELOPE | undefined) {
+      const multisig = createTestMultisig({
+        threshold: 2,
+        signerCommitments: ['0x' + 'a'.repeat(64), mockSigner.commitment],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      mockFetch.mockReset();
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ proposals: [served(transactionRequest, [FIRST_SIGNATURE])] }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => served(transactionRequest, [FIRST_SIGNATURE, ourSignature()]),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => served(transactionRequest, [FIRST_SIGNATURE, ourSignature()]),
+        });
+
+      const [listed] = await multisig.syncProposals();
+      const signed = await multisig.signProposal(listed.id);
+      const exported = await multisig.exportProposal(listed.id);
+      const signRequestBody = JSON.parse(String(mockFetch.mock.calls[1][1].body));
+      mockFetch.mockReset();
+      return { listed, signed, exported, signRequestBody };
+    }
+
+    it('is listed, verified, signed and exported exactly like one without it', async () => {
+      const without = await listSignAndExport(undefined);
+      const withRequest = await listSignAndExport(ENVELOPE);
+
+      expect(withRequest.listed.verification).toEqual(without.listed.verification);
+      expect(withRequest.listed).toEqual(without.listed);
+      expect(withRequest.signRequestBody).toEqual(without.signRequestBody);
+      expect(withRequest.signed).toEqual(without.signed);
+      expect(withRequest.signed.signatures).toHaveLength(2);
+      expect(withRequest.exported).toEqual(without.exported);
     });
   });
 
@@ -4587,7 +7194,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               description: '',
               target_threshold: 1,
@@ -4644,7 +7251,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'change_threshold',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               description: '',
               target_threshold: 2,
@@ -4738,7 +7345,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'add_signer' as const,
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           targetThreshold: 1,
           targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -4782,7 +7389,7 @@ describe('Multisig', () => {
           ],
           metadata: {
             proposalType: 'change_threshold',
-            chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
             saltHex: MOCK_SALT_HEX,
             targetThreshold: 1,
             targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -4840,7 +7447,7 @@ describe('Multisig', () => {
             ],
             metadata: {
               proposalType: 'change_threshold',
-              chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+              boundBlockNum: MOCK_BOUND_BLOCK_NUM,
               saltHex: MOCK_SALT_HEX,
               targetThreshold: 1,
               targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -4868,7 +7475,7 @@ describe('Multisig', () => {
         signatures: [],
         metadata: {
           proposalType: 'add_signer' as const,
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           targetThreshold: 2,
           targetSignerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
@@ -4897,6 +7504,7 @@ describe('Multisig', () => {
         signerCommitments: ['0x' + 'a'.repeat(64)],
         guardianCommitment: '0x' + 'c'.repeat(64),
         guardianPublicKey: '0x' + '1'.repeat(66),
+        signatureScheme: 'ecdsa' as const,
       };
 
       const ecdsaSigner: Signer = {
@@ -4905,6 +7513,12 @@ describe('Multisig', () => {
         publicKey: '0x' + '2'.repeat(66),
       };
 
+      // The store holds the ECDSA account the cached config describes.
+      storeHoldsConfig({
+        ...config,
+        signers: config.signerCommitments.map((commitment) => ({ commitment, scheme: 'ecdsa' as const })),
+        guardianScheme: 'ecdsa',
+      });
       const multisig = createTestMultisig(config, ecdsaSigner);
       const cachedProposalId = '0x' + 'c'.repeat(64);
       const requestedProposalId = '0x' + 'C'.repeat(64);
@@ -4947,7 +7561,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'change_threshold',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           targetThreshold: 1,
           targetSignerCommitments: ['0x' + 'a'.repeat(64)],
           saltHex,
@@ -4966,7 +7580,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'change_threshold',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 1,
               signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -4976,7 +7590,17 @@ describe('Multisig', () => {
             status: 'pending',
             timestamp: '2024-01-01T00:00:00Z',
             proposer_id: '0x' + 'a'.repeat(64),
-            cosigner_sigs: [],
+            cosigner_sigs: [
+              {
+                signer_id: '0x' + 'a'.repeat(64),
+                timestamp: '2024-01-01T00:00:00Z',
+                signature: {
+                  scheme: 'ecdsa',
+                  signature: cosignerSignature,
+                  public_key: cosignerPubkey,
+                },
+              },
+            ],
           },
         }),
       });
@@ -5041,6 +7665,7 @@ describe('Multisig', () => {
         signerCommitments: ['0x' + 'a'.repeat(64)],
         guardianCommitment: '0x' + 'c'.repeat(64),
         guardianPublicKey: '0x' + '1'.repeat(66),
+        signatureScheme: 'ecdsa' as const,
       };
 
       const ecdsaSigner: Signer = {
@@ -5049,6 +7674,13 @@ describe('Multisig', () => {
         publicKey: '0x' + '2'.repeat(66),
       };
 
+      // The store holds the ECDSA account the cached config describes, so the
+      // ECDSA approval counts and the expiry is what refuses the request.
+      storeHoldsConfig({
+        ...config,
+        signers: config.signerCommitments.map(ecdsaSpec),
+        guardianScheme: 'ecdsa',
+      });
       const multisig = createTestMultisig(config, ecdsaSigner);
       const cachedProposalId = '0x' + 'c'.repeat(64);
       const requestedProposalId = '0x' + 'C'.repeat(64);
@@ -5060,8 +7692,8 @@ describe('Multisig', () => {
       vi.mocked(summarySalt).mockReturnValue({ toHex: () => saltHex } as never);
       const finalRequest = { kind: 'final-change-threshold-request' };
       // The summary binds an approval that expired at the current sync height.
-      vi.mocked(summaryApprovalExpirationBlockNum).mockReturnValue(MOCK_ANCHOR_BLOCK_NUM + 10);
-      mockWebClient.getSyncHeight.mockResolvedValue(MOCK_ANCHOR_BLOCK_NUM + 10);
+      vi.mocked(summaryApprovalExpirationBlockNum).mockReturnValue(MOCK_BOUND_BLOCK_NUM + 10);
+      mockWebClient.getSyncHeight.mockResolvedValue(MOCK_BOUND_BLOCK_NUM + 10);
 
       vi.mocked(buildUpdateSignersTransactionRequest)
         .mockResolvedValueOnce({
@@ -5094,7 +7726,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'change_threshold',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           targetThreshold: 1,
           targetSignerCommitments: ['0x' + 'a'.repeat(64)],
           saltHex,
@@ -5113,7 +7745,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'change_threshold',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 1,
               signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -5180,7 +7812,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey,
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -5188,6 +7820,9 @@ describe('Multisig', () => {
         },
       });
 
+      // The pre-switch GUARDIAN serves the proposal, pinned to the state this
+      // client holds: the pinned-base check reads it first and passes.
+      mockFetch.mockResolvedValueOnce(servedProposal());
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({ commitment: newGuardianPubkey }),
@@ -5195,7 +7830,9 @@ describe('Multisig', () => {
 
       await expect(multisig.createTransactionProposalRequest(proposalId)).resolves.toBe(finalRequest);
 
-      expect(mockFetch).toHaveBeenCalledTimes(1);
+      // The served proposal and the endpoint commitment: no push, no execution.
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(String(mockFetch.mock.calls[0][0])).toContain('/delta/proposal');
       expect(mockWebClient.executeTransaction).not.toHaveBeenCalled();
       expect(mockWebClient.proveTransaction).not.toHaveBeenCalled();
       expect(mockWebClient.submitProvenTransaction).not.toHaveBeenCalled();
@@ -5224,6 +7861,7 @@ describe('Multisig', () => {
       };
 
       const multisig = createTestMultisig(config);
+      storeHoldsConfig(config);
 
       const mockProposals = [
         {
@@ -5235,7 +7873,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               description: '',
               target_threshold: 2,
@@ -5300,7 +7938,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'change_threshold',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           targetThreshold: 1,
           targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -5339,7 +7977,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey: '0x' + '1'.repeat(64),
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -5347,6 +7985,7 @@ describe('Multisig', () => {
         },
       });
 
+      mockFetch.mockResolvedValueOnce(servedProposal());
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({ commitment: '0x' + '2'.repeat(64) }),
@@ -5388,7 +8027,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey: '0x' + '1'.repeat(64),
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -5470,7 +8109,7 @@ describe('Multisig', () => {
           ],
           metadata: {
             proposalType: 'change_threshold',
-            chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
             saltHex: MOCK_SALT_HEX,
             targetThreshold: 1,
             targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -5489,7 +8128,7 @@ describe('Multisig', () => {
               signatures: [],
               metadata: {
                 proposal_type: 'change_threshold',
-                chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                bound_block_num: MOCK_BOUND_BLOCK_NUM,
                 salt: MOCK_SALT_HEX,
                 target_threshold: 1,
                 signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -5499,7 +8138,13 @@ describe('Multisig', () => {
               status: 'pending',
               timestamp: '2024-01-01T00:00:00Z',
               proposer_id: '0x' + 'a'.repeat(64),
-              cosigner_sigs: [],
+              cosigner_sigs: [
+                {
+                  signer_id: '0x' + 'a'.repeat(64),
+                  timestamp: '2024-01-01T00:00:00Z',
+                  signature: { scheme: 'falcon', signature: '0x' + 'b'.repeat(128) },
+                },
+              ],
             },
           }),
         });
@@ -5543,6 +8188,7 @@ describe('Multisig', () => {
       };
 
       const multisig = createTestMultisig(config);
+      storeHoldsConfig(config);
       const proposalId = '0x' + 'c'.repeat(64);
 
       (multisig as any).proposals.set(proposalId, {
@@ -5565,7 +8211,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey: '0x' + '1'.repeat(64),
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -5602,6 +8248,7 @@ describe('Multisig', () => {
       };
 
       const multisig = createTestMultisig(config);
+      storeHoldsConfig(config);
 
       // Sync with pending proposal (only 1 signature)
       const mockProposals = [
@@ -5614,7 +8261,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               description: '',
               target_threshold: 2,
@@ -5671,7 +8318,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             description: '',
             target_threshold: 1,
@@ -5734,7 +8381,7 @@ describe('Multisig', () => {
                   signatures: [],
                   metadata: {
                     proposal_type: 'add_signer',
-                    chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                    bound_block_num: MOCK_BOUND_BLOCK_NUM,
                     salt: saltHex,
                     description: '',
                     target_threshold: 1,
@@ -5784,7 +8431,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             description: '',
             target_threshold: 1,
             signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -5836,7 +8483,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             description: '',
             target_threshold: 1,
@@ -5882,6 +8529,68 @@ describe('Multisig', () => {
       );
     });
 
+    it('should refuse a proposal pinned to a state this client does not hold, before pushing anything', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+
+      const multisig = createTestMultisig(config);
+
+      // GUARDIAN pinned the proposal to a state this client has not reached:
+      // a server queueing chained candidates pins it to the newest queued
+      // candidate's post-state.
+      const pinnedBase = '0x' + 'e'.repeat(64);
+      const readyDelta = {
+        account_id: '0x' + 'a'.repeat(30),
+        nonce: 1,
+        prev_commitment: pinnedBase,
+        delta_payload: {
+          tx_summary: { data: 'AQID' },
+          signatures: [],
+          metadata: {
+            proposal_type: 'add_signer',
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
+            salt: MOCK_SALT_HEX,
+            description: '',
+            target_threshold: 1,
+            signer_commitments: ['0x' + 'a'.repeat(64)],
+          },
+        },
+        status: {
+          status: 'pending',
+          timestamp: '2024-01-01T00:00:00Z',
+          proposer_id: '0x' + 'c'.repeat(64),
+          cosigner_sigs: [
+            {
+              signer_id: '0x' + 'a'.repeat(64),
+              signature: { scheme: 'falcon', signature: '0x' + 'e'.repeat(128) },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ],
+        },
+      };
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ proposals: [readyDelta] }),
+      });
+      await multisig.syncProposals();
+
+      // executeProposal: getDeltaProposal, and nothing after it
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => readyDelta,
+      });
+
+      await expect(multisig.executeProposal('0x' + 'c'.repeat(64))).rejects.toThrow(
+        `was made for account state ${pinnedBase}, but this client's account is at ${LOCAL_ACCOUNT_COMMITMENT}`,
+      );
+      expect(executionPushes()).toEqual([]);
+      expect(mockWebClient.executeTransaction).not.toHaveBeenCalled();
+    });
+
     it('should encode ECDSA proposal and ack signatures with scheme-aware advice', async () => {
       const { buildSignatureAdviceEntry, signatureHexToBytes } = await import('./utils/signature.js');
       vi.mocked(signatureHexToBytes).mockClear();
@@ -5892,6 +8601,7 @@ describe('Multisig', () => {
         signerCommitments: ['0x' + 'a'.repeat(64)],
         guardianCommitment: '0x' + 'c'.repeat(64),
         guardianPublicKey: '0x' + '1'.repeat(66),
+        signatureScheme: 'ecdsa' as const,
       };
 
       const ecdsaSigner: Signer = {
@@ -5900,6 +8610,12 @@ describe('Multisig', () => {
         publicKey: '0x' + '2'.repeat(66),
       };
 
+      // The store holds the ECDSA account the cached config describes.
+      storeHoldsConfig({
+        ...config,
+        signers: config.signerCommitments.map((commitment) => ({ commitment, scheme: 'ecdsa' as const })),
+        guardianScheme: 'ecdsa',
+      });
       const multisig = createTestMultisig(config, ecdsaSigner, undefined, {
         kind: 'remote',
         maxAttempts: 2,
@@ -5930,7 +8646,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'change_threshold',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           targetThreshold: 1,
           targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -5949,7 +8665,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'change_threshold',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 1,
               signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -5959,7 +8675,17 @@ describe('Multisig', () => {
             status: 'pending',
             timestamp: '2024-01-01T00:00:00Z',
             proposer_id: '0x' + 'a'.repeat(64),
-            cosigner_sigs: [],
+            cosigner_sigs: [
+              {
+                signer_id: '0x' + 'a'.repeat(64),
+                timestamp: '2024-01-01T00:00:00Z',
+                signature: {
+                  scheme: 'ecdsa',
+                  signature: cosignerSignature,
+                  public_key: cosignerPubkey,
+                },
+              },
+            ],
           },
         }),
       });
@@ -5999,6 +8725,11 @@ describe('Multisig', () => {
         mockWebClient.transactions.executeRequest.mock.invocationCallOrder[0],
       );
       expect(mockWebClient.transactions.executeRequest.mock.calls[0]).toHaveLength(2);
+      // The push names the base GUARDIAN pinned the proposal to, which is the
+      // state this client executes on.
+      expect(executionPushes().map((push) => push.prev_commitment)).toEqual([
+        LOCAL_ACCOUNT_COMMITMENT,
+      ]);
 
       expect(vi.mocked(signatureHexToBytes)).toHaveBeenNthCalledWith(
         1,
@@ -6040,6 +8771,7 @@ describe('Multisig', () => {
         signerCommitments: ['0x' + 'a'.repeat(64)],
         guardianCommitment: '0x' + 'c'.repeat(64),
         guardianPublicKey: '0x' + '1'.repeat(66),
+        signatureScheme: 'ecdsa' as const,
       };
 
       const ecdsaSigner: Signer = {
@@ -6048,6 +8780,12 @@ describe('Multisig', () => {
         publicKey: '0x' + '2'.repeat(66),
       };
 
+      // The store holds the ECDSA account the cached config describes.
+      storeHoldsConfig({
+        ...config,
+        signers: config.signerCommitments.map((commitment) => ({ commitment, scheme: 'ecdsa' as const })),
+        guardianScheme: 'ecdsa',
+      });
       const multisig = createTestMultisig(config, ecdsaSigner);
       const proposalId = '0x' + 'c'.repeat(64);
       const cosignerPubkey = '0x' + '3'.repeat(66);
@@ -6072,7 +8810,7 @@ describe('Multisig', () => {
           ],
           metadata: {
             proposalType: 'change_threshold',
-            chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
             saltHex: MOCK_SALT_HEX,
             targetThreshold: 1,
             targetSignerCommitments: ['0x' + 'a'.repeat(64)],
@@ -6092,7 +8830,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'change_threshold',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 1,
               signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -6103,6 +8841,37 @@ describe('Multisig', () => {
             timestamp: '2024-01-01T00:00:00Z',
             proposer_id: '0x' + 'a'.repeat(64),
             cosigner_sigs: [],
+          },
+        }),
+      });
+      // GUARDIAN does not hold the imported document's approval, so the
+      // execute flow relays it through the signing endpoint before the
+      // acknowledgement push (issue #524).
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          account_id: multisig.accountId,
+          nonce: 1,
+          prev_commitment: '0x' + 'b'.repeat(64),
+          delta_payload: {
+            tx_summary: { data: 'AQID' },
+            signatures: [],
+          },
+          status: {
+            status: 'pending',
+            timestamp: '2024-01-01T00:00:00Z',
+            proposer_id: '0x' + 'a'.repeat(64),
+            cosigner_sigs: [
+              {
+                signer_id: '0x' + 'a'.repeat(64),
+                timestamp: '2024-01-01T00:00:00Z',
+                signature: {
+                  scheme: 'ecdsa',
+                  signature: cosignerSignature,
+                  public_key: cosignerPubkey,
+                },
+              },
+            ],
           },
         }),
       });
@@ -6117,6 +8886,11 @@ describe('Multisig', () => {
         }),
       });
       await expect(multisig.executeProposal(proposalId)).resolves.toBeUndefined();
+      const relayCall = mockFetch.mock.calls.find(
+        ([url, init]) =>
+          String(url).includes('/delta/proposal') && (init as RequestInit)?.method === 'PUT',
+      );
+      expect(relayCall).toBeDefined();
       expect(mockWebClient.executeTransaction).toHaveBeenCalledTimes(1);
       expect(mockWebClient.proveTransaction).toHaveBeenCalledTimes(1);
       expect(mockWebClient.submitProvenTransaction).toHaveBeenCalledTimes(1);
@@ -6178,7 +8952,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey,
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -6186,36 +8960,16 @@ describe('Multisig', () => {
         },
       });
 
+      // The pre-switch GUARDIAN serves the proposal (read first, for the
+      // pinned-base check), then the new endpoint's commitment, then the
+      // post-switch push back.
+      mockFetch.mockResolvedValueOnce(servedProposal());
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({ commitment: newGuardianPubkey }),
       });
-      // Pre-switch canonicalization push: getDeltaProposal then pushDelta.
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          account_id: multisig.accountId,
-          nonce: 1,
-          prev_commitment: '0x' + 'b'.repeat(64),
-          delta_payload: {
-            tx_summary: { data: 'AQID' },
-            signatures: [],
-            metadata: {
-              proposal_type: 'switch_guardian',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
-              salt: MOCK_SALT_HEX,
-              new_guardian_pubkey: newGuardianPubkey,
-              new_guardian_endpoint: 'http://new-guardian.com',
-            },
-          },
-          status: {
-            status: 'pending',
-            timestamp: '2024-01-01T00:00:00Z',
-            proposer_id: '0x' + 'a'.repeat(64),
-            cosigner_sigs: [],
-          },
-        }),
-      });
+      // The approval the served proposal lacks is relayed before the push.
+      mockFetch.mockResolvedValueOnce(servedProposal());
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({
@@ -6231,8 +8985,13 @@ describe('Multisig', () => {
       vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
       mockImportNotesFromProposals.mockReset();
       mockImportNotesFromProposals.mockResolvedValue([]);
+      // The pinned-base check reads the store account first (it holds the
+      // state the served proposal is pinned to); the post-switch refresh
+      // reads it again.
+      mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
       mockWebClient.accounts.get.mockResolvedValueOnce({
         serialize: () => new Uint8Array([1, 2, 3]),
+        to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
       });
       mockFetch.mockResolvedValueOnce({
         ok: true,
@@ -6243,6 +9002,146 @@ describe('Multisig', () => {
       expect(mockWebClient.proveTransaction).toHaveBeenCalledTimes(1);
       expect(mockWebClient.submitProvenTransaction).toHaveBeenCalledTimes(1);
       expect(mockWebClient.applyTransaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('repoints to the new GUARDIAN before waiting for a switch that never reaches the chain', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+
+      const multisig = createTestMultisig(config);
+      const proposalId = '0x' + 'c'.repeat(64);
+      const newGuardianPubkey = '0x' + '1'.repeat(64);
+
+      (multisig as any).proposals.set(proposalId, {
+        id: proposalId,
+        accountId: multisig.accountId,
+        nonce: 1,
+        status: 'ready',
+        txSummary: 'AQID',
+        signatures: [
+          {
+            signerId: '0x' + 'a'.repeat(64),
+            signature: { scheme: 'falcon', signature: '0x' + 'b'.repeat(128) },
+            timestamp: '2024-01-01T00:00:00Z',
+          },
+        ],
+        metadata: {
+          proposalType: 'switch_guardian',
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+          saltHex: MOCK_SALT_HEX,
+          newGuardianPubkey,
+          newGuardianEndpoint: 'http://new-guardian.com',
+          description: '',
+        },
+      });
+
+      // The pre-switch GUARDIAN serves the proposal (read first, for the
+      // pinned-base check), then the new endpoint's commitment, then the
+      // post-switch push back.
+      mockFetch.mockResolvedValueOnce(servedProposal());
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ commitment: newGuardianPubkey }),
+      });
+      // The approval the served proposal lacks is relayed before the push.
+      mockFetch.mockResolvedValueOnce(servedProposal());
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          account_id: multisig.accountId,
+          nonce: 1,
+          ack_sig: '0x' + '6'.repeat(130),
+          ack_pubkey: '0x' + 'f'.repeat(64),
+          ack_scheme: 'falcon',
+        }),
+      });
+      // #417 pre-switch note import: the old-GUARDIAN proposal listing (no
+      // pending proposals here) runs off the fetch queue via the spy.
+      vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+      mockImportNotesFromProposals.mockReset();
+      mockImportNotesFromProposals.mockResolvedValue([]);
+      // The pinned-base check reads the store account first (it holds the
+      // state the served proposal is pinned to); the post-switch refresh
+      // reads it again.
+      mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+      mockWebClient.accounts.get.mockResolvedValueOnce({
+        serialize: () => new Uint8Array([1, 2, 3]),
+        to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+      });
+      mockRpcGetAccountDetails.mockResolvedValue({
+        commitment: () => ({ toHex: () => '0x' + '9'.repeat(64) }),
+      });
+
+      vi.useFakeTimers();
+      try {
+        const execution = multisig.executeProposal(proposalId);
+        const refused = expect(execution).rejects.toThrow(/has not reached the chain/);
+        await vi.runAllTimersAsync();
+        await refused;
+      } finally {
+        vi.useRealTimers();
+      }
+      const configureCalls = mockFetch.mock.calls.filter(([url]) => String(url).endsWith('/configure'));
+      expect(configureCalls).toHaveLength(0);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, message: 'ok', ack_pubkey: '0x' + 'f'.repeat(64) }),
+      });
+      await multisig.registerOnGuardian();
+      expect(String(mockFetch.mock.calls.at(-1)![0])).toBe('http://new-guardian.com/configure');
+    });
+
+
+    it('refuses a switch_guardian proposal the pre-switch GUARDIAN pinned to another state', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+
+      const multisig = createTestMultisig(config);
+      const proposalId = '0x' + 'c'.repeat(64);
+      const newGuardianPubkey = '0x' + '1'.repeat(64);
+
+      (multisig as any).proposals.set(proposalId, {
+        id: proposalId,
+        accountId: multisig.accountId,
+        nonce: 1,
+        status: 'ready',
+        txSummary: 'AQID',
+        signatures: [
+          {
+            signerId: '0x' + 'a'.repeat(64),
+            signature: { scheme: 'falcon', signature: '0x' + 'b'.repeat(128) },
+            timestamp: '2024-01-01T00:00:00Z',
+          },
+        ],
+        metadata: {
+          proposalType: 'switch_guardian',
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+          saltHex: MOCK_SALT_HEX,
+          newGuardianPubkey,
+          newGuardianEndpoint: 'http://new-guardian.com',
+          description: '',
+        },
+      });
+
+      // The pre-switch GUARDIAN serves the proposal pinned to a state this
+      // client has never held: a queue tail behind another device's
+      // candidate.
+      mockFetch.mockResolvedValueOnce(servedProposal('0x' + 'e'.repeat(64)));
+
+      await expect(multisig.executeProposal(proposalId)).rejects.toThrow(
+        /was made for account state 0xe+, but this client's account is at 0xb+/,
+      );
+      // Refused before anything executed or was pushed.
+      expect(mockWebClient.executeTransaction).not.toHaveBeenCalled();
+      expect(executionPushes()).toEqual([]);
+      expect(multisig.listProposals().find((p) => p.id === proposalId)?.status).toBe('ready');
     });
 
     it('should still switch GUARDIAN when the pre-switch canonicalization push fails', async () => {
@@ -6271,7 +9170,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey,
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -6279,30 +9178,313 @@ describe('Multisig', () => {
         },
       });
 
+      mockFetch.mockResolvedValueOnce(servedProposal());
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({ commitment: newGuardianPubkey }),
       });
-      // getDeltaProposal against the old GUARDIAN fails — must be swallowed.
-      mockFetch.mockRejectedValueOnce(new Error('pre-switch GUARDIAN unreachable'));
+      // The approval the served proposal lacks is relayed first.
+      mockFetch.mockResolvedValueOnce(servedProposal());
+      // The push back to the old GUARDIAN fails — must be swallowed.
+      mockFetch.mockRejectedValueOnce(new Error('pre-switch GUARDIAN went away'));
       // #417 pre-switch note import: the old-GUARDIAN proposal listing (no
       // pending proposals here) runs off the fetch queue via the spy.
       vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
       mockImportNotesFromProposals.mockReset();
       mockImportNotesFromProposals.mockResolvedValue([]);
+      mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
       mockWebClient.accounts.get.mockResolvedValueOnce({
         serialize: () => new Uint8Array([1, 2, 3]),
+        to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
       });
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({ success: true, message: 'ok', ack_pubkey: '0x' + 'f'.repeat(64) }),
       });
-      await expect(multisig.executeProposal(proposalId)).resolves.toBeUndefined();
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(multisig.executeProposal(proposalId)).resolves.toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('SwitchGuardian delta push to the pre-switch GUARDIAN failed'),
+          expect.anything(),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
       expect(mockWebClient.executeTransaction).toHaveBeenCalledTimes(1);
       expect(mockWebClient.proveTransaction).toHaveBeenCalledTimes(1);
       expect(mockWebClient.submitProvenTransaction).toHaveBeenCalledTimes(1);
       expect(mockWebClient.applyTransaction).toHaveBeenCalledTimes(1);
+      // The push was attempted, naming the state the switch executed on and
+      // carrying the summary this client holds (as the Rust SDK pushes).
+      expect(executionPushes()).toEqual([
+        expect.objectContaining({
+          nonce: 1,
+          prev_commitment: LOCAL_ACCOUNT_COMMITMENT,
+          delta_payload: { data: 'AQID' },
+        }),
+      ]);
     });
+
+    function readySwitchProposal(multisig: Multisig, proposalId: string, newGuardianPubkey: string): void {
+      (multisig as any).proposals.set(proposalId, {
+        id: proposalId,
+        accountId: multisig.accountId,
+        nonce: 1,
+        status: 'ready',
+        txSummary: 'AQID',
+        signatures: [
+          {
+            signerId: '0x' + 'a'.repeat(64),
+            signature: { scheme: 'falcon', signature: '0x' + 'b'.repeat(128) },
+            timestamp: '2024-01-01T00:00:00Z',
+          },
+        ],
+        metadata: {
+          proposalType: 'switch_guardian',
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+          saltHex: MOCK_SALT_HEX,
+          newGuardianPubkey,
+          newGuardianEndpoint: 'http://new-guardian.com',
+          description: '',
+        },
+      });
+    }
+
+    for (const [label, relayResponse, expectedWarning] of [
+      ['accepted', () => servedProposal(), undefined],
+      // A server without the gate accepts only the caller's own approval; the
+      // push is still made, and that server acknowledges it without the rest.
+      [
+        'refused by a server without the gate',
+        () => guardianRefusal(400, 'invalid_proposal_signature'),
+        'GUARDIAN refused the relayed approval',
+      ],
+      // A failed relay still leaves the push to be tried: the stored proposal
+      // may already carry a threshold.
+      [
+        'failed',
+        () => guardianRefusal(503, 'service_unavailable'),
+        'Relaying collected approvals to the pre-switch GUARDIAN failed',
+      ],
+    ] as const) {
+      it(`relays collected approvals to the pre-switch GUARDIAN before pushing the switch back (${label})`, async () => {
+        const config = {
+          threshold: 1,
+          signerCommitments: ['0x' + 'a'.repeat(64)],
+          guardianCommitment: '0x' + 'c'.repeat(64),
+        };
+        const multisig = createTestMultisig(config);
+        const proposalId = '0x' + 'c'.repeat(64);
+        const newGuardianPubkey = '0x' + '1'.repeat(64);
+        readySwitchProposal(multisig, proposalId, newGuardianPubkey);
+
+        // The pre-switch GUARDIAN serves the proposal without the approval
+        // collected off channel, so it would refuse the push back (issue #524).
+        mockFetch.mockResolvedValueOnce(servedProposal());
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ commitment: newGuardianPubkey }),
+        });
+        mockFetch.mockResolvedValueOnce(relayResponse());
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ account_id: multisig.accountId, nonce: 1, ack_scheme: 'falcon' }),
+        });
+        vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+        mockImportNotesFromProposals.mockReset();
+        mockImportNotesFromProposals.mockResolvedValue([]);
+        mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+        mockWebClient.accounts.get.mockResolvedValueOnce({
+          serialize: () => new Uint8Array([1, 2, 3]),
+          to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+        });
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ success: true, message: 'ok', ack_pubkey: '0x' + 'f'.repeat(64) }),
+        });
+        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+          await expect(multisig.executeProposal(proposalId)).resolves.toBeUndefined();
+          if (expectedWarning) {
+            expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(expectedWarning), expect.anything());
+          } else {
+            expect(warnSpy).not.toHaveBeenCalled();
+          }
+          expect(warnSpy).not.toHaveBeenCalledWith(
+            expect.stringContaining('SwitchGuardian delta push to the pre-switch GUARDIAN failed'),
+            expect.anything(),
+          );
+        } finally {
+          warnSpy.mockRestore();
+        }
+        const calls = mockFetch.mock.calls.map(([url, init]) => ({
+          url: String(url),
+          method: (init as RequestInit | undefined)?.method,
+        }));
+        const relayIndex = calls.findIndex(
+          ({ url, method }) => url.includes('/delta/proposal') && method === 'PUT',
+        );
+        const pushIndex = calls.findIndex(({ url }) => url.endsWith('/delta'));
+        expect(relayIndex).toBeGreaterThanOrEqual(0);
+        expect(pushIndex).toBeGreaterThan(relayIndex);
+        expect(JSON.parse((mockFetch.mock.calls[relayIndex][1] as RequestInit).body as string)).toEqual(
+          expect.objectContaining({ commitment: proposalId }),
+        );
+      });
+    }
+
+    it('still switches when the pre-switch GUARDIAN is unreachable, and still pushes back', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      const proposalId = '0x' + 'c'.repeat(64);
+      const newGuardianPubkey = '0x' + '1'.repeat(64);
+      readySwitchProposal(multisig, proposalId, newGuardianPubkey);
+
+      // Unreachable: the pinned base cannot be checked, the switch proceeds.
+      mockFetch.mockRejectedValueOnce(new Error('pre-switch GUARDIAN unreachable'));
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ commitment: newGuardianPubkey }),
+      });
+      // The push back is attempted all the same, from this client's data.
+      mockFetch.mockRejectedValueOnce(new Error('pre-switch GUARDIAN unreachable'));
+      vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+      mockImportNotesFromProposals.mockReset();
+      mockImportNotesFromProposals.mockResolvedValue([]);
+      mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+      mockWebClient.accounts.get.mockResolvedValueOnce({
+        serialize: () => new Uint8Array([1, 2, 3]),
+        to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+      });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, message: 'ok', ack_pubkey: '0x' + 'f'.repeat(64) }),
+      });
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(multisig.executeProposal(proposalId)).resolves.toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('The pre-switch GUARDIAN did not serve the switch proposal'),
+          expect.anything(),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+      expect(mockWebClient.submitProvenTransaction).toHaveBeenCalledTimes(1);
+      expect(executionPushes()).toEqual([
+        expect.objectContaining({ nonce: 1, prev_commitment: LOCAL_ACCOUNT_COMMITMENT }),
+      ]);
+    });
+
+    it('still switches when the pre-switch GUARDIAN never received the proposal (made offline)', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      const proposalId = '0x' + 'c'.repeat(64);
+      const newGuardianPubkey = '0x' + '1'.repeat(64);
+      readySwitchProposal(multisig, proposalId, newGuardianPubkey);
+
+      mockFetch.mockResolvedValueOnce(guardianRefusal(404, 'proposal_not_found'));
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ commitment: newGuardianPubkey }),
+      });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ account_id: multisig.accountId, nonce: 1, ack_scheme: 'falcon' }),
+      });
+      vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+      mockImportNotesFromProposals.mockReset();
+      mockImportNotesFromProposals.mockResolvedValue([]);
+      mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+      mockWebClient.accounts.get.mockResolvedValueOnce({
+        serialize: () => new Uint8Array([1, 2, 3]),
+        to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+      });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, message: 'ok', ack_pubkey: '0x' + 'f'.repeat(64) }),
+      });
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(multisig.executeProposal(proposalId)).resolves.toBeUndefined();
+        // Not holding the proposal is the designed offline case: no warning.
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+      expect(mockWebClient.submitProvenTransaction).toHaveBeenCalledTimes(1);
+      expect(executionPushes()).toHaveLength(1);
+      // Nothing is stored there to relay approvals to.
+      expect(
+        mockFetch.mock.calls.some(
+          ([url, init]) =>
+            String(url).includes('/delta/proposal') && (init as RequestInit)?.method === 'PUT',
+        ),
+      ).toBe(false);
+    });
+
+    for (const [status, code] of [
+      [401, 'authentication_failed'],
+      [409, 'GUARDIAN_ACCOUNT_PAUSED'],
+      [429, 'rate_limited'],
+      [503, 'service_unavailable'],
+    ] as const) {
+      it(`still switches when the pre-switch GUARDIAN refuses to serve the proposal (${status})`, async () => {
+        const config = {
+          threshold: 1,
+          signerCommitments: ['0x' + 'a'.repeat(64)],
+          guardianCommitment: '0x' + 'c'.repeat(64),
+        };
+        const multisig = createTestMultisig(config);
+        const proposalId = '0x' + 'c'.repeat(64);
+        const newGuardianPubkey = '0x' + '1'.repeat(64);
+        readySwitchProposal(multisig, proposalId, newGuardianPubkey);
+
+        // Up and refusing: an operator the account is rotating away from
+        // must not be able to block the rotation by answering with an error.
+        mockFetch.mockResolvedValueOnce(guardianRefusal(status, code));
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ commitment: newGuardianPubkey }),
+        });
+        mockFetch.mockResolvedValueOnce(guardianRefusal(status, code));
+        vi.spyOn(guardian, 'getDeltaProposals').mockResolvedValue([]);
+        mockImportNotesFromProposals.mockReset();
+        mockImportNotesFromProposals.mockResolvedValue([]);
+        mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
+        mockWebClient.accounts.get.mockResolvedValueOnce({
+          serialize: () => new Uint8Array([1, 2, 3]),
+          to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
+        });
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ success: true, message: 'ok', ack_pubkey: '0x' + 'f'.repeat(64) }),
+        });
+        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+          await expect(multisig.executeProposal(proposalId)).resolves.toBeUndefined();
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringContaining('The pre-switch GUARDIAN did not serve the switch proposal'),
+            expect.anything(),
+          );
+        } finally {
+          warnSpy.mockRestore();
+        }
+        expect(mockWebClient.submitProvenTransaction).toHaveBeenCalledTimes(1);
+        expect(executionPushes()).toEqual([
+          expect.objectContaining({ nonce: 1, prev_commitment: LOCAL_ACCOUNT_COMMITMENT }),
+        ]);
+      });
+    }
 
     it('imports notes embedded in pending proposals from the pre-switch GUARDIAN before repointing (#417)', async () => {
       const config = {
@@ -6332,7 +9514,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey,
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -6368,7 +9550,7 @@ describe('Multisig', () => {
             consumeNotesMetadataVersion: 2,
             noteIds: [noteId],
             consumeNotesNotes: ['bm90ZQ=='],
-            chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
             saltHex: MOCK_SALT_HEX,
             salt: MOCK_SALT_HEX,
             description: '',
@@ -6410,36 +9592,16 @@ describe('Multisig', () => {
       });
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
+      // The pre-switch GUARDIAN serves the proposal (read first, for the
+      // pinned-base check), then the new endpoint's commitment, then the
+      // post-switch push back.
+      mockFetch.mockResolvedValueOnce(servedProposal());
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({ commitment: newGuardianPubkey }),
       });
-      // Pre-switch canonicalization push: getDeltaProposal then pushDelta.
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          account_id: multisig.accountId,
-          nonce: 1,
-          prev_commitment: '0x' + 'b'.repeat(64),
-          delta_payload: {
-            tx_summary: { data: 'AQID' },
-            signatures: [],
-            metadata: {
-              proposal_type: 'switch_guardian',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
-              salt: MOCK_SALT_HEX,
-              new_guardian_pubkey: newGuardianPubkey,
-              new_guardian_endpoint: 'http://new-guardian.com',
-            },
-          },
-          status: {
-            status: 'pending',
-            timestamp: '2024-01-01T00:00:00Z',
-            proposer_id: '0x' + 'a'.repeat(64),
-            cosigner_sigs: [],
-          },
-        }),
-      });
+      // The approval the served proposal lacks is relayed before the push.
+      mockFetch.mockResolvedValueOnce(servedProposal());
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({
@@ -6450,8 +9612,12 @@ describe('Multisig', () => {
           ack_scheme: 'falcon',
         }),
       });
+      // The pinned-base check reads the store account first; the post-switch
+      // refresh reads it again.
+      mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
       mockWebClient.accounts.get.mockResolvedValueOnce({
         serialize: () => new Uint8Array([1, 2, 3]),
+        to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
       });
       // The switch transaction submit — the import must precede it, because
       // summary-binding re-verification only reproduces before the account
@@ -6533,7 +9699,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey,
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -6550,14 +9716,18 @@ describe('Multisig', () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
       try {
+        // The pre-switch GUARDIAN is unreachable: the pinned-base read and
+        // the push back both fail and are swallowed.
+        mockFetch.mockRejectedValueOnce(new Error('pre-switch GUARDIAN unreachable'));
         mockFetch.mockResolvedValueOnce({
           ok: true,
           json: async () => ({ commitment: newGuardianPubkey }),
         });
-        // getDeltaProposal against the old GUARDIAN fails — must be swallowed.
         mockFetch.mockRejectedValueOnce(new Error('pre-switch GUARDIAN unreachable'));
+        mockWebClient.accounts.get.mockResolvedValueOnce(mockedAccount(LOCAL_ACCOUNT_COMMITMENT));
         mockWebClient.accounts.get.mockResolvedValueOnce({
           serialize: () => new Uint8Array([1, 2, 3]),
+          to_commitment: () => ({ toHex: () => LOCAL_ACCOUNT_COMMITMENT }),
         });
         mockFetch.mockResolvedValueOnce({
           ok: true,
@@ -6602,7 +9772,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey: '0x' + '1'.repeat(64),
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -6610,6 +9780,7 @@ describe('Multisig', () => {
         },
       });
 
+      mockFetch.mockResolvedValueOnce(servedProposal());
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({ commitment: '0x' + '2'.repeat(64) }),
@@ -6651,7 +9822,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey: '0x' + '1'.repeat(64),
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -6683,6 +9854,7 @@ describe('Multisig', () => {
       };
 
       const multisig = createTestMultisig(config);
+      storeHoldsConfig(config);
       const proposalId = '0x' + 'c'.repeat(64);
 
       (multisig as any).proposals.set(proposalId, {
@@ -6705,7 +9877,7 @@ describe('Multisig', () => {
         ],
         metadata: {
           proposalType: 'switch_guardian',
-          chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+          boundBlockNum: MOCK_BOUND_BLOCK_NUM,
           saltHex: MOCK_SALT_HEX,
           newGuardianPubkey: '0x' + '1'.repeat(64),
           newGuardianEndpoint: 'http://new-guardian.com',
@@ -6785,6 +9957,55 @@ describe('Multisig', () => {
   });
 
   describe('submitTransaction', () => {
+    it('checks the served signatures against the signer config in the store', async () => {
+      const added = '0x' + 'b'.repeat(64);
+      const multisig = createTestMultisig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      storeHoldsConfig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64), added],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          account_id: '0x' + 'a'.repeat(30),
+          nonce: 1,
+          prev_commitment: '0x' + 'b'.repeat(64),
+          delta_payload: {
+            tx_summary: { data: 'AQID' },
+            signatures: [],
+            metadata: {
+              proposal_type: 'b2agg',
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
+              salt: MOCK_SALT_HEX,
+              description: '',
+            },
+          },
+          status: {
+            status: 'pending',
+            timestamp: '2024-01-01T00:00:00Z',
+            proposer_id: '0x' + 'c'.repeat(64),
+            cosigner_sigs: [
+              {
+                signer_id: added,
+                signature: { scheme: 'falcon', signature: '0x' + 'e'.repeat(128) },
+                timestamp: '2024-01-01T00:00:00Z',
+              },
+            ],
+          },
+        }),
+      });
+
+      await multisig.submitTransaction('0x' + 'c'.repeat(64), {} as never);
+
+      expect(mockWebClient.submitProvenTransaction).toHaveBeenCalledTimes(1);
+    });
+
     it('uses the configured total proof-attempt budget without repeating other stages', async () => {
       const multisig = createTestMultisig(
         {
@@ -6818,7 +10039,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'b2agg',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               description: '',
             },
@@ -6845,10 +10066,50 @@ describe('Multisig', () => {
       expect(mockWebClient.proveTransaction).toHaveBeenCalledTimes(4);
       expect(mockWebClient.submitProvenTransaction).toHaveBeenCalledTimes(1);
       expect(mockWebClient.applyTransaction).toHaveBeenCalledTimes(1);
-      // The integration's request executes at the chain tip, not at the
-      // proposal's anchor.
+      // The integration's request executes at the chain tip, not at the block
+      // the proposal's summary binds.
       expect(prepareTipExecution).toHaveBeenCalledTimes(1);
       expect(mockWebClient.transactions.executeRequest.mock.calls[0]).toHaveLength(2);
+    });
+
+    it('refuses a proposal whose id is not its summary commitment before executing anything', async () => {
+      const multisig = createTestMultisig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      // The served 'AQID' summary commits to 0xcc..., not the requested id.
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          account_id: '0x' + 'a'.repeat(30),
+          nonce: 1,
+          prev_commitment: '0x' + 'b'.repeat(64),
+          delta_payload: {
+            tx_summary: { data: 'AQID' },
+            signatures: [],
+            metadata: {
+              proposal_type: 'b2agg',
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
+              salt: MOCK_SALT_HEX,
+              description: '',
+            },
+          },
+          status: {
+            status: 'pending',
+            timestamp: '2024-01-01T00:00:00Z',
+            proposer_id: '0x' + 'c'.repeat(64),
+            cosigner_sigs: [],
+          },
+        }),
+      });
+
+      await expect(
+        multisig.submitTransaction('0x' + 'd'.repeat(64), {} as never),
+      ).rejects.toThrow(/does not match tx_summary/);
+      expect(prepareTipExecution).not.toHaveBeenCalled();
+      expect(mockWebClient.executeTransaction).not.toHaveBeenCalled();
+      expect(mockWebClient.proveTransaction).not.toHaveBeenCalled();
     });
   });
 
@@ -6868,7 +10129,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: proposalType,
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             description: '',
           },
@@ -6903,7 +10164,7 @@ describe('Multisig', () => {
       };
       builtinDelta.delta_payload.metadata = {
         proposal_type: 'change_threshold',
-        chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+        bound_block_num: MOCK_BOUND_BLOCK_NUM,
         description: '',
         target_threshold: 1,
         signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -6919,6 +10180,92 @@ describe('Multisig', () => {
       ).rejects.toThrow('prepareCustomExecution is only for custom proposals');
     });
 
+    it('judges readiness by the signer config the store holds, not a cached one', async () => {
+      // The cache says one signature suffices; the store, where a threshold
+      // change landed since, requires two.
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      storeHoldsConfig({ ...config, threshold: 2 });
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => customDelta('b2agg', [falconSig('0x' + 'a'.repeat(64))]),
+      });
+
+      await expect(
+        multisig.prepareCustomExecution('0x' + 'c'.repeat(64), requestBytes),
+      ).rejects.toThrow('have 1 of 2 required signatures');
+    });
+
+    it('leaves out an approval made under another scheme than the account stores', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      storeHoldsConfig({ ...config, signers: [falconSpec('0x' + 'a'.repeat(64))], guardianScheme: 'falcon' });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () =>
+          customDelta('b2agg', [
+            {
+              signer_id: '0x' + 'a'.repeat(64),
+              signature: { scheme: 'ecdsa', signature: '0x' + '5'.repeat(130), public_key: '0x' + '3'.repeat(66) },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ]),
+      });
+
+      await expect(
+        multisig.prepareCustomExecution('0x' + 'c'.repeat(64), requestBytes),
+      ).rejects.toThrow('have 0 of 1 required signatures');
+      expect(executionPushes()).toEqual([]);
+      warn.mockRestore();
+    });
+
+    it("reads an acknowledgement GUARDIAN names no scheme for under the account's GUARDIAN scheme", async () => {
+      const { signatureHexToBytes } = await import('./utils/signature.js');
+      vi.mocked(signatureHexToBytes).mockClear();
+      // A Falcon signer on an account whose GUARDIAN is ECDSA.
+      const config = {
+        threshold: 1,
+        signerCommitments: [falconSpec('0x' + 'a'.repeat(64))],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+        signatureScheme: 'ecdsa' as const,
+      };
+      const multisig = createTestMultisig(config);
+      storeHoldsConfig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+        signers: [falconSpec('0x' + 'a'.repeat(64))],
+        guardianScheme: 'ecdsa',
+      });
+      const ready = customDelta('b2agg', [falconSig('0x' + 'a'.repeat(64))]);
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ready });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          ...ready,
+          ack_sig: '0x' + '6'.repeat(130),
+          ack_pubkey: '0x' + '4'.repeat(66),
+        }),
+      });
+
+      await expect(
+        multisig.prepareCustomExecution('0x' + 'c'.repeat(64), requestBytes),
+      ).resolves.toBeDefined();
+
+      expect(vi.mocked(signatureHexToBytes).mock.calls.at(-1)).toEqual(['0x' + '6'.repeat(130), 'ecdsa']);
+    });
+
     it('rejects a proposal that is below its signature threshold', async () => {
       const config = {
         threshold: 2,
@@ -6926,6 +10273,7 @@ describe('Multisig', () => {
         guardianCommitment: '0x' + 'c'.repeat(64),
       };
       const multisig = createTestMultisig(config);
+      storeHoldsConfig(config);
 
       mockFetch.mockResolvedValueOnce({
         ok: true,
@@ -6989,6 +10337,32 @@ describe('Multisig', () => {
         multisig.prepareCustomExecution('0x' + 'c'.repeat(64), requestBytes),
       ).rejects.toThrow('GUARDIAN did not return acknowledgment signature');
     });
+
+    it('refuses a proposal pinned to a state the account has left, before pushing anything', async () => {
+      const config = {
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      };
+      const multisig = createTestMultisig(config);
+      // The store has moved past the state GUARDIAN pinned the proposal to:
+      // the transaction would run again on the newer state.
+      const storeCommitment = '0x' + '8'.repeat(64);
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(storeCommitment, 1));
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => customDelta('b2agg', [falconSig('0x' + 'a'.repeat(64))]),
+      });
+
+      await expect(
+        multisig.prepareCustomExecution('0x' + 'c'.repeat(64), requestBytes),
+      ).rejects.toThrow(
+        `was made for account state ${LOCAL_ACCOUNT_COMMITMENT}, but this client's account is at ${storeCommitment}`,
+      );
+      expect(executionPushes()).toEqual([]);
+      expect(executeForSummaryAtTip).not.toHaveBeenCalled();
+    });
   });
 
   describe('proposal metadata preservation', () => {
@@ -7011,7 +10385,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 2,
             signer_commitments: ['0x1', '0x2'],
@@ -7035,7 +10409,7 @@ describe('Multisig', () => {
 
       const proposal = await multisig.createProposal(1, 'AQID', {
         proposalType: 'add_signer',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         targetThreshold: 2,
         targetSignerCommitments: ['0x1', '0x2'],
@@ -7078,7 +10452,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'p2id',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               recipient_id: '0xrecipient',
               faucet_id: '0xfaucet',
@@ -7125,7 +10499,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 2,
             signer_commitments: ['0x1', '0x2'],
@@ -7150,7 +10524,7 @@ describe('Multisig', () => {
 
       const proposal = await multisig.createProposal(1, 'AQID', {
         proposalType: 'consume_notes',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         noteIds: ['0xnote1', '0xnote2'],
         description: '',
@@ -7159,11 +10533,11 @@ describe('Multisig', () => {
       expect(proposal.metadata?.proposalType).toBe('consume_notes');
     });
 
-    /// Issue #409: the proposer authenticates the notes BEFORE the summary
-    /// (and its anchor) is captured, so the signed summary is the one every
-    /// cosigner's authenticated rebuild reproduces.
-    it('authenticates the notes before capturing the consume_notes summary (issue #409)', async () => {
-      const { executeForSummary } = await import('./transaction.js');
+    /// Issue #409: the proposer authenticates the notes BEFORE the summary is
+    /// derived, so the signed summary is the one every cosigner's
+    /// authenticated rebuild reproduces.
+    it('authenticates the notes before deriving the consume_notes summary (issue #409)', async () => {
+      const { executeForSummaryAtTip } = await import('./transaction.js');
       const config = {
         threshold: 1,
         signerCommitments: ['0x' + 'a'.repeat(64)],
@@ -7181,14 +10555,11 @@ describe('Multisig', () => {
       mockEnsureNotesAuthenticated.mockImplementationOnce(async () => {
         order.push('authenticate');
       });
-      vi.mocked(executeForSummary).mockImplementationOnce(async () => {
+      vi.mocked(executeForSummaryAtTip).mockImplementationOnce(async () => {
         order.push('summary');
         return {
-          summary: {
-            toCommitment: () => ({ toHex: () => '0x' + 'c'.repeat(64) }),
-            serialize: () => new Uint8Array([1, 2, 3]),
-          },
-          anchor: createMockChainAnchor(),
+          toCommitment: () => ({ toHex: () => '0x' + 'c'.repeat(64) }),
+          serialize: () => new Uint8Array([1, 2, 3]),
         } as never;
       });
       mockFetch.mockResolvedValueOnce({
@@ -7206,7 +10577,7 @@ describe('Multisig', () => {
                 consume_notes_metadata_version: 2,
                 note_ids: [noteId],
                 consume_notes_notes: ['CQ=='],
-                chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+                bound_block_num: MOCK_BOUND_BLOCK_NUM,
                 salt: MOCK_SALT_HEX,
                 description: '',
               },
@@ -7233,6 +10604,78 @@ describe('Multisig', () => {
       expect(authenticatedNotes).toEqual([note]);
       expect(mockWebClient.notes.get).toHaveBeenCalledWith(noteId);
       expect(order).toEqual(['authenticate', 'summary']);
+      expect(pushesTo('/delta/proposal').at(-1).delta_payload.metadata.bound_block_num).toBe(MOCK_BOUND_BLOCK_NUM);
+      expect(pushesTo('/delta/proposal').at(-1).delta_payload.base_commitment).toMatch(
+        /^0x[0-9a-f]{64}$/,
+      );
+    });
+
+    it('judges a consume_notes proposal by the signer config after note authentication', async () => {
+      // Authenticating the notes can sync the chain, which undoes a dropped
+      // change that had lowered the threshold: 1 before, 2 after.
+      const multisig = createTestMultisig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      const noteId = '0x' + '88'.repeat(32);
+      const note = { id: () => ({ toString: () => noteId }), serialize: () => new Uint8Array([9]) };
+      mockWebClient.notes.get.mockResolvedValue({ toNote: () => note });
+      mockNoteDeserialize.mockReturnValue(note);
+      mockWebClient.accounts.get.mockResolvedValue(mockedAccount(LOCAL_ACCOUNT_COMMITMENT, 1));
+      let undone = false;
+      mockDetectConfig.mockImplementation(() => ({
+        threshold: undone ? 2 : 1,
+        numSigners: 2,
+        signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+        vaultBalances: [],
+        procedureThresholds: new Map(),
+      }));
+      mockEnsureNotesAuthenticated.mockImplementationOnce(async () => {
+        undone = true;
+      });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          delta: {
+            account_id: '0x' + 'a'.repeat(30),
+            nonce: 1,
+            prev_commitment: '0x' + 'b'.repeat(64),
+            delta_payload: {
+              tx_summary: { data: 'AQID' },
+              signatures: [],
+              metadata: {
+                proposal_type: 'consume_notes',
+                consume_notes_metadata_version: 2,
+                note_ids: [noteId],
+                consume_notes_notes: ['CQ=='],
+                bound_block_num: MOCK_BOUND_BLOCK_NUM,
+                salt: MOCK_SALT_HEX,
+                description: '',
+              },
+            },
+            status: {
+              status: 'pending',
+              timestamp: '2024-01-01T00:00:00Z',
+              proposer_id: '0x' + 'c'.repeat(64),
+              cosigner_sigs: [
+                {
+                  signer_id: '0x' + 'a'.repeat(64),
+                  signature: { scheme: 'falcon', signature: '0x' + 'e'.repeat(128) },
+                  timestamp: '2024-01-01T00:00:00Z',
+                },
+              ],
+            },
+          },
+          commitment: '0x' + 'c'.repeat(64),
+        }),
+      });
+
+      const proposal = await multisig.createConsumeNotesProposal([noteId], { nonce: 1 });
+
+      expect(pushesTo('/delta/proposal').at(-1).delta_payload.metadata.required_signatures).toBe(2);
+      expect(proposal.status).toBe('pending');
     });
 
     it('should create p2id proposal', async () => {
@@ -7253,7 +10696,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposal_type: 'add_signer',
-            chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+            bound_block_num: MOCK_BOUND_BLOCK_NUM,
             salt: MOCK_SALT_HEX,
             target_threshold: 1,
             signer_commitments: ['0x' + 'a'.repeat(64)],
@@ -7278,7 +10721,7 @@ describe('Multisig', () => {
 
       const proposal = await multisig.createProposal(1, 'AQID', {
         proposalType: 'p2id',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         recipientId: '0xrecipient',
         faucetId: '0xfaucet',
@@ -7307,7 +10750,7 @@ describe('Multisig', () => {
           signatures: [],
           metadata: {
             proposalType: 'add_signer',
-            chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+            boundBlockNum: MOCK_BOUND_BLOCK_NUM,
             saltHex: MOCK_SALT_HEX,
             targetThreshold: 2,
             targetSignerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
@@ -7332,7 +10775,7 @@ describe('Multisig', () => {
 
       const proposal = await multisig.createProposal(1, 'AQID', {
         proposalType: 'switch_guardian',
-        chainAnchor: MOCK_CHAIN_ANCHOR_B64,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
         saltHex: MOCK_SALT_HEX,
         newGuardianPubkey: '0xnewpubkey',
         newGuardianEndpoint: 'http://new-guardian.com',
@@ -7364,7 +10807,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 2,
               signer_commitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
@@ -7402,7 +10845,7 @@ describe('Multisig', () => {
             ...mockProposalsPending[0].delta_payload,
             metadata: {
               proposal_type: 'add_signer',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               salt: MOCK_SALT_HEX,
               target_threshold: 2,
               signer_commitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
@@ -7508,7 +10951,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'change_threshold',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               target_threshold: 3,
               signer_commitments: ['0xa', '0xb', '0xc'],
               salt: MOCK_SALT_HEX,
@@ -7559,7 +11002,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'p2id',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               recipient_id: '0xrecipient',
               faucet_id: '0xfaucet',
               amount: '12345',
@@ -7616,7 +11059,7 @@ describe('Multisig', () => {
             signatures: [],
             metadata: {
               proposal_type: 'switch_guardian',
-              chain_anchor: MOCK_CHAIN_ANCHOR_B64,
+              bound_block_num: MOCK_BOUND_BLOCK_NUM,
               new_guardian_pubkey: '0xnewpubkey',
               new_guardian_endpoint: 'http://new-guardian.com',
               salt: MOCK_SALT_HEX,
@@ -7644,6 +11087,544 @@ describe('Multisig', () => {
         expect(proposals[0].metadata.newGuardianPubkey).toBe('0xnewpubkey');
         expect(proposals[0].metadata.newGuardianEndpoint).toBe('http://new-guardian.com');
       }
+    });
+  });
+
+  describe('requestGuardianExecution local-execution rule', () => {
+    const proposalId = '0x' + 'e'.repeat(64);
+    const accepted = {
+      accountId: '0xacc',
+      proposalId,
+      state: 'pending',
+      error: null,
+      deltaNonce: null,
+      newlyAccepted: true,
+      proposalExists: true,
+      ignoredSignatures: 0,
+      updatedAt: '2026-10-07T00:00:00Z',
+    } satisfies ProposalExecution;
+
+    function holding(
+      metadata: Proposal['metadata'] | null,
+      verification: Proposal['verification'] = { status: 'verified' },
+    ) {
+      const multisig = createTestMultisig({
+        threshold: 1,
+        signerCommitments: ['0x' + 'a'.repeat(64)],
+        guardianCommitment: '0x' + 'c'.repeat(64),
+      });
+      if (metadata !== null) {
+        (multisig as any).proposals.set(proposalId, {
+          id: proposalId,
+          accountId: multisig.accountId,
+          nonce: 1,
+          status: 'ready',
+          txSummary: '',
+          signatures: [],
+          metadata,
+          verification,
+        } satisfies Proposal);
+      }
+      const execute = vi.spyOn(guardian, 'executeDeltaProposal').mockResolvedValue(accepted);
+      return { multisig, execute };
+    }
+
+    const publicP2id: Proposal['metadata'] = {
+      proposalType: 'p2id',
+      description: '',
+      recipientId: '0xr',
+      faucetId: '0xf',
+      amount: '1',
+      noteType: 'public',
+    };
+
+    it('relays the approvals it holds before asking GUARDIAN to execute', async () => {
+      // An imported, offline-signed proposal: its approvals exist only in this client, and
+      // GUARDIAN executes only a stored proposal carrying a threshold of them.
+      const { multisig, execute } = holding(publicP2id);
+      const signer = '0x' + 'a'.repeat(64);
+      const approval = {
+        signerId: signer,
+        signature: { scheme: 'falcon' as const, signature: '0x' + 'f'.repeat(128) },
+        timestamp: '2024-01-01T00:00:00Z',
+      };
+      (multisig as any).proposals.get(proposalId).signatures = [approval];
+      const pending = (cosignerSigs: (typeof approval)[]): any => ({
+        status: { status: 'pending', timestamp: '2024-01-01T00:00:00Z', proposerId: signer, cosignerSigs },
+      });
+      vi.spyOn(guardian, 'getDeltaProposal').mockResolvedValueOnce(pending([]));
+      const sign = vi.spyOn(guardian, 'signDeltaProposal').mockResolvedValueOnce(pending([approval]));
+
+      await expect(multisig.requestGuardianExecution(proposalId)).resolves.toBe(accepted);
+      expect(sign).toHaveBeenCalledTimes(1);
+      expect(sign.mock.invocationCallOrder[0]).toBeLessThan(execute.mock.invocationCallOrder[0]);
+    });
+
+    it('relays only approvals under the scheme the account stores for their signer', async () => {
+      // The account stores this signer under Falcon: an ECDSA approval from it counts toward
+      // no threshold, so it is not relayed, as executeProposal does not relay it.
+      const { multisig, execute } = holding(publicP2id);
+      (multisig as any).proposals.get(proposalId).signatures = [
+        {
+          signerId: '0x' + 'a'.repeat(64),
+          signature: {
+            scheme: 'ecdsa' as const,
+            signature: '0x' + 'f'.repeat(130),
+            publicKey: '0x' + '2'.repeat(66),
+          },
+          timestamp: '2024-01-01T00:00:00Z',
+        },
+      ];
+      const stored = vi.spyOn(guardian, 'getDeltaProposal');
+      const sign = vi.spyOn(guardian, 'signDeltaProposal');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      await expect(multisig.requestGuardianExecution(proposalId)).resolves.toBe(accepted);
+      expect(stored).not.toHaveBeenCalled();
+      expect(sign).not.toHaveBeenCalled();
+      expect(execute).toHaveBeenCalledTimes(1);
+      warn.mockRestore();
+    });
+
+    it('maps a refusal while relaying the approvals to GuardianExecutionRefusedError', async () => {
+      const { multisig, execute } = holding(publicP2id);
+      (multisig as any).proposals.get(proposalId).signatures = [
+        {
+          signerId: '0x' + 'a'.repeat(64),
+          signature: { scheme: 'falcon' as const, signature: '0x' + 'f'.repeat(128) },
+          timestamp: '2024-01-01T00:00:00Z',
+        },
+      ];
+      vi.spyOn(guardian, 'getDeltaProposal').mockRejectedValueOnce(
+        new GuardianHttpError(
+          404,
+          'Not Found',
+          JSON.stringify({
+            code: 'GUARDIAN_PROPOSAL_NOT_FOUND',
+            message: 'proposal not found',
+            meta: { retryable: false },
+          }),
+        ),
+      );
+
+      const error = await multisig.requestGuardianExecution(proposalId).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(GuardianExecutionRefusedError);
+      expect((error as GuardianExecutionRefusedError).code).toBe('GUARDIAN_PROPOSAL_NOT_FOUND');
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('refuses a held proposal whose metadata failed verification, without calling GUARDIAN', async () => {
+      const { multisig, execute } = holding(
+        publicP2id,
+        { status: 'failed', retryable: false, message: 'metadata does not rebuild the summary' },
+      );
+      const error = await multisig.requestGuardianExecution(proposalId).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ProposalNotHeldLocallyError);
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('verifies an unchecked proposal before sending it, and refuses it when that fails', async () => {
+      const { multisig, execute } = holding(publicP2id, { status: 'unchecked' });
+      const sync = vi.spyOn(multisig as any, 'syncChain').mockResolvedValue(undefined);
+      const check = vi
+        .spyOn(multisig as any, 'checkProposalMetadataBinding')
+        .mockRejectedValueOnce(new Error('metadata does not rebuild the summary'))
+        .mockResolvedValueOnce(proposalId);
+
+      const error = await multisig.requestGuardianExecution(proposalId).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ProposalNotHeldLocallyError);
+      expect(execute).not.toHaveBeenCalled();
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(sync.mock.invocationCallOrder[0]).toBeLessThan(check.mock.invocationCallOrder[0]);
+
+      (multisig as any).proposals.get(proposalId).verification = { status: 'unchecked' };
+      await expect(multisig.requestGuardianExecution(proposalId)).resolves.toBe(accepted);
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(execute).toHaveBeenCalledTimes(1);
+    });
+
+    const privateP2id: Proposal['metadata'] = {
+      proposalType: 'p2id',
+      description: '',
+      recipientId: '0xr',
+      faucetId: '0xf',
+      amount: '1',
+      noteType: 'private',
+    };
+
+    it('refuses a switch_guardian proposal without calling GUARDIAN', async () => {
+      const { multisig, execute } = holding({
+        proposalType: 'switch_guardian',
+        description: '',
+        newGuardianPubkey: '0xpk',
+      });
+      const error = await multisig.requestGuardianExecution(proposalId).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(LocalExecutionRequiredError);
+      expect((error as LocalExecutionRequiredError).reason).toBe('switch_guardian');
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('sends a private-note p2id', async () => {
+      const { multisig, execute } = holding(privateP2id);
+      await expect(multisig.requestGuardianExecution(proposalId)).resolves.toBe(accepted);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledWith(multisig.accountId, proposalId);
+    });
+
+    it('maps a GUARDIAN local-execution refusal to LocalExecutionRequiredError', async () => {
+      const { multisig, execute } = holding({ ...privateP2id, noteType: 'public' });
+      for (const reason of ['switch_guardian'] as const) {
+        execute.mockRejectedValueOnce(
+          new GuardianHttpError(
+            409,
+            'Conflict',
+            JSON.stringify({
+              code: 'GUARDIAN_PROPOSAL_EXECUTES_LOCALLY',
+              message: 'execute it from your wallet',
+              meta: { retryable: false, proposal_type: 'p2id', reason },
+            }),
+          ),
+        );
+        const error = await multisig.requestGuardianExecution(proposalId).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(LocalExecutionRequiredError);
+        expect((error as LocalExecutionRequiredError).proposalId).toBe(proposalId);
+        expect((error as LocalExecutionRequiredError).reason).toBe(reason);
+      }
+    });
+
+    it('keeps a local-execution refusal without a known reason a refusal', async () => {
+      const { multisig, execute } = holding({ ...privateP2id, noteType: 'public' });
+      execute.mockRejectedValueOnce(
+        new GuardianHttpError(
+          409,
+          'Conflict',
+          JSON.stringify({
+            code: 'GUARDIAN_PROPOSAL_EXECUTES_LOCALLY',
+            message: 'execute it from your wallet',
+            meta: { retryable: false, reason: 'private_note' },
+          }),
+        ),
+      );
+      const error = await multisig.requestGuardianExecution(proposalId).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(GuardianExecutionRefusedError);
+      expect((error as GuardianExecutionRefusedError).code).toBe('GUARDIAN_PROPOSAL_EXECUTES_LOCALLY');
+    });
+
+    it('sends a public-note p2id and other proposal types', async () => {
+      const { multisig, execute } = holding({ ...privateP2id, noteType: 'public' });
+      await expect(multisig.requestGuardianExecution(proposalId)).resolves.toBe(accepted);
+      expect(execute).toHaveBeenLastCalledWith(multisig.accountId, proposalId);
+      (multisig as any).proposals.set(proposalId, {
+        ...(multisig as any).proposals.get(proposalId),
+        metadata: {
+          proposalType: 'change_threshold',
+          description: '',
+          targetThreshold: 1,
+          targetSignerCommitments: ['0x' + 'a'.repeat(64)],
+        },
+      });
+      await expect(multisig.requestGuardianExecution(proposalId)).resolves.toBe(accepted);
+      expect(execute).toHaveBeenCalledTimes(2);
+    });
+
+    it('fails closed on a proposal it does not hold, without calling GUARDIAN', async () => {
+      const { multisig, execute } = holding(null);
+      const error = await multisig.requestGuardianExecution(proposalId).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ProposalNotHeldLocallyError);
+      expect(execute).not.toHaveBeenCalled();
+    });
+  });
+
+  /** Issue #538: every proposal records the block its summary binds. */
+  describe('proposal creators write bound_block_num', () => {
+    const config = {
+      threshold: 1,
+      signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
+      guardianCommitment: '0x' + 'c'.repeat(64),
+    };
+
+    function echoProposalPushes(): void {
+      mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (!String(url).endsWith('/delta/proposal')) {
+          throw new Error(`unexpected GUARDIAN call ${url}`);
+        }
+        const body = JSON.parse(String(init?.body));
+        return {
+          ok: true,
+          json: async () => ({
+            delta: {
+              account_id: body.account_id,
+              nonce: body.nonce,
+              prev_commitment: LOCAL_ACCOUNT_COMMITMENT,
+              delta_payload: body.delta_payload,
+              status: {
+                status: 'pending',
+                timestamp: '2024-01-01T00:00:00Z',
+                proposer_id: '0x' + 'c'.repeat(64),
+                cosigner_sigs: [],
+              },
+            },
+            commitment: '0x' + 'c'.repeat(64),
+          }),
+        };
+      });
+    }
+
+    const creators: Array<[string, (multisig: Multisig) => Promise<unknown>]> = [
+      ['add_signer', (m) => m.createAddSignerProposal('0x' + 'e'.repeat(64), { nonce: 1 })],
+      ['remove_signer', (m) => m.createRemoveSignerProposal('0x' + 'b'.repeat(64), { nonce: 1 })],
+      ['change_threshold', (m) => m.createChangeThresholdProposal(2, { nonce: 1 })],
+      ['update_procedure_threshold', (m) => m.createUpdateProcedureThresholdProposal('send_asset', 2, { nonce: 1 })],
+      ['p2id', (m) => m.createP2idProposal('0xrecipient', '0xfaucet', 100n, { nonce: 1 })],
+      ['custom', (m) => m.createCustomProposal(new Uint8Array([1]), 'b2agg', { nonce: 1 })],
+    ];
+
+    it.each(creators)('%s names the account it was built on as its base (#517)', async (_type, create) => {
+      echoProposalPushes();
+      const multisig = createTestMultisig(config);
+      const builtOn = (await multisig.getStoreAccount()).to_commitment().toHex();
+      await create(multisig);
+
+      const [pushed] = pushesTo('/delta/proposal');
+      expect(pushed.delta_payload.base_commitment).toBe(builtOn.toLowerCase());
+    });
+
+    it.each(creators)('%s writes bound_block_num and no chain_anchor', async (_type, create) => {
+      echoProposalPushes();
+      await create(createTestMultisig(config));
+
+      const [pushed] = pushesTo('/delta/proposal');
+      expect(pushed.delta_payload.metadata.bound_block_num).toBe(MOCK_BOUND_BLOCK_NUM);
+      expect(pushed.delta_payload.metadata).not.toHaveProperty('chain_anchor');
+    });
+
+    it('records the block the derived summary binds, not the one the request names', async () => {
+      echoProposalPushes();
+      const derived = {
+        toCommitment: () => ({ toHex: () => '0x' + 'c'.repeat(64) }),
+        serialize: () => new Uint8Array([1, 2, 3]),
+      };
+      vi.mocked(executeForSummaryAtTip).mockResolvedValueOnce(derived as never);
+      vi.mocked(requestBoundBlockNum).mockReturnValue(5000);
+      vi.mocked(summaryBoundBlockNum).mockReturnValue(5001);
+      vi.mocked(summaryApprovalExpirationBlockNum).mockReturnValue(undefined);
+
+      await createTestMultisig(config).createAddSignerProposal('0x' + 'e'.repeat(64), { nonce: 1 });
+
+      const [pushed] = pushesTo('/delta/proposal');
+      expect(pushed.delta_payload.metadata.bound_block_num).toBe(5001);
+      expect(summaryBoundBlockNum).toHaveBeenCalledWith(derived);
+    });
+  });
+
+  /** Issue #538: which block a rebuild binds, and when a proposal names none. */
+  describe('the block a proposal binds', () => {
+    const LEGACY_ANCHOR_B64 = MOCK_CHAIN_ANCHOR_B64;
+    const config = {
+      threshold: 1,
+      signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
+      guardianCommitment: '0x' + 'c'.repeat(64),
+    };
+    const addSigner = {
+      proposal_type: 'add_signer',
+      target_threshold: 1,
+      signer_commitments: ['0x' + 'a'.repeat(64)],
+    };
+
+    function servePending(metadata: Record<string, unknown>): void {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          proposals: [
+            {
+              account_id: '0x' + 'a'.repeat(30),
+              nonce: 1,
+              prev_commitment: '0x' + 'b'.repeat(64),
+              delta_payload: {
+                tx_summary: { data: 'AQID' },
+                signatures: [],
+                metadata: { salt: MOCK_SALT_HEX, description: '', ...metadata },
+              },
+              status: {
+                status: 'pending',
+                timestamp: '2024-01-01T00:00:00Z',
+                proposer_id: '0x' + 'c'.repeat(64),
+                cosigner_sigs: [],
+              },
+            },
+          ],
+        }),
+      });
+    }
+
+    it("rebuilds at the summary's block a proposal a 0.18.0 client made, which carries only a chain anchor", async () => {
+      servePending({ ...addSigner, chain_anchor: LEGACY_ANCHOR_B64 });
+      vi.mocked(buildUpdateSignersTransactionRequest).mockClear();
+
+      const [listed] = await createTestMultisig(config).syncProposals();
+
+      expect(listed.verification).toEqual({ status: 'verified' });
+      expect(vi.mocked(buildUpdateSignersTransactionRequest).mock.calls[0][3]).toMatchObject({
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+      });
+    });
+
+    it('accepts block 0 as a bound block', async () => {
+      vi.mocked(summaryBoundBlockNum).mockReturnValue(0);
+      servePending({ ...addSigner, bound_block_num: 0 });
+      vi.mocked(buildUpdateSignersTransactionRequest).mockClear();
+
+      const [listed] = await createTestMultisig(config).syncProposals();
+
+      expect(listed.verification).toEqual({ status: 'verified' });
+      expect(vi.mocked(buildUpdateSignersTransactionRequest).mock.calls[0][3]).toMatchObject({ boundBlockNum: 0 });
+    });
+
+    it.each(['42', -1, 1.5, 4294967296])('refuses a malformed boundBlockNum %s', async (value) => {
+      servePending({ ...addSigner, bound_block_num: value });
+
+      const [listed] = await createTestMultisig(config).syncProposals();
+
+      expect(listed.verification).toMatchObject({
+        status: 'failed',
+        retryable: false,
+        message: expect.stringContaining(`malformed boundBlockNum '${String(value)}'`),
+      });
+    });
+
+    const switchGuardian = {
+      proposal_type: 'switch_guardian',
+      new_guardian_pubkey: '0x' + 'e'.repeat(64),
+      new_guardian_endpoint: 'https://new.guardian.test',
+    };
+    const PROPOSAL_ID = '0x' + 'c'.repeat(64);
+    const mismatchMessage = () =>
+      new BoundBlockMismatchError({
+        proposalId: PROPOSAL_ID,
+        declaredBoundBlockNum: MOCK_BOUND_BLOCK_NUM + 1,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+      }).message;
+
+    it('verifies a switch_guardian proposal that names no bound block from its summary', async () => {
+      servePending(switchGuardian);
+
+      const [listed] = await createTestMultisig(config).syncProposals();
+
+      expect(listed.verification).toEqual({ status: 'verified' });
+      expect(summaryBoundBlockNum).toHaveBeenCalled();
+    });
+
+    it("lists a switch_guardian proposal whose bound block is not its summary's as failed", async () => {
+      servePending({ ...switchGuardian, bound_block_num: MOCK_BOUND_BLOCK_NUM + 1 });
+
+      const [listed] = await createTestMultisig(config).syncProposals();
+
+      expect(listed.verification.status).toBe('failed');
+      expect(listed.verification).toEqual({
+        status: 'failed',
+        retryable: false,
+        message: mismatchMessage(),
+      });
+    });
+
+    it("refuses to sign a switch_guardian proposal whose bound block is not its summary's", async () => {
+      servePending({ ...switchGuardian, bound_block_num: MOCK_BOUND_BLOCK_NUM + 1 });
+
+      const outcome = await createTestMultisig(config)
+        .signProposal(PROPOSAL_ID)
+        .catch((error: unknown) => error);
+
+      expect(mockSigner.signCommitment).not.toHaveBeenCalled();
+      expect(pushesTo('/delta/proposal')).toEqual([]);
+      expect(outcome).toBeInstanceOf(BoundBlockMismatchError);
+      expect(outcome).toMatchObject({
+        code: 'bound_block_mismatch',
+        proposalId: PROPOSAL_ID,
+        declaredBoundBlockNum: MOCK_BOUND_BLOCK_NUM + 1,
+        boundBlockNum: MOCK_BOUND_BLOCK_NUM,
+      });
+    });
+
+    it("lists a custom proposal whose bound block is not its summary's as failed", async () => {
+      servePending({ proposal_type: 'b2agg', bound_block_num: MOCK_BOUND_BLOCK_NUM + 1 });
+
+      const [listed] = await createTestMultisig(config).syncProposals();
+
+      expect(listed.metadata.proposalType).toBe('custom');
+      expect(listed.verification.status).toBe('failed');
+      expect(listed.verification).toEqual({
+        status: 'failed',
+        retryable: false,
+        message: mismatchMessage(),
+      });
+    });
+
+    it("refuses to import a custom proposal whose bound block is not its summary's", async () => {
+      const multisig = createTestMultisig(config);
+
+      await expect(
+        multisig.importProposal(
+          JSON.stringify({
+            accountId: multisig.accountId,
+            nonce: 1,
+            commitment: PROPOSAL_ID,
+            txSummaryBase64: 'AQID',
+            signatures: [],
+            metadata: {
+              proposalType: 'custom',
+              rawProposalType: 'b2agg',
+              boundBlockNum: MOCK_BOUND_BLOCK_NUM + 1,
+              description: '',
+            },
+          }),
+        ),
+      ).rejects.toBeInstanceOf(BoundBlockMismatchError);
+    });
+
+    it("refuses custom execution advice for a proposal whose bound block is not its summary's", async () => {
+      const multisig = createTestMultisig(config);
+      const ready = {
+        account_id: '0x' + 'a'.repeat(30),
+        nonce: 1,
+        prev_commitment: LOCAL_ACCOUNT_COMMITMENT,
+        delta_payload: {
+          tx_summary: { data: 'AQID' },
+          signatures: [],
+          metadata: {
+            proposal_type: 'b2agg',
+            bound_block_num: MOCK_BOUND_BLOCK_NUM + 1,
+            salt: MOCK_SALT_HEX,
+            description: '',
+          },
+        },
+        status: {
+          status: 'pending',
+          timestamp: '2024-01-01T00:00:00Z',
+          proposer_id: '0x' + 'c'.repeat(64),
+          cosigner_sigs: [
+            {
+              signer_id: '0x' + 'a'.repeat(64),
+              signature: { scheme: 'falcon', signature: '0x' + 'e'.repeat(128) },
+              timestamp: '2024-01-01T00:00:00Z',
+            },
+          ],
+        },
+      };
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ready });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          account_id: ready.account_id,
+          nonce: 1,
+          ack_sig: '0x' + 'f'.repeat(128),
+          ack_scheme: 'falcon',
+        }),
+      });
+
+      await expect(
+        multisig.prepareCustomExecution(PROPOSAL_ID, new Uint8Array([9, 8, 7])),
+      ).rejects.toBeInstanceOf(BoundBlockMismatchError);
+      expect(executionPushes()).toEqual([]);
     });
   });
 });

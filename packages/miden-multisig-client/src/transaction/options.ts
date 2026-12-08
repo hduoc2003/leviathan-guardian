@@ -8,8 +8,8 @@ export interface SignatureOptions {
   /**
    * The block the transaction summary binds. Omitted, the store's sync height,
    * which is right for the party creating a proposal. A cosigner or executor
-   * rebuilding a proposal pins it to the proposal's anchor block, or the rebuilt
-   * summary can never match the signed one.
+   * rebuilding a proposal pins it to the block the proposal's summary binds, or
+   * the rebuilt summary can never match the signed one.
    */
   boundBlockNum?: number;
   /**
@@ -20,6 +20,12 @@ export interface SignatureOptions {
    * approval never expires, which is the upstream default.
    */
   approvalExpirationDelta?: number;
+  /**
+   * Blocks after the block the transaction executes against by which it must be included. The
+   * summary binds it, so a rebuild must pass the value the summary carries. Omitted, the request
+   * sets none.
+   */
+  transactionExpirationDelta?: number;
 }
 
 /**

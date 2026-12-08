@@ -1,12 +1,20 @@
 import {
+  SESSION_REQUEST_AUTH_FORMAT,
+  SessionOperation,
+  isSessionWrite,
+} from './session-request.js';
+import {
   type GuardianErrorCode,
   normalizeGuardianErrorCode,
 } from './error-codes.js';
 import type {
   AbandonCandidateResponse,
   AbandonStatus,
+  CheckProposalResult,
   ConfigureRequest,
   ConfigureResponse,
+  CreateSessionRequest,
+  CreateSessionResponse,
   DeltaObject,
   DeltaProposalRequest,
   DeltaProposalResponse,
@@ -14,39 +22,60 @@ import type {
   HistoryOptions,
   HistoryPage,
   LookupResponse,
+  Policy,
   PubkeyResponse,
   PushDeltaResponse,
+  SessionEndReason,
+  SessionRequestSigner,
   SignProposalRequest,
   SignatureScheme,
   Signer,
   StateObject,
+  StateTail,
   StatusResponse,
   CanonicalNonce,
 } from './types.js';
 import { RequestAuthPayload } from './auth-request.js';
+import { fromServerExecution, fromServerExecutionCapability } from './execution.js';
+import type {
+  ProposalExecution,
+  ServerCurrentExecution,
+  ServerProposalExecution,
+} from './execution.js';
 import type {
   ServerAbandonCandidateRequest,
   ServerAbandonCandidateResponse,
   ServerCanonicalNonceResponse,
+  ServerCheckProposalResponse,
   ServerDeltaObject,
   ServerDeltaProposalResponse,
   ServerHistoryPage,
   ServerLookupResponse,
+  ServerPoliciesResponse,
   ServerProposalsResponse,
   ServerPubkeyResponse,
   ServerStateObject,
+  ServerStateTail,
   ServerConfigureResponse,
+  ServerCreateSessionResponse,
   ServerPushDeltaResponse,
+  ServerRevokeAllSessionsRequest,
+  ServerRevokeAllSessionsResponse,
+  ServerRevokeSessionResponse,
   ServerStatusResponse,
 } from './server-types.js';
 import {
   fromServerCanonicalNonce,
   fromServerConfigureResponse,
+  fromServerCreateSessionResponse,
   fromServerDeltaObject,
   fromServerHistoryPage,
   fromServerLookupResponse,
+  fromServerPolicy,
   fromServerStateObject,
+  fromServerStateTail,
   toServerConfigureRequest,
+  toServerCreateSessionRequest,
   toServerDeltaProposalRequest,
   toServerExecutionDelta,
   toServerSignProposalRequest,
@@ -74,6 +103,59 @@ export interface GuardianErrorMeta {
    * `code === 'signature_scheme_not_allowed'`.
    */
   allowedSchemes?: string[];
+  /**
+   * The proposal whose execution holds the account. Present only when
+   * `code === 'execution_conflict'`.
+   */
+  blockingProposalId?: string;
+  /**
+   * The proposal type GUARDIAN refuses to execute because the client that finishes its
+   * follow-up work must execute it. Present only when `code === 'proposal_executes_locally'`.
+   */
+  proposalType?: string;
+  /**
+   * Why GUARDIAN leaves the proposal to local execution. Present only when
+   * `code === 'proposal_executes_locally'`: `switch_guardian` for a guardian switch.
+   */
+  reason?: LocalExecutionReason;
+  /**
+   * The policy module instance that refused. Present for `module_unavailable`, and for
+   * `module_denied` unless the instance reports generic denials.
+   */
+  module?: string;
+  /** Machine-readable denial reason; `policy_denied` for a generic denial. Only for `module_denied`. */
+  reasonCode?: string;
+  /** `global` or `account`: the parameter layer that denied. Only for a full `module_denied`. */
+  layer?: string;
+  /** The denying module's text for the requester, when the instance allows it. */
+  clientMessage?: string;
+}
+
+/**
+ * A refusal by one of the Guardian's policy modules. `module` is the operator-chosen instance
+ * id. A generic denial carries only the reason code `policy_denied`. A denial is final; an
+ * unavailable module is retryable. Mirrors the Rust client's `ModuleRefusal`.
+ */
+export type ModuleRefusal =
+  | {
+      kind: 'denied';
+      module: string | null;
+      reasonCode: string;
+      layer: string | null;
+      clientMessage: string | null;
+    }
+  | { kind: 'unavailable'; module: string | null };
+
+/** Why GUARDIAN refuses to execute a proposal and leaves it to local execution. */
+export type LocalExecutionReason = 'switch_guardian';
+
+function localExecutionReason(value: unknown): LocalExecutionReason | undefined {
+  switch (value) {
+    case 'switch_guardian':
+      return value;
+    default:
+      return undefined;
+  }
 }
 
 interface ParsedGuardianError {
@@ -132,6 +214,16 @@ function parseGuardianErrorBody(body: string): ParsedGuardianError | undefined {
   ) {
     meta.allowedSchemes = rawMeta.allowed_schemes;
   }
+  if (typeof rawMeta.blocking_proposal_id === 'string') {
+    meta.blockingProposalId = rawMeta.blocking_proposal_id;
+  }
+  if (typeof rawMeta.proposal_type === 'string') meta.proposalType = rawMeta.proposal_type;
+  if (typeof rawMeta.module === 'string') meta.module = rawMeta.module;
+  if (typeof rawMeta.reason_code === 'string') meta.reasonCode = rawMeta.reason_code;
+  if (typeof rawMeta.layer === 'string') meta.layer = rawMeta.layer;
+  if (typeof rawMeta.client_message === 'string') meta.clientMessage = rawMeta.client_message;
+  const reason = localExecutionReason(rawMeta.reason);
+  if (reason !== undefined) meta.reason = reason;
   if (typeof rawMeta.paused_reason === 'string' || rawMeta.paused_reason === null) {
     meta.pausedReason = rawMeta.paused_reason as string | null;
   }
@@ -214,6 +306,34 @@ export class GuardianHttpError extends Error {
   retryAfterSecs(): number | undefined {
     return this.headerRetryAfterSecs ?? this.meta?.retryAfterSecs;
   }
+
+  /**
+   * The policy module refusal this error carries, or `null`: `module_denied` with its
+   * `reasonCode`, or `module_unavailable` with its `module`. A refusal missing the field it
+   * requires is not reported as one. Mirrors the Rust client's `ClientError::module_refusal`.
+   */
+  moduleRefusal(): ModuleRefusal | null {
+    const meta = this.meta;
+    if (meta === undefined) {
+      return null;
+    }
+    switch (this.code) {
+      case 'module_denied':
+        return meta.reasonCode === undefined
+          ? null
+          : {
+              kind: 'denied',
+              module: meta.module ?? null,
+              reasonCode: meta.reasonCode,
+              layer: meta.layer ?? null,
+              clientMessage: meta.clientMessage ?? null,
+            };
+      case 'module_unavailable':
+        return { kind: 'unavailable', module: meta.module ?? null };
+      default:
+        return null;
+    }
+  }
 }
 
 // Decimal digits only, mirroring the Rust client's `parse::<u64>()`: no
@@ -227,10 +347,48 @@ function parseRetryAfterSeconds(header: string | null | undefined): number | und
 }
 
 /**
+ * A session is set aside this long before it expires, so a request never
+ * reaches the server already expired; requests then fall back to the wallet.
+ */
+const SESSION_EXPIRY_MARGIN_MS = 30_000;
+
+/** Replay rejections a request is re-signed and resent for. */
+const REPLAY_RETRIES = 2;
+
+/** Codes that end a session-signed request's session for good. */
+const SESSION_END_REASONS: Record<string, SessionEndReason> = {
+  session_expired: 'expired',
+  session_revoked: 'revoked',
+  authentication_failed: 'rejected',
+};
+
+/**
+ * Which key signs a per-account request. Mirrors the server: requests are
+ * wallet-signed unless the route is session-eligible.
+ */
+type AuthMode = SessionOperation | 'wallet';
+
+function authHeaders(
+  publicKey: string,
+  signature: string,
+  timestamp: number,
+  format?: 'eip712' | typeof SESSION_REQUEST_AUTH_FORMAT
+): Record<string, string> {
+  return {
+    'x-pubkey': publicKey,
+    'x-signature': signature,
+    'x-timestamp': timestamp.toString(),
+    ...(format ? { 'x-auth-format': format } : {}),
+  };
+}
+
+/**
  * Minimal HTTP client for GUARDIAN server.
  */
 export class GuardianHttpClient {
   private signer: Signer | null = null;
+  private session: SessionRequestSigner | null = null;
+  private readonly endedSessions = new WeakSet<SessionRequestSigner>();
   private readonly baseUrl: string;
   private lastTimestamp = 0;
 
@@ -254,6 +412,121 @@ export class GuardianHttpClient {
     this.signer = signer;
   }
 
+  /**
+   * Sign session-eligible requests (reads, proposal list/get, proposal
+   * create/sign, `pushDelta`) with a registered delegated signer instead of
+   * the wallet. Every other route, including `configure`,
+   * `abandonCandidate`, account lookup and `revokeAllSessions`, uses the
+   * wallet signer. Pass `null` to stop using the session.
+   */
+  setSession(session: SessionRequestSigner | null): void {
+    this.session = session;
+  }
+
+  /**
+   * The session in use, or `null` when none is set, no wallet signer is set,
+   * the session was granted by another wallet than the current signer, or it
+   * is about to expire. A session reaching its expiry margin is dropped and
+   * told so.
+   */
+  getSession(): SessionRequestSigner | null {
+    const session = this.session;
+    if (!session) {
+      return null;
+    }
+    if (session.expiresAt * 1000 - SESSION_EXPIRY_MARGIN_MS <= Date.now()) {
+      this.endSession(session, 'expired');
+      return null;
+    }
+    if (
+      !this.signer ||
+      this.signer.commitment.toLowerCase() !== session.signerCommitment.toLowerCase()
+    ) {
+      return null;
+    }
+    return session;
+  }
+
+  /**
+   * Stops using `session` if it is still the current one, and tells it why
+   * once. A newer session set meanwhile stays in use.
+   */
+  private endSession(session: SessionRequestSigner, reason: SessionEndReason): void {
+    if (this.session === session) {
+      this.session = null;
+    }
+    if (!this.endedSessions.has(session)) {
+      this.endedSessions.add(session);
+      session.onEnded?.(reason);
+    }
+  }
+
+  /** Register a wallet-signed session grant (`POST /session`). */
+  async createSession(request: CreateSessionRequest): Promise<CreateSessionResponse> {
+    const response = await this.fetch('/session', {
+      method: 'POST',
+      body: JSON.stringify(toServerCreateSessionRequest(request)),
+    });
+    return fromServerCreateSessionResponse((await response.json()) as ServerCreateSessionResponse);
+  }
+
+  /**
+   * Revoke a session on the server (`POST /session/logout`), the current one
+   * by default, and stop using it. Returns whether the server still had it
+   * active; `false` when there is none. On error the session stays in use.
+   */
+  async revokeSession(session: SessionRequestSigner | null = this.session): Promise<boolean> {
+    if (!session) {
+      return false;
+    }
+    const timestamp = this.nextTimestamp();
+    const signature = await session.signLogout(timestamp);
+    const response = await this.fetch('/session/logout', {
+      method: 'POST',
+      headers: authHeaders(session.publicKey, signature, timestamp),
+    });
+    const data = (await response.json()) as ServerRevokeSessionResponse;
+    this.endSession(session, 'logout');
+    return data.revoked;
+  }
+
+  /**
+   * Revoke every session of the wallet signer on the server
+   * (`POST /session/revoke-all`), including sessions started elsewhere, and
+   * stop using the session that was current when the call was made. A
+   * session started while the call is in flight was issued after it and
+   * stays in use. Signed by the wallet. Returns how many sessions the server
+   * revoked.
+   */
+  async revokeAllSessions(): Promise<number> {
+    const signer = this.signer;
+    if (!signer) {
+      throw new Error('No signer configured. Call setSigner() first.');
+    }
+    if (!signer.signSessionRevokeAll) {
+      throw new Error('This signer cannot sign Guardian session revocations');
+    }
+    const revoking = this.session;
+    const timestamp = this.nextTimestamp();
+    const signature = await signer.signSessionRevokeAll(signer.commitment, timestamp);
+    const body: ServerRevokeAllSessionsRequest = { signer_commitment: signer.commitment };
+    const response = await this.fetch('/session/revoke-all', {
+      method: 'POST',
+      headers: authHeaders(signer.publicKey, signature, timestamp, signer.requestAuthFormat),
+      body: JSON.stringify(body),
+    });
+    const data = (await response.json()) as ServerRevokeAllSessionsResponse;
+    if (revoking?.signerCommitment.toLowerCase() === signer.commitment.toLowerCase()) {
+      this.endSession(revoking, 'logout');
+    }
+    return data.revoked;
+  }
+
+  /**
+   * Guardian's ACK commitment for one signature scheme (`GET /pubkey`).
+   * Omitting `scheme` returns the Falcon key even on a server that admits only
+   * ECDSA accounts, so pass the scheme of the account the commitment is for.
+   */
   async getPubkey(scheme?: SignatureScheme): Promise<PubkeyResponse> {
     const query = scheme ? `?scheme=${scheme}` : '';
     const response = await this.fetch(`/pubkey${query}`, { method: 'GET' });
@@ -274,11 +547,25 @@ export class GuardianHttpClient {
       environment: data.environment,
       startedAt: data.started_at,
       uptimeSeconds: data.uptime_seconds,
+      ...(data.execution === undefined || data.execution === null
+        ? {}
+        : { execution: fromServerExecutionCapability(data.execution) }),
+      ...(data.sessions
+        ? {
+            sessions: {
+              maxTtlSeconds: data.sessions.max_ttl_seconds,
+              ...(data.sessions.request_auth_version === undefined
+                ? {}
+                : { requestAuthVersion: data.sessions.request_auth_version }),
+            },
+          }
+        : {}),
     };
   }
 
   async configure(request: ConfigureRequest): Promise<ConfigureResponse> {
     const serverRequest = toServerConfigureRequest(request);
+    // Configuration changes who the account trusts: always the wallet.
     const response = await this.fetchAuthenticated('/configure', {
       method: 'POST',
       body: JSON.stringify(serverRequest),
@@ -292,9 +579,33 @@ export class GuardianHttpClient {
     const params = new URLSearchParams(requestQuery);
     const response = await this.fetchAuthenticated(`/state?${params}`, {
       method: 'GET',
-    }, accountId, requestQuery);
+    }, accountId, requestQuery, SessionOperation.GetState);
     const server = (await response.json()) as ServerStateObject;
     return fromServerStateObject(server);
+  }
+
+  /**
+   * The queue tail (`GET /state/tail`, issue #517): the state a new delta or
+   * proposal must build on, and the queued candidates that lead to it. With
+   * nothing queued it is the canonical state and `queue` is empty. Otherwise
+   * it is not on chain until the queued candidates land, and if one never
+   * does, the tail is abandoned with it. `acceptsSubmissions` is false while
+   * the queue would refuse anything built on the tail with
+   * `conflict_pending_delta` (a full queue, which at the default depth of 1 is
+   * any queue; a tail that changes the signers or the guardian key; a
+   * candidate a server before 0.19.0 queued under another label): wait for
+   * the queue to drain instead of building. Each read replays the queue on the
+   * server, so read it before building on the account; poll
+   * `getCanonicalNonce` instead. A server before 0.19.0 answers 404.
+   */
+  async getStateTail(accountId: string): Promise<StateTail> {
+    const requestQuery = { account_id: accountId };
+    const params = new URLSearchParams(requestQuery);
+    const response = await this.fetchAuthenticated(`/state/tail?${params}`, {
+      method: 'GET',
+    }, accountId, requestQuery, SessionOperation.GetStateTail);
+    const server = (await response.json()) as ServerStateTail;
+    return fromServerStateTail(server);
   }
 
   /**
@@ -309,7 +620,7 @@ export class GuardianHttpClient {
     const params = new URLSearchParams(requestQuery);
     const response = await this.fetchAuthenticated(`/state/nonce?${params}`, {
       method: 'GET',
-    }, accountId, requestQuery);
+    }, accountId, requestQuery, SessionOperation.GetCanonicalNonce);
     const server = (await response.json()) as ServerCanonicalNonceResponse;
     return fromServerCanonicalNonce(server);
   }
@@ -336,7 +647,7 @@ export class GuardianHttpClient {
     const params = new URLSearchParams(requestQuery);
     const response = await this.fetchAuthenticated(`/delta/proposal?${params}`, {
       method: 'GET',
-    }, accountId, requestQuery);
+    }, accountId, requestQuery, SessionOperation.GetDeltaProposals);
     const data = (await response.json()) as ServerProposalsResponse;
     return data.proposals.map(fromServerDeltaObject);
   }
@@ -346,7 +657,7 @@ export class GuardianHttpClient {
     const params = new URLSearchParams(requestQuery);
     const response = await this.fetchAuthenticated(`/delta/proposal/single?${params}`, {
       method: 'GET',
-    }, accountId, requestQuery);
+    }, accountId, requestQuery, SessionOperation.GetDeltaProposal);
     const data = (await response.json()) as ServerDeltaObject;
     return fromServerDeltaObject(data);
   }
@@ -356,12 +667,88 @@ export class GuardianHttpClient {
     const response = await this.fetchAuthenticated('/delta/proposal', {
       method: 'POST',
       body: JSON.stringify(serverRequest),
-    }, request.accountId, serverRequest);
+    }, request.accountId, serverRequest, SessionOperation.PushDeltaProposal);
     const server = (await response.json()) as ServerDeltaProposalResponse;
     return {
       delta: fromServerDeltaObject(server.delta),
       commitment: server.commitment,
     };
+  }
+
+  /**
+   * Dry run of {@link pushDeltaProposal}: the same checks and proposal-creation
+   * policy modules, without storing a proposal or taking a slot
+   * (`POST /delta/proposal/check`). A refusal throws the same
+   * `GUARDIAN_MODULE_DENIED` / `GUARDIAN_MODULE_UNAVAILABLE` error creation
+   * would. Advisory: approval still decides. Rate limited per account and signer.
+   */
+  async checkDeltaProposal(request: DeltaProposalRequest): Promise<CheckProposalResult> {
+    const serverRequest = toServerDeltaProposalRequest(request);
+    const response = await this.fetchSigned('/delta/proposal/check', {
+      method: 'POST',
+      body: JSON.stringify(serverRequest),
+    }, request.accountId, RequestAuthPayload.forOperation('CheckDeltaProposal', serverRequest), SessionOperation.CheckDeltaProposal);
+    const server = (await response.json()) as ServerCheckProposalResponse;
+    if (server.allowed !== true) {
+      throw new Error('Invalid proposal check response: a passing check must be allowed');
+    }
+    return { allowed: true, complete: server.complete };
+  }
+
+  /**
+   * The policies the Guardian applies to the account, as far as its operator
+   * discloses them, in evaluation order (`GET /policies`).
+   */
+  async getPolicies(accountId: string): Promise<Policy[]> {
+    const requestQuery = { account_id: accountId };
+    const params = new URLSearchParams(requestQuery);
+    const response = await this.fetchAuthenticated(`/policies?${params}`, {
+      method: 'GET',
+    }, accountId, requestQuery, SessionOperation.GetPolicies);
+    const server = (await response.json()) as ServerPoliciesResponse;
+    return server.policies.map(fromServerPolicy);
+  }
+
+  /**
+   * Ask Guardian to prove and submit a threshold-met proposal. Resolves once the request is
+   * accepted; poll {@link getDeltaProposalExecution} for the outcome. Repeating the request while
+   * the execution runs returns it with `newlyAccepted: false`.
+   *
+   * Signed by the session while one is set, over the payload tagged as `ExecuteDeltaProposal`:
+   * the body names the same fields as a status read, and the tag keeps a signed read from
+   * authenticating an execution request.
+   */
+  async executeDeltaProposal(accountId: string, proposalId: string): Promise<ProposalExecution> {
+    const serverRequest = {
+      account_id: accountId,
+      proposal_id: proposalId,
+    };
+    const response = await this.fetchSigned('/delta/proposal/execution', {
+      method: 'POST',
+      body: JSON.stringify(serverRequest),
+    }, accountId, RequestAuthPayload.forOperation('ExecuteDeltaProposal', serverRequest), SessionOperation.ExecuteDeltaProposal);
+    return fromServerExecution((await response.json()) as ServerProposalExecution);
+  }
+
+  /** The latest execution attempt of a proposal. */
+  async getDeltaProposalExecution(accountId: string, proposalId: string): Promise<ProposalExecution> {
+    const requestQuery = { account_id: accountId, proposal_id: proposalId };
+    const params = new URLSearchParams(requestQuery);
+    const response = await this.fetchAuthenticated(`/delta/proposal/execution?${params}`, {
+      method: 'GET',
+    }, accountId, requestQuery, SessionOperation.GetDeltaProposalExecution);
+    return fromServerExecution((await response.json()) as ServerProposalExecution);
+  }
+
+  /** The account's in-flight execution, or `null`. A finished execution is not in flight. */
+  async getCurrentExecution(accountId: string): Promise<ProposalExecution | null> {
+    const requestQuery = { account_id: accountId };
+    const params = new URLSearchParams(requestQuery);
+    const response = await this.fetchAuthenticated(`/delta/execution/current?${params}`, {
+      method: 'GET',
+    }, accountId, requestQuery, SessionOperation.GetCurrentExecution);
+    const server = (await response.json()) as ServerCurrentExecution;
+    return server.execution === null ? null : fromServerExecution(server.execution);
   }
 
   /**
@@ -376,9 +763,23 @@ export class GuardianHttpClient {
    * for the resolution. Refused with `GUARDIAN_CANDIDATE_LANDED` (409)
    * when the transaction actually landed. Retries are idempotent and
    * preserve the original request timestamp.
+   *
+   * `proposalId` names the transaction: its summary's commitment, which
+   * is the proposal id of a multisig proposal. A Guardian execution can
+   * archive the delta and take its nonce; the abandon then still answers
+   * for this transaction.
    */
-  async abandonCandidate(accountId: string, nonce: number): Promise<AbandonCandidateResponse> {
-    const serverRequest: ServerAbandonCandidateRequest = { account_id: accountId, nonce };
+  async abandonCandidate(
+    accountId: string,
+    nonce: number,
+    proposalId: string,
+  ): Promise<AbandonCandidateResponse> {
+    const serverRequest: ServerAbandonCandidateRequest = {
+      account_id: accountId,
+      nonce,
+      proposal_id: proposalId,
+    };
+    // Abandoning changes the account's canonical chain: always the wallet.
     const response = await this.fetchAuthenticated('/delta/candidate/abandon', {
       method: 'POST',
       body: JSON.stringify(serverRequest),
@@ -389,6 +790,7 @@ export class GuardianHttpClient {
       nonce: server.nonce,
       state: server.state,
       abandonRequestedAt: server.abandon_requested_at,
+      commitment: server.commitment,
     };
   }
 
@@ -403,8 +805,14 @@ export class GuardianHttpClient {
    * delta until its retention TTL expires — sync and check chain before
    * replacing it), `'unexpected'` for any state no abandon flow
    * produces (including a missing delta).
+   *
+   * `commitment` is the one {@link abandonCandidate} returned. Another
+   * delta can take the nonce (a Guardian execution archives the abandoned
+   * one): once it is canonical the abandoned transaction can no longer
+   * land (`'abandoned'`), and while it is a candidate the nonce is still
+   * contested (`'waiting'`).
    */
-  async abandonStatus(accountId: string, nonce: number): Promise<AbandonStatus> {
+  async abandonStatus(accountId: string, nonce: number, commitment: string): Promise<AbandonStatus> {
     let delta: DeltaObject;
     try {
       delta = await this.getDelta(accountId, nonce);
@@ -413,6 +821,16 @@ export class GuardianHttpClient {
         return 'unexpected';
       }
       throw e;
+    }
+    if (delta.newCommitment?.toLowerCase() !== commitment.toLowerCase()) {
+      switch (delta.status.status) {
+        case 'canonical':
+          return 'abandoned';
+        case 'candidate':
+          return 'waiting';
+        default:
+          return 'unexpected';
+      }
     }
     switch (delta.status.status) {
       case 'candidate':
@@ -438,17 +856,35 @@ export class GuardianHttpClient {
     const response = await this.fetchAuthenticated('/delta/proposal', {
       method: 'PUT',
       body: JSON.stringify(serverRequest),
-    }, request.accountId, serverRequest);
+    }, request.accountId, serverRequest, SessionOperation.SignDeltaProposal);
     const server = (await response.json()) as ServerDeltaObject;
     return fromServerDeltaObject(server);
   }
 
+  /**
+   * Push a delta for Guardian's acknowledgement. Signed by the session while
+   * one is set: Guardian acknowledges a multisig delta only once its
+   * proposal carries enough verified cosigner approvals, which the wallet
+   * signs. A Guardian that takes this route only from the wallet (an older
+   * release, or an account without a multisig state) answers
+   * `wallet_signature_required`, and the wallet signs the push again; the
+   * session stays in use for every other route.
+   */
   async pushDelta(delta: ExecutionDelta): Promise<PushDeltaResponse> {
     const serverDelta = toServerExecutionDelta(delta);
-    const response = await this.fetchAuthenticated('/delta', {
-      method: 'POST',
-      body: JSON.stringify(serverDelta),
-    }, delta.accountId, serverDelta);
+    const init = { method: 'POST', body: JSON.stringify(serverDelta) };
+    const response = await this.fetchAuthenticated(
+      '/delta',
+      init,
+      delta.accountId,
+      serverDelta,
+      SessionOperation.PushDelta
+    ).catch((err: unknown) => {
+      if (err instanceof GuardianHttpError && err.code === 'wallet_signature_required') {
+        return this.fetchAuthenticated('/delta', init, delta.accountId, serverDelta, 'wallet');
+      }
+      throw err;
+    });
     const server = (await response.json()) as ServerPushDeltaResponse;
     return {
       accountId: server.account_id,
@@ -472,7 +908,7 @@ export class GuardianHttpClient {
     const params = new URLSearchParams(requestQuery);
     const response = await this.fetchAuthenticated(`/delta?${params}`, {
       method: 'GET',
-    }, accountId, requestPayload);
+    }, accountId, requestPayload, SessionOperation.GetDelta);
     const server = (await response.json()) as ServerDeltaObject;
     return fromServerDeltaObject(server);
   }
@@ -489,7 +925,7 @@ export class GuardianHttpClient {
     const params = new URLSearchParams(requestQuery);
     const response = await this.fetchAuthenticated(`/delta/since?${params}`, {
       method: 'GET',
-    }, accountId, requestPayload);
+    }, accountId, requestPayload, SessionOperation.GetDeltaSince);
     const server = (await response.json()) as ServerDeltaObject;
     return fromServerDeltaObject(server);
   }
@@ -516,7 +952,7 @@ export class GuardianHttpClient {
     const params = new URLSearchParams(requestPayload);
     const response = await this.fetchAuthenticated(`/delta/history?${params}`, {
       method: 'GET',
-    }, accountId, requestPayload);
+    }, accountId, requestPayload, SessionOperation.GetDeltaHistory);
     const server = (await response.json()) as ServerHistoryPage;
     return fromServerHistoryPage(server);
   }
@@ -573,10 +1009,7 @@ export class GuardianHttpClient {
       ...init,
       headers: {
         ...init.headers,
-        'x-pubkey': this.signer.publicKey,
-        'x-signature': signature,
-        'x-timestamp': timestamp.toString(),
-        ...(this.signer.requestAuthFormat ? { 'x-auth-format': this.signer.requestAuthFormat } : {}),
+        ...authHeaders(this.signer.publicKey, signature, timestamp, this.signer.requestAuthFormat),
       },
     });
   }
@@ -586,30 +1019,88 @@ export class GuardianHttpClient {
     init: RequestInit,
     accountId: string,
     requestPayload: unknown,
-    retries = 2
+    mode: AuthMode = 'wallet'
   ): Promise<Response> {
-    if (!this.signer) {
-      throw new Error('No signer configured. Call setSigner() first.');
+    if (requestPayload instanceof RequestAuthPayload) {
+      throw new Error('fetchAuthenticated signs the request payload itself; a tagged payload goes through fetchSigned');
     }
+    return this.fetchSigned(path, init, accountId, RequestAuthPayload.fromRequest(requestPayload), mode);
+  }
 
-    const timestamp = this.nextTimestamp();
-    const authPayload = RequestAuthPayload.fromRequest(requestPayload);
-    const signature = this.signer.signRequest
-      ? await this.signer.signRequest(accountId, timestamp, authPayload)
-      : await this.signer.signAccountIdWithTimestamp(accountId, timestamp);
+  private async fetchSigned(
+    path: string,
+    init: RequestInit,
+    accountId: string,
+    authPayload: RequestAuthPayload,
+    mode: AuthMode
+  ): Promise<Response> {
+    for (;;) {
+      const session = mode === 'wallet' ? null : this.getSession();
+      const response =
+        session && mode !== 'wallet' && isSessionWrite(mode)
+          ? await session.writeSequencer.run(accountId, () =>
+              this.sendSigned(path, init, accountId, authPayload, mode, session)
+            )
+          : await this.sendSigned(path, init, accountId, authPayload, mode, session);
+      if (response) {
+        return response;
+      }
+    }
+  }
+
+  /**
+   * Signs with `session` (the wallet when null) and retries replay
+   * rejections. Returns null, without sending, once `session` is no longer
+   * this client's session: a session write only ever signs within the write
+   * turn of the session it holds, and the caller starts over with the
+   * current one.
+   */
+  private async sendSigned(
+    path: string,
+    init: RequestInit,
+    accountId: string,
+    authPayload: RequestAuthPayload,
+    mode: AuthMode,
+    session: SessionRequestSigner | null,
+    retries = REPLAY_RETRIES
+  ): Promise<Response | null> {
+    if (session && this.getSession() !== session) {
+      return null;
+    }
+    const timestamp = session
+      ? await session.nextTimestamp(accountId, retries < REPLAY_RETRIES)
+      : this.nextTimestamp();
+    const headers = session && mode !== 'wallet'
+      ? authHeaders(
+          session.publicKey,
+          await session.signRequest(mode, accountId, timestamp, authPayload),
+          timestamp,
+          SESSION_REQUEST_AUTH_FORMAT
+        )
+      : await this.walletAuthHeaders(accountId, timestamp, authPayload);
+    if (session && this.getSession() !== session) {
+      return null;
+    }
 
     try {
       return await this.fetch(path, {
         ...init,
         headers: {
           ...init.headers,
-          'x-pubkey': this.signer.publicKey,
-          'x-signature': signature,
-          'x-timestamp': timestamp.toString(),
-          ...(this.signer.requestAuthFormat ? { 'x-auth-format': this.signer.requestAuthFormat } : {}),
+          ...headers,
         },
       });
     } catch (err) {
+      // A session Guardian ended or no longer accepts (unknown key after a
+      // restart, rotated Guardian key or network) is dead for good: stop
+      // using it so the caller can start a new one; meanwhile the wallet
+      // signs again.
+      if (session && err instanceof GuardianHttpError) {
+        const reason = SESSION_END_REASONS[err.code ?? ''];
+        if (reason) {
+          this.endSession(session, reason);
+        }
+      }
       // Replay rejections are transient: the request was correctly signed
       // but lost the server's per-signer timestamp CAS. Retry with a fresh
       // timestamp and signature, branching only on the dedicated
@@ -622,9 +1113,23 @@ export class GuardianHttpClient {
         err.code === 'authentication_replay'
       ) {
         await new Promise((resolve) => setTimeout(resolve, 50));
-        return this.fetchAuthenticated(path, init, accountId, requestPayload, retries - 1);
+        return this.sendSigned(path, init, accountId, authPayload, mode, session, retries - 1);
       }
       throw err;
     }
+  }
+
+  private async walletAuthHeaders(
+    accountId: string,
+    timestamp: number,
+    authPayload: RequestAuthPayload
+  ): Promise<Record<string, string>> {
+    if (!this.signer) {
+      throw new Error('No signer configured. Call setSigner() first.');
+    }
+    const signature = this.signer.signRequest
+      ? await this.signer.signRequest(accountId, timestamp, authPayload)
+      : await this.signer.signAccountIdWithTimestamp(accountId, timestamp);
+    return authHeaders(this.signer.publicKey, signature, timestamp, this.signer.requestAuthFormat);
   }
 }

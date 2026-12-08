@@ -8,7 +8,6 @@ import {
 import {
   AccountInspector,
   buildP2idTransactionRequest,
-  chainAnchorBlockNum,
   EcdsaSigner,
   FalconSigner,
   MidenWalletSigner,
@@ -16,12 +15,15 @@ import {
   type AccountState,
   type ConsumableNote,
   type DetectedMultisigConfig,
+  type ExecutionFailure,
   type Multisig,
   type MultisigClient,
   type MultisigConfig,
   type ProcedureName,
   type ProcedureThreshold,
   type Proposal,
+  type ProposalExecution,
+  type ProposalExecutionMode,
   type SignatureScheme,
   type WalletSigningContext,
 } from '@openzeppelin/miden-multisig-client';
@@ -30,7 +32,7 @@ import type { SignerInfo, ResolvedSigner } from './types';
 interface MidenWalletSignerOptions {
   wallet: WalletSigningContext;
   commitment: string;
-  publicKey: string;
+  publicKey?: string;
   scheme: SignatureScheme;
 }
 
@@ -86,12 +88,6 @@ function currentAccountNonce(multisig: Multisig): number | null {
   }
 }
 
-function proposalNonce(multisig: Multisig): number | undefined {
-  const nonce = currentAccountNonce(multisig);
-  // Proposal nonce is the account's next nonce (current + 1), matching the Rust
-  // client's `proposal.nonce <= account.nonce()` staleness filter.
-  return nonce === null ? undefined : nonce + 1;
-}
 
 export function filterVisibleProposals(
   multisig: Multisig,
@@ -158,12 +154,14 @@ export async function initMultisigClient(
   midenRpcEndpoint: string,
   prover?: import('@openzeppelin/miden-multisig-client').ProverConfig,
   rpc?: import('@openzeppelin/miden-multisig-client').RpcConfig,
+  executionMode: ProposalExecutionMode = 'self_executed',
 ): Promise<{ client: MultisigClient; guardianPubkey: string }> {
   const client = new MultisigClientClass(midenClient, {
     guardianEndpoint,
     midenRpcEndpoint,
     prover,
     rpc,
+    executionMode,
   });
   const response = await client.guardianClient.getPubkey();
   const guardianPubkey = typeof response === 'string' ? response : response.commitment;
@@ -260,12 +258,13 @@ export async function createAddSignerProposal(
   multisig: Multisig,
   commitment: string,
   increaseThreshold: boolean,
+  signOnCreate = false,
 ): Promise<{ proposal: Proposal; proposals: Proposal[] }> {
   return createProposalResult(multisig, () => {
     const newThreshold = increaseThreshold ? multisig.threshold + 1 : undefined;
     return multisig.createAddSignerProposal(commitment, {
-      nonce: proposalNonce(multisig),
       newThreshold,
+      signOnCreate,
     });
   });
 }
@@ -274,41 +273,45 @@ export async function createRemoveSignerProposal(
   multisig: Multisig,
   signerToRemove: string,
   newThreshold?: number,
+  signOnCreate = false,
 ): Promise<{ proposal: Proposal; proposals: Proposal[] }> {
   return createProposalResult(multisig, () =>
     multisig.createRemoveSignerProposal(signerToRemove, {
-      nonce: proposalNonce(multisig),
       newThreshold,
+      signOnCreate,
     }));
 }
 
 export async function createChangeThresholdProposal(
   multisig: Multisig,
   newThreshold: number,
+  signOnCreate = false,
 ): Promise<{ proposal: Proposal; proposals: Proposal[] }> {
   return createProposalResult(multisig, () =>
-    multisig.createChangeThresholdProposal(newThreshold, { nonce: proposalNonce(multisig) }));
+    multisig.createChangeThresholdProposal(newThreshold, { signOnCreate }));
 }
 
 export async function createUpdateProcedureThresholdProposal(
   multisig: Multisig,
   procedure: ProcedureName,
   threshold: number,
+  signOnCreate = false,
 ): Promise<{ proposal: Proposal; proposals: Proposal[] }> {
   return createProposalResult(multisig, () =>
     multisig.createUpdateProcedureThresholdProposal(
       procedure,
       threshold,
-      { nonce: proposalNonce(multisig) },
+      { signOnCreate },
     ));
 }
 
 export async function createConsumeNotesProposal(
   multisig: Multisig,
   noteIds: string[],
+  signOnCreate = false,
 ): Promise<{ proposal: Proposal; proposals: Proposal[] }> {
   return createProposalResult(multisig, () =>
-    multisig.createConsumeNotesProposal(noteIds, { nonce: proposalNonce(multisig) }));
+    multisig.createConsumeNotesProposal(noteIds, { signOnCreate }));
 }
 
 export async function createP2idProposal(
@@ -318,12 +321,13 @@ export async function createP2idProposal(
   amount: bigint,
   noteType?: NoteType,
   heights?: { reclaimHeight?: number; timelockHeight?: number },
+  signOnCreate = false,
 ): Promise<{ proposal: Proposal; proposals: Proposal[] }> {
   return createProposalResult(multisig, () =>
     multisig.createP2idProposal(recipientId, faucetId, amount, {
       ...heights,
-      nonce: proposalNonce(multisig),
       noteType,
+      signOnCreate,
     }));
 }
 
@@ -331,6 +335,7 @@ export async function createSwitchGuardianProposal(
   multisig: Multisig,
   newGuardianEndpoint: string,
   newGuardianPubkey: string,
+  signOnCreate = false,
 ): Promise<{ proposal: Proposal; proposals: Proposal[] }> {
   return createProposalResult(
     multisig,
@@ -338,7 +343,7 @@ export async function createSwitchGuardianProposal(
       multisig.createSwitchGuardianProposal(
         newGuardianEndpoint,
         newGuardianPubkey,
-        { nonce: proposalNonce(multisig) },
+        { signOnCreate },
       ),
     async (currentMultisig) => listVisibleProposals(currentMultisig),
   );
@@ -357,6 +362,93 @@ export async function executeProposal(
   proposalId: string,
 ): Promise<void> {
   await multisig.executeProposal(proposalId);
+}
+
+/**
+ * Hands a threshold-met proposal to GUARDIAN, which proves and submits it, and waits until the
+ * execution is `committed` or `failed`. The proposal must have been created by a client in
+ * `guardian_executable` mode.
+ */
+export async function executeThroughGuardian(
+  multisig: Multisig,
+  proposalId: string,
+): Promise<ProposalExecution> {
+  await multisig.requestGuardianExecution(proposalId);
+  return multisig.waitForGuardianExecution(proposalId);
+}
+
+/** The account's in-flight GUARDIAN execution and, when asked, one proposal's latest. */
+export async function guardianExecutionStatus(
+  multisig: Multisig,
+  proposalId?: string,
+): Promise<{ current: ProposalExecution | null; proposal: ProposalExecution | null }> {
+  const current = await multisig.currentExecution();
+  const proposal = proposalId ? await multisig.executionStatus(proposalId) : null;
+  return { current, proposal };
+}
+
+/**
+ * What the caller can do after a failed execution. Follows the failure code: `proposalExists`
+ * says whether the proposal is still stored, not whether executing it again can succeed.
+ */
+function failedExecutionAdvice(error: ExecutionFailure): string {
+  switch (error.code) {
+    case 'GUARDIAN_EXECUTION_CHAIN_BEHIND':
+    case 'GUARDIAN_EXECUTION_NODE_UNAVAILABLE':
+    case 'GUARDIAN_EXECUTION_CHAIN_INCONSISTENT':
+    case 'GUARDIAN_EXECUTION_PROVING_FAILED':
+    case 'GUARDIAN_EXECUTION_SEALING_FAILED':
+    case 'GUARDIAN_EXECUTION_ACKNOWLEDGEMENT_FAILED':
+    case 'GUARDIAN_EXECUTION_LEASE_EXPIRED':
+    case 'GUARDIAN_EXECUTION_ABANDONED':
+      return 'Execute it again.';
+    case 'GUARDIAN_EXECUTION_INSUFFICIENT_SIGNATURES':
+      return 'Collect more signatures, then execute it again.';
+    case 'GUARDIAN_EXECUTION_EXPIRATION_REACHED':
+      return error.bound === 'transaction'
+        ? 'Execute it again: a new attempt gets a fresh transaction window.'
+        : 'Its approval window has passed: create and sign a new proposal.';
+    case 'GUARDIAN_EXECUTION_FOREIGN_ACCOUNT_UNAVAILABLE':
+      return error.reason === 'unavailable'
+        ? 'Execute it again once the node serves the foreign account.'
+        : 'GUARDIAN cannot read a private foreign account: execute it from a client that holds it.';
+    case 'GUARDIAN_EXECUTION_BINDING_MISMATCH':
+    case 'GUARDIAN_EXECUTION_STATE_MISMATCH':
+    case 'GUARDIAN_EXECUTION_REQUEST_CODEC':
+    case 'GUARDIAN_EXECUTION_PROTOCOL_MISMATCH':
+    case 'GUARDIAN_EXECUTION_INSUFFICIENT_FEE':
+    case 'GUARDIAN_EXECUTION_EXPIRATION_BEYOND_HORIZON':
+    case 'GUARDIAN_EXECUTION_ACCOUNT_INADMISSIBLE':
+      return 'Fix the cause before executing it again.';
+    case 'GUARDIAN_EXECUTION_REQUEST_INVALID':
+      return 'GUARDIAN cannot execute this request: execute it from this client instead.';
+    case 'GUARDIAN_EXECUTION_SUBMISSION_NOT_PROCESSED':
+      return 'The node refused the transaction without processing it: execute the proposal again.';
+    case 'GUARDIAN_EXECUTION_SUBMISSION_REJECTED':
+    case 'GUARDIAN_EXECUTION_CANDIDATE_DISCARDED':
+    case 'GUARDIAN_EXECUTION_EXPIRED':
+      return 'The transaction was sent and did not land: create and sign a new proposal.';
+    case 'GUARDIAN_EXECUTION_MODULE_DENIED':
+      return 'A GUARDIAN policy refused the transaction: it cannot be executed as it stands.';
+    case 'GUARDIAN_EXECUTION_MODULE_UNAVAILABLE':
+      return 'A GUARDIAN policy module could not decide: execute it again shortly.';
+    default: {
+      const unreachable: never = error;
+      throw new Error(`Unknown execution failure: ${JSON.stringify(unreachable)}`);
+    }
+  }
+}
+
+/** One line naming why GUARDIAN did not commit an execution and what the caller can do next. */
+export function describeFailedExecution(execution: ProposalExecution): string {
+  if (!execution.error) {
+    return 'GUARDIAN could not execute the proposal and reported no cause.';
+  }
+  const stored = execution.proposalExists ? 'still stored' : 'removed';
+  return (
+    `GUARDIAN could not execute the proposal: ${execution.error.message} (${execution.error.code}). ` +
+    `The proposal is ${stored}. ${failedExecutionAdvice(execution.error)}`
+  );
 }
 
 export function exportProposalToJson(
@@ -392,7 +484,7 @@ export interface CustomProposalRecipe {
   faucetId: string;
   amount: string;
   saltHex: string;
-  /** The block the signed summary binds: the proposal's anchor block. */
+  /** The block the signed summary binds: the proposal's `boundBlockNum`. */
   boundBlockNum: number;
 }
 
@@ -422,10 +514,10 @@ async function buildRequestFromRecipe(
 }
 
 function proposalBoundBlockNum(proposal: Proposal): number {
-  if (!proposal.metadata.chainAnchor) {
-    throw new Error(`Proposal ${proposal.id} carries no chain anchor`);
+  if (proposal.metadata.boundBlockNum === undefined) {
+    throw new Error(`Proposal ${proposal.id} does not name the block its summary binds`);
   }
-  return chainAnchorBlockNum(proposal.metadata.chainAnchor);
+  return proposal.metadata.boundBlockNum;
 }
 
 export async function createCustomP2idProposal(
@@ -446,7 +538,7 @@ export async function createCustomP2idProposal(
   );
 
   const created = await createProposalResult(multisig, () =>
-    multisig.createCustomProposal(request.serialize(), label, { nonce: proposalNonce(multisig) }));
+    multisig.createCustomProposal(request.serialize(), label));
 
   const recipe: CustomProposalRecipe = {
     proposalId: created.proposal.id,

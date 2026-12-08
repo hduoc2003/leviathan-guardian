@@ -127,6 +127,10 @@ pub(crate) fn decode_status_reason(status: &DeltaStatus) -> Option<&'static str>
             reason: Some(RetainReason::Diverged),
             ..
         } => Some("diverged"),
+        DeltaStatus::Retained {
+            reason: Some(RetainReason::Orphaned),
+            ..
+        } => Some("orphaned"),
         DeltaStatus::Discarded {
             reason: Some(DiscardReason::ClientAbandoned),
             ..
@@ -155,7 +159,7 @@ impl DashboardDeltaEntry {
             counterparty: None,
             note_counts: None,
         };
-        if let Some(meta) = delta.metadata.as_ref() {
+        if let Some(meta) = delta.plain_metadata() {
             spread_metadata_into_entry(meta, &mut entry);
         }
         Some(entry)
@@ -326,19 +330,23 @@ mod tests {
             DashboardDeltaCategory, DeltaMetadata, NoteCounts, ProposalMetadata,
         };
         let mut d = canonical(2);
-        d.metadata = Some(DeltaMetadata {
-            category: DashboardDeltaCategory::AssetTransfer,
-            assets: Vec::new(),
-            counterparty: None,
-            note_counts: NoteCounts {
-                input: 0,
-                output: 1,
-            },
-            proposal: Some(ProposalMetadata {
-                proposal_type: "p2id".to_string(),
-                ..ProposalMetadata::default()
-            }),
-        });
+        d.metadata = Some(
+            DeltaMetadata {
+                category: DashboardDeltaCategory::AssetTransfer,
+                assets: Vec::new(),
+                counterparty: None,
+                note_counts: NoteCounts {
+                    input: 0,
+                    output: 1,
+                },
+                proposal: Some(ProposalMetadata {
+                    proposal_type: "p2id".to_string(),
+                    ..ProposalMetadata::default()
+                }),
+                modules: None,
+            }
+            .into(),
+        );
         let entry = DashboardDeltaEntry::from_delta(&d).expect("canonical delta maps");
         assert_eq!(entry.category, Some(DashboardDeltaCategory::AssetTransfer));
         assert_eq!(entry.proposal_type.as_deref(), Some("p2id"));
@@ -351,19 +359,23 @@ mod tests {
             DashboardDeltaCategory, DeltaMetadata, NoteCounts, ProposalMetadata,
         };
         let mut d = canonical(2);
-        d.metadata = Some(DeltaMetadata {
-            category: DashboardDeltaCategory::AccountStorageChange,
-            assets: Vec::new(),
-            counterparty: None,
-            note_counts: NoteCounts {
-                input: 0,
-                output: 0,
-            },
-            proposal: Some(ProposalMetadata {
-                proposal_type: "remove_signer".to_string(),
-                ..ProposalMetadata::default()
-            }),
-        });
+        d.metadata = Some(
+            DeltaMetadata {
+                category: DashboardDeltaCategory::AccountStorageChange,
+                assets: Vec::new(),
+                counterparty: None,
+                note_counts: NoteCounts {
+                    input: 0,
+                    output: 0,
+                },
+                proposal: Some(ProposalMetadata {
+                    proposal_type: "remove_signer".to_string(),
+                    ..ProposalMetadata::default()
+                }),
+                modules: None,
+            }
+            .into(),
+        );
         let entry = DashboardDeltaEntry::from_delta(&d).expect("canonical delta maps");
         assert!(entry.note_counts.is_none());
         let serialized = serde_json::to_value(&entry).expect("serializes");
@@ -418,12 +430,16 @@ mod tests {
         let ack = AckRegistry::new(keystore_dir).await.expect("ack");
 
         AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(storage),
             metadata: Arc::new(metadata_store),
             network_client: Arc::new(MockNetworkClient::new()),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(MockClock::default()),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),
@@ -523,12 +539,16 @@ mod tests {
         std::fs::create_dir_all(&keystore_dir).expect("keystore dir");
         let ack = AckRegistry::new(keystore_dir).await.expect("ack");
         let state = AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(storage),
             metadata: Arc::new(metadata),
             network_client: Arc::new(MockNetworkClient::new()),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(MockClock::default()),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),
@@ -612,12 +632,16 @@ mod tests {
         std::fs::create_dir_all(&keystore_dir).expect("keystore dir");
         let ack = AckRegistry::new(keystore_dir).await.expect("ack");
         let state = AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(svc),
             metadata: Arc::new(metadata),
             network_client: Arc::new(MockNetworkClient::new()),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(MockClock::default()),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),

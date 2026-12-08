@@ -38,7 +38,7 @@ variable "server_image_uri" {
 }
 
 variable "server_network_type" {
-  description = "Miden network for the GUARDIAN server runtime (MidenTestnet, MidenDevnet, or MidenLocal)"
+  description = "Miden network for the GUARDIAN server runtime (MidenLocal, MidenDevnet, MidenTestnet, MidenCedar, or MidenMainnet)"
   type        = string
   default     = "MidenTestnet"
 }
@@ -160,15 +160,15 @@ variable "log_retention_days" {
 }
 
 variable "server_cpu" {
-  description = "Server task CPU units"
+  description = "Optional override for the server task CPU units (default 2048 in prod, 512 otherwise)"
   type        = number
-  default     = 512
+  default     = null
 }
 
 variable "server_memory" {
-  description = "Server task memory (MB)"
+  description = "Optional override for the server task memory in MiB (default twice the CPU units: 4096 in prod, 1024 otherwise); must be a Fargate size for the CPU"
   type        = number
-  default     = 1024
+  default     = null
 }
 
 variable "server_desired_count" {
@@ -538,14 +538,81 @@ variable "guardian_canonicalization_fast_promotion_enabled" {
   default     = true
 }
 
+variable "guardian_max_pending_candidates_per_account" {
+  description = <<-EOT
+    Optional override for GUARDIAN_MAX_PENDING_CANDIDATES_PER_ACCOUNT, how many
+    chained candidate deltas one account may hold in flight (issue #17). Unset
+    keeps the server default, 1: one in-flight candidate per account, so a
+    client waits for each transaction to canonicalize before pushing the next.
+    2 to 16 opts in to queueing, which lets a wallet submit back-to-back
+    transactions without that wait.
+  EOT
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_max_pending_candidates_per_account == null ? true : (
+      var.guardian_max_pending_candidates_per_account >= 1 &&
+      var.guardian_max_pending_candidates_per_account <= 16 &&
+      floor(var.guardian_max_pending_candidates_per_account) == var.guardian_max_pending_candidates_per_account
+    )
+    error_message = "guardian_max_pending_candidates_per_account must be an integer between 1 and 16 when provided."
+  }
+}
+
 variable "guardian_release_sweep_enabled" {
   description = <<-EOT
-    Whether the chain-driven release sweep runs (GUARDIAN_RELEASE_SWEEP_ENABLED).
-    false is the kill switch: release detection then relies on the push path
-    alone.
+    Whether the release sweep rotation walks the fleet
+    (GUARDIAN_RELEASE_SWEEP_ENABLED). false turns the walk off, and block
+    watch with it unless guardian_block_watch_enabled is set; with both off,
+    release detection relies on the push path alone.
   EOT
   type        = bool
   default     = true
+}
+
+variable "guardian_startup_account_recovery" {
+  description = <<-EOT
+    Whether the server checks its account records before it opens its
+    listeners (GUARDIAN_STARTUP_ACCOUNT_RECOVERY): off, dry-run (reports what
+    it would change and writes nothing) or apply. Any value but off also
+    lengthens the container health check start period and the load balancer
+    grace period, so a task is not replaced while the check keeps the
+    listeners closed. For apply the operator arranges the rest: the server
+    skips the check unless it runs as a single task, and the deploy must not
+    overlap an older task. Before the deploy that turns this on, apply
+    server_autoscaling_enabled = false with server_desired_count = 0 and wait
+    for the tasks to stop, then deploy with server_desired_count = 1. Set it
+    back to off once the check has completed.
+  EOT
+  type        = string
+  default     = "off"
+
+  validation {
+    condition     = contains(["off", "dry-run", "apply"], var.guardian_startup_account_recovery)
+    error_message = "guardian_startup_account_recovery must be off, dry-run or apply."
+  }
+}
+
+variable "guardian_block_watch_enabled" {
+  description = <<-EOT
+    Whether block watch runs (GUARDIAN_BLOCK_WATCH_ENABLED): the committed-block
+    feed that detects guardian switches at block cadence. false leaves
+    detection to the push path and the release sweep rotation. Unset (null)
+    follows guardian_release_sweep_enabled, so a stack that turned the
+    release sweep off does not start block watch by upgrading.
+  EOT
+  type        = bool
+  default     = null
+}
+
+variable "guardian_block_watch_transport" {
+  description = "GUARDIAN_BLOCK_WATCH_TRANSPORT: auto (the node's block stream, polling when it is unavailable), stream, or poll"
+  type        = string
+  default     = "auto"
+  validation {
+    condition     = contains(["auto", "stream", "poll"], var.guardian_block_watch_transport)
+    error_message = "guardian_block_watch_transport must be auto, stream, or poll."
+  }
 }
 
 variable "guardian_release_sweep_rotation_seconds" {
@@ -563,7 +630,7 @@ variable "guardian_release_sweep_rotation_seconds" {
 }
 
 variable "guardian_release_sweep_max_rate_per_second" {
-  description = "Optional override for GUARDIAN_RELEASE_SWEEP_MAX_RATE_PER_SECOND, the cap on sweep account visits per second, i.e. its share of chain-node RPC capacity (server default 5)"
+  description = "Optional override for GUARDIAN_RELEASE_SWEEP_MAX_RATE_PER_SECOND, the cap on sweep account visits per second, i.e. its share of chain-node RPC capacity (server default 10)"
   type        = number
   default     = null
   validation {
@@ -707,6 +774,17 @@ variable "alarm_error_rate_threshold_percent" {
   }
 }
 
+variable "alarm_p99_latency_threshold_seconds" {
+  description = "ALB p99 target response time in seconds above which the p99 latency alarm fires"
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.alarm_p99_latency_threshold_seconds > 0
+    error_message = "alarm_p99_latency_threshold_seconds must be positive."
+  }
+}
+
 variable "alarm_latency_threshold_seconds" {
   description = "Average HTTP request latency in seconds above which the latency alarm fires"
   type        = number
@@ -737,6 +815,50 @@ variable "alarm_memory_threshold_percent" {
   validation {
     condition     = var.alarm_memory_threshold_percent > 0 && var.alarm_memory_threshold_percent <= 100
     error_message = "alarm_memory_threshold_percent must be in (0, 100]."
+  }
+}
+
+variable "alarm_module_fail_open_threshold" {
+  description = "Policy module evaluations skipped because the module failed and its instance has on_error = allow (dry-run checks included), per 5-minute period, above which the module-fail-open alarm fires. 0 fires on any. Only created when guardian_modules_config is set."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.alarm_module_fail_open_threshold >= 0
+    error_message = "alarm_module_fail_open_threshold must be zero or positive."
+  }
+}
+
+variable "alarm_execution_failures_threshold" {
+  description = "Operator-side Guardian execution failures (PROVING_FAILED, NODE_UNAVAILABLE, CHAIN_INCONSISTENT, SEALING_FAILED, ACKNOWLEDGEMENT_FAILED) per 5-minute period above which the execution-failures alarm fires. 0 fires on any such failure."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.alarm_execution_failures_threshold >= 0
+    error_message = "alarm_execution_failures_threshold must not be negative."
+  }
+}
+
+variable "alarm_execution_observation_outage_threshold_seconds" {
+  description = "Seconds Guardian may be unable to observe the chain for a submitted execution before the execution-observation-outage alarm fires"
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.alarm_execution_observation_outage_threshold_seconds > 0
+    error_message = "alarm_execution_observation_outage_threshold_seconds must be positive."
+  }
+}
+
+variable "alarm_execution_reservation_age_threshold_seconds" {
+  description = "Age in seconds of the oldest active execution reservation above which the execution-reservation-age alarm fires. The default sits above 256 blocks of block time plus the execution lease, so a normal submitted execution settles first; raise it with guardian_execution_lease_secs or guardian_execution_expiration_horizon_blocks."
+  type        = number
+  default     = 1800
+
+  validation {
+    condition     = var.alarm_execution_reservation_age_threshold_seconds > 0
+    error_message = "alarm_execution_reservation_age_threshold_seconds must be positive."
   }
 }
 
@@ -886,4 +1008,191 @@ variable "github_deploy_stack_names" {
   description = "Stacks (stack_name values) the AWS Deploy workflow may roll out; scopes the deploy role to their ECR repositories, ECS services, task definitions, and task roles under the default resource naming"
   type        = list(string)
   default     = ["guardian", "guardian-prod"]
+}
+
+variable "guardian_execution_enabled" {
+  description = "Whether Guardian execution is on. true fails the plan unless guardian_tx_prover_url or guardian_tx_prover_url_secret_arn is set, so a deploy that lost the prover URL cannot quietly ship execution off. false turns execution off on purpose and refuses a configured prover. Unset infers it from whether a prover is configured, but fails the plan rather than delete the stack's existing managed prover URL secret."
+  type        = bool
+  default     = null
+}
+
+variable "guardian_tx_prover_url" {
+  description = "Remote transaction prover URL (GUARDIAN_TX_PROVER_URL): an http or https URL with a host and no userinfo, query or fragment, which the server refuses at startup. When set, Terraform creates a Secrets Manager secret holding it, since a private prover's hostname can be sensitive. Setting a prover is what turns Guardian execution on. Empty leaves execution off unless guardian_tx_prover_url_secret_arn is set."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "guardian_tx_prover_url_secret_arn" {
+  description = "Secrets Manager secret ARN holding the remote transaction prover URL, used instead of guardian_tx_prover_url. When the secret is encrypted with a customer-managed KMS key, the task execution role is also granted kms:Decrypt on that key. The task reads the secret's AWSCURRENT version at start, so after rotating it force a new deployment (aws ecs update-service --force-new-deployment)"
+  type        = string
+  default     = ""
+}
+
+variable "guardian_proving_enabled" {
+  description = "Optional override for GUARDIAN_PROVING_ENABLED. false is the kill switch: execution requests are refused while executions already in flight are still settled. Unset leaves the server default (on whenever a prover is configured)."
+  type        = bool
+  default     = null
+}
+
+variable "guardian_tx_prover_timeout_secs" {
+  description = "Optional override for GUARDIAN_TX_PROVER_TIMEOUT_SECS, the per-proof prover deadline (server default 300)"
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_tx_prover_timeout_secs == null ? true : (
+      var.guardian_tx_prover_timeout_secs >= 1 &&
+      var.guardian_tx_prover_timeout_secs <= 3600 &&
+      floor(var.guardian_tx_prover_timeout_secs) == var.guardian_tx_prover_timeout_secs
+    )
+    error_message = "guardian_tx_prover_timeout_secs must be a whole number between 1 and 3600."
+  }
+}
+
+variable "guardian_modules_config" {
+  description = "Path of the policy module catalog inside the server image, injected as GUARDIAN_MODULES_CONFIG. Empty runs without policy modules, except that a prod-stage server whose database holds module state then refuses to start unless guardian_modules_disabled is true. The published image carries no catalog: build an image FROM it that copies yours in, and deploy that image. The catalog is deploy configuration, so a change to it is a new image and a new task definition."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.guardian_modules_config == "" || startswith(var.guardian_modules_config, "/")
+    error_message = "guardian_modules_config must be an absolute path inside the image."
+  }
+}
+
+variable "guardian_modules_disabled" {
+  description = "Sets GUARDIAN_MODULES_DISABLED=true: lets a prod-stage server start without guardian_modules_config although its database holds policy module state, running no module on purpose (retiring modules). Without it that start is refused, so a lost catalog setting cannot silently run every account without its policies."
+  type        = bool
+  default     = false
+}
+
+variable "guardian_module_secret_names" {
+  description = "Secrets Manager secret names the policy module catalog references (auth.token_secret, tls.client_cert_secret, tls.client_key_secret and $secret params). The ECS task runtime role is granted secretsmanager:GetSecretValue on each, and kms:Decrypt on the customer-managed KMS key of any that has one (each secret must exist at plan time), and GUARDIAN_MODULE_SECRET_PROVIDER is set to aws so the dev stage reads them the same way as prod. The secrets themselves are created and rotated by the operator."
+  type        = list(string)
+  default     = []
+  validation {
+    condition = alltrue([
+      for name in var.guardian_module_secret_names : can(regex("^[A-Za-z0-9/_+=.@-]{1,512}$", name))
+    ])
+    error_message = "Each guardian_module_secret_names entry is a secret name of 1 to 512 letters, digits and /_+=.@- characters, not an ARN."
+  }
+  validation {
+    condition     = length(var.guardian_module_secret_names) == 0 || var.guardian_modules_config != ""
+    error_message = "guardian_module_secret_names needs guardian_modules_config: without a catalog nothing reads the secrets."
+  }
+}
+
+variable "guardian_execution_lease_secs" {
+  description = "Optional override for GUARDIAN_EXECUTION_LEASE_SECS, the execution lease length (server default 120, at most 3600)"
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_execution_lease_secs == null ? true : (
+      var.guardian_execution_lease_secs >= 1 &&
+      var.guardian_execution_lease_secs <= 3600 &&
+      floor(var.guardian_execution_lease_secs) == var.guardian_execution_lease_secs
+    )
+    error_message = "guardian_execution_lease_secs must be a whole number between 1 and 3600."
+  }
+}
+
+variable "guardian_execution_reconcile_interval_secs" {
+  description = "Optional override for GUARDIAN_EXECUTION_RECONCILE_INTERVAL_SECS (server default 30); the server requires it below the execution lease"
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_execution_reconcile_interval_secs == null ? true : (
+      var.guardian_execution_reconcile_interval_secs >= 1 &&
+      var.guardian_execution_reconcile_interval_secs <= 3599 &&
+      floor(var.guardian_execution_reconcile_interval_secs) == var.guardian_execution_reconcile_interval_secs
+    )
+    error_message = "guardian_execution_reconcile_interval_secs must be a whole number between 1 and 3599."
+  }
+  validation {
+    condition = (
+      coalesce(var.guardian_execution_reconcile_interval_secs, 30) <
+      coalesce(var.guardian_execution_lease_secs, 120)
+    )
+    error_message = "The execution reconcile interval must be below the execution lease, counting server defaults (interval 30, lease 120) for whichever is unset; the server refuses to start otherwise."
+  }
+}
+
+variable "guardian_execution_expiration_horizon_blocks" {
+  description = "Optional override for GUARDIAN_EXECUTION_EXPIRATION_HORIZON_BLOCKS (server default 512, at least 256)"
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_execution_expiration_horizon_blocks == null ? true : (
+      var.guardian_execution_expiration_horizon_blocks >= 256 &&
+      var.guardian_execution_expiration_horizon_blocks <= 65535 &&
+      floor(var.guardian_execution_expiration_horizon_blocks) == var.guardian_execution_expiration_horizon_blocks
+    )
+    error_message = "guardian_execution_expiration_horizon_blocks must be a whole number between 256 and 65535."
+  }
+}
+
+variable "guardian_execution_max_concurrent" {
+  description = "Optional override for GUARDIAN_EXECUTION_MAX_CONCURRENT, a memory safety bound on the executions one task holds at once (server default 64, a positive integer); raise it only with the task's memory"
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_execution_max_concurrent == null ? true : (
+      var.guardian_execution_max_concurrent >= 1 &&
+      floor(var.guardian_execution_max_concurrent) == var.guardian_execution_max_concurrent
+    )
+    error_message = "guardian_execution_max_concurrent must be a whole number of at least 1."
+  }
+}
+
+variable "guardian_execution_record_retention_days" {
+  description = "Optional override for GUARDIAN_EXECUTION_RECORD_RETENTION_DAYS, how long finished execution attempts are kept before the daily retention sweep deletes them (server default 30; 0 keeps them forever, otherwise at least 2)"
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_execution_record_retention_days == null ? true : (
+      (var.guardian_execution_record_retention_days == 0 || var.guardian_execution_record_retention_days >= 2) &&
+      floor(var.guardian_execution_record_retention_days) == var.guardian_execution_record_retention_days
+    )
+    error_message = "guardian_execution_record_retention_days must be 0 (keep forever) or a whole number of at least 2."
+  }
+}
+
+variable "guardian_tx_prover_max_concurrent" {
+  description = "Optional override for GUARDIAN_TX_PROVER_MAX_CONCURRENT, an optional limit on proofs one task has at the prover at once (unset by default, a positive integer when set). Set it for a shared or small prover; the prover sees this times the task count."
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_tx_prover_max_concurrent == null ? true : (
+      var.guardian_tx_prover_max_concurrent >= 1 &&
+      floor(var.guardian_tx_prover_max_concurrent) == var.guardian_tx_prover_max_concurrent
+    )
+    error_message = "guardian_tx_prover_max_concurrent must be a whole number of at least 1."
+  }
+}
+
+variable "guardian_execution_max_txs_per_batch" {
+  description = "Optional override for GUARDIAN_EXECUTION_MAX_TXS_PER_BATCH, the most Guardian-proved transactions of different accounts one submission carries as a proven batch (server default 1, which sends each alone; at most 4, the node's own max_txs_per_batch by default on node 0.18). Experimental: batching buys no fee or latency on the pinned protocol."
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_execution_max_txs_per_batch == null ? true : (
+      var.guardian_execution_max_txs_per_batch >= 1 &&
+      var.guardian_execution_max_txs_per_batch <= 4 &&
+      floor(var.guardian_execution_max_txs_per_batch) == var.guardian_execution_max_txs_per_batch
+    )
+    error_message = "guardian_execution_max_txs_per_batch must be a whole number from 1 to 4."
+  }
+}
+
+variable "guardian_execution_batch_window_ms" {
+  description = "Optional override for GUARDIAN_EXECUTION_BATCH_WINDOW_MS, how long the first transaction of a batch waits for others before the batch is sent (server default 1000, at most 5000). Used only when guardian_execution_max_txs_per_batch is above 1."
+  type        = number
+  default     = null
+  validation {
+    condition = var.guardian_execution_batch_window_ms == null ? true : (
+      var.guardian_execution_batch_window_ms >= 1 &&
+      var.guardian_execution_batch_window_ms <= 5000 &&
+      floor(var.guardian_execution_batch_window_ms) == var.guardian_execution_batch_window_ms
+    )
+    error_message = "guardian_execution_batch_window_ms must be a whole number from 1 to 5000."
+  }
 }

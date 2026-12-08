@@ -170,7 +170,10 @@ pub(crate) fn is_transient_multisig_error(error: &MultisigError) -> bool {
 
 /// `Connection` wraps endpoint parsing, TLS configuration, and actual
 /// connect failures indiscriminately; only the last class is worth another
-/// attempt, so the wrapped chain decides.
+/// attempt, so the wrapped chain decides. The match stays exhaustive, so it
+/// still names `PaginationDidNotTerminate`, deprecated since miden-client
+/// 0.17.1.
+#[allow(deprecated)]
 fn note_transport_link_evidence(cause: &(dyn Error + 'static)) -> StructuredEvidence {
     match cause.downcast_ref::<NoteTransportError>() {
         Some(NoteTransportError::Connection(inner)) => {
@@ -349,6 +352,18 @@ impl NodeRpcClient for RetryingNodeRpcClient {
     ) -> std::result::Result<ChainMmrInfo, RpcError> {
         self.execute(|| self.inner.sync_chain_mmr(current_block_height, upper_bound))
             .await
+    }
+
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+    ) -> std::result::Result<ChainMmrInfo, RpcError> {
+        self.execute(|| {
+            self.inner
+                .sync_chain_mmr_v2(current_block_height, upper_bound)
+        })
+        .await
     }
 
     async fn sync_notes(
@@ -803,6 +818,13 @@ mod tests {
         ) -> std::result::Result<ChainMmrInfo, RpcError> {
             unimplemented!()
         }
+        async fn sync_chain_mmr_v2(
+            &self,
+            _: BlockNumber,
+            _: SyncTarget,
+        ) -> std::result::Result<ChainMmrInfo, RpcError> {
+            unimplemented!()
+        }
         async fn sync_notes(
             &self,
             _: BlockNumber,
@@ -1032,8 +1054,8 @@ mod tests {
         async fn fetch_notes_page(
             &self,
             _: &[NoteTag],
-            _: Option<NoteTransportCursor>,
-            _: Option<NoteTransportCursor>,
+            cursor: Option<NoteTransportCursor>,
+            sync_to: Option<NoteTransportCursor>,
         ) -> std::result::Result<NoteTransportPage, NoteTransportError> {
             self.fetch_calls.fetch_add(1, Ordering::SeqCst);
             let remaining = self.failures_before_success.load(Ordering::SeqCst);
@@ -1042,15 +1064,15 @@ mod tests {
                     .store(remaining - 1, Ordering::SeqCst);
                 return Err((self.error)());
             }
-            let head = NoteTransportCursor {
-                nonce: 1,
+            let cursor = cursor.unwrap_or(NoteTransportCursor {
+                nonce: 0,
                 sequence: 0,
-            };
+            });
             Ok(NoteTransportPage {
                 notes: Vec::new(),
-                cursor: head,
+                cursor,
                 has_more: false,
-                sync_to: head,
+                sync_to: sync_to.unwrap_or(cursor),
             })
         }
     }
@@ -1095,9 +1117,6 @@ mod tests {
         ));
         assert!(!is_transient_note_transport_error(
             &NoteTransportError::Network("note not recognized by relay".to_string())
-        ));
-        assert!(!is_transient_note_transport_error(
-            &NoteTransportError::PaginationDidNotTerminate(64)
         ));
     }
 

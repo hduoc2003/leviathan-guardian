@@ -34,10 +34,12 @@ If a behavior changes in a lower layer, verify and propagate impact upward acros
 - `crates/miden-multisig-client`: Rust multisig SDK on top of Miden + GUARDIAN
 - `packages/miden-multisig-client`: TS multisig SDK on top of Miden + GUARDIAN
 - `crates/shared`: shared Rust primitives/utilities
+- `crates/guardian-module-sdk`: policy module SDK (published): the `guardian.module.v1` protocol, the `Module` trait, the `serve` gRPC harness, the conformance kit and the first-party policy kinds
 - `crates/qualification-driver`: Rust driver for the black-box qualification suite (not published; also the scenario-manifest validator both drivers read)
 - `qualification/`: scenario manifest, Compose stack and shell harness for the qualification suite (see `docs/QUALIFICATION.md`)
 - `spec/`: system and protocol-level behavior docs
 - `docs/`: contributor- and operator-facing documentation hub (start at `docs/CONCEPTS.md`)
+- `docs/rfcs/`: design decisions written for readers outside the team — upstream partners, integrators, public. The reviewable surface over `speckit/features/`; see `docs/rfcs/README.md`
 - `infra/`: Terraform for the AWS reference deployment
 - `examples/`: validation apps and reference flows
 
@@ -93,6 +95,10 @@ Use this when changing endpoints, payloads, status enums, signatures, or auth be
 - Maintain storage/metadata backend parity (filesystem/postgres where applicable).
 - Preserve canonicalization semantics (pending/candidate/canonical/discarded lifecycle).
 - Default local development/test backend is `filesystem` unless a task explicitly requires Postgres.
+- A new or changed per-account route that sessions may call follows the `guardian-session-routes` skill: the `SessionOperation` registry in `crates/shared` and its TypeScript copy, regenerated session test vectors, the operation passed to the account resolver, `SessionReadKind` for reads, both clients, and `spec/api.md`. New routes are wallet-only until they opt in.
+- Adding a metric: register it in `src/metrics/names.rs` (and any new label in `LABEL_ALLOWLIST`); a histogram needs a name ending in `_duration_seconds` or its own bucket rule in `src/metrics/recorder.rs` (the recorder test fails otherwise); add it to the CloudWatch export selectors in `infra/observability.tf` if operators need it there, and to `docs/guides/observability/grafana/dashboards/guardian.json` with a panel id and grid position no other panel uses.
+- When a diff changes a function listed in a `.agents/skills/verify-*/mirrored.txt`, run that skill's `check.sh`. Update the model if behaviour changed; run `check.sh --accept-drift` only after checking every drifted function is mechanical.
+- On hot request paths (per-request auth, session reads and the nonce poll, state reads, pushes), follow the `guardian-postgres-hot-path` skill: statements prepared once (Diesel DSL or `define_sql_function!`, never raw `sql_query`), one database call per request, no commit or per-request lock on a read, hot handler spans at `debug`, and a measurement before claiming a performance change.
 - Put tests compiled only with the `postgres` feature under a module path containing `postgres`. Mark live-database tests ignored; `scripts/test-postgres.sh` discovers the ignored tests using that module-path filter.
 - Keep shared server layers network-agnostic. Put Miden/EVM-specific logic in `src/network/*`, and dispatch from services/builders via account network config rather than embedding network-specific assumptions in shared modules.
 - Secret-bearing fields (keys, tokens, credential URLs, DB/RPC URLs) must use a wrapper from `src/secret/` (`FixedKey<N>`, `SecretBytes`, `SecretString`, `CredentialUrl`) — never bind a raw `String`/`Vec<u8>` to a config field or struct. Read-and-wrap in one expression. See `CONTRIBUTING.md` ("Secrets in server memory").
@@ -221,8 +227,9 @@ Common mappings:
 - Server or API behavior -> `spec/`, `docs/CONCEPTS.md`, SDK docs
 - Multisig SDK behavior -> `docs/MULTISIG_SDK.md`, `crates/miden-multisig-client/README.md`, `packages/miden-multisig-client/README.md`, `examples/demo`, `examples/web`, `examples/smoke-web`
 - Miden version support, cross-line breaking changes, data resets -> `docs/MIDEN_COMPATIBILITY.md` (facts live there; `docs/PRODUCTION.md` keeps operator steps and `docs/TROUBLESHOOTING.md` keeps symptoms)
-- New or changed public API, builder option, or config field on a published crate or package -> that crate's or package's own `README.md`, in the same PR. These READMEs are the crates.io and npm landing pages, so a field documented only in `docs/` is invisible to every consumer who never opens the repo. Published surfaces: `crates/shared`, `crates/client`, `crates/contracts`, `crates/miden-multisig-client`, `packages/guardian-client`, `packages/guardian-evm-client`, `packages/guardian-operator-client`, `packages/miden-multisig-client`. Keep relative links out of npm READMEs; they resolve only on GitHub.
+- New or changed public API, builder option, or config field on a published crate or package -> that crate's or package's own `README.md`, in the same PR. These READMEs are the crates.io and npm landing pages, so a field documented only in `docs/` is invisible to every consumer who never opens the repo. Published surfaces: `crates/shared`, `crates/client`, `crates/contracts`, `crates/guardian-module-sdk`, `crates/miden-multisig-client`, `packages/guardian-client`, `packages/guardian-evm-client`, `packages/guardian-operator-client`, `packages/miden-multisig-client`. Keep relative links out of npm READMEs; they resolve only on GitHub.
 - Operator/dashboard behavior -> `docs/DASHBOARD.md`, `docs/PRODUCTION.md`, `examples/operator-smoke-web`
+- Policy modules (catalog, pipeline, operator module routes, module protocol) -> `docs/guides/policy-modules/`, `docs/runbooks/policy-modules.md`, `docs/rfcs/0002-guardian-modules.md`, `crates/guardian-module-sdk/README.md`, `docs/DASHBOARD.md`
 - EVM proposal behavior -> `speckit/features/001-evm-proposal-support/`, `packages/guardian-evm-client`, `examples/evm-smoke-web`
 - Deployment, config, infrastructure, or secrets -> `docs/PRODUCTION.md`, `docs/architecture/infra.md`, `docs/runbooks/secrets.md`, `docs/SERVER_AWS_DEPLOY.md`, `infra/README.md`
 - Local dev or test startup -> `README.md`, `CONTRIBUTING.md`, relevant example README or quickstart

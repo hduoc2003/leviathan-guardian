@@ -108,9 +108,15 @@ pub enum CandidateOutcome {
     /// nor its expected new commitment, but not yet on enough consecutive
     /// ticks to discard; deferred for another confirmation.
     DivergenceDeferred,
-    /// Discarded because the account advanced past the candidate's base
-    /// state on-chain, making verification permanently unsatisfiable.
+    /// Parked (retained, or discarded when retention is off) because the
+    /// account advanced past the candidate's base state on-chain, making
+    /// verification permanently unsatisfiable.
     Diverged,
+    /// Parked (retained, or discarded when retention is off) because its
+    /// predecessor in the candidate queue (issue #17) was parked,
+    /// discarded, or abandoned: the stored state can no longer reach the
+    /// base this candidate builds on.
+    Orphaned,
     /// Discarded because the client abandoned it via the abandon-candidate
     /// endpoint (issue #319): the client knows its transaction will never
     /// land and releases the account instead of waiting out grace+retries.
@@ -143,6 +149,7 @@ impl CandidateOutcome {
             Self::GraceDeferred => "grace_deferred",
             Self::DivergenceDeferred => "divergence_deferred",
             Self::Diverged => "diverged",
+            Self::Orphaned => "orphaned",
             Self::Abandoned => "abandoned",
             Self::StaleBase => "stale_base",
             Self::Retained => "retained",
@@ -151,6 +158,66 @@ impl CandidateOutcome {
             Self::ReconcileExpired => "reconcile_expired",
         }
     }
+}
+
+/// Which credential a rejected per-account request carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthCredential {
+    Wallet,
+    Session,
+}
+
+impl AuthCredential {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wallet => "wallet",
+            Self::Session => "session",
+        }
+    }
+}
+
+/// Why a per-account request failed authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRejectionReason {
+    Replay,
+    Stale,
+    TimestampWindow,
+    InvalidSignature,
+    SessionInvalid,
+    NotCosigner,
+}
+
+impl AuthRejectionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Replay => "replay",
+            Self::Stale => "stale",
+            Self::TimestampWindow => "timestamp_window",
+            Self::InvalidSignature => "invalid_signature",
+            Self::SessionInvalid => "session_invalid",
+            Self::NotCosigner => "not_cosigner",
+        }
+    }
+}
+
+pub fn record_auth_rejection(credential: AuthCredential, reason: AuthRejectionReason) {
+    metrics::counter!(
+        super::names::AUTH_REJECTIONS_TOTAL,
+        super::names::LABEL_CREDENTIAL => credential.as_str(),
+        super::names::LABEL_REASON => reason.as_str()
+    )
+    .increment(1);
+}
+
+/// Counts one session read from a live session by its admission `kind` and
+/// `outcome`, both from closed sets in `coordination::read_records`.
+pub fn record_session_read(kind: &'static str, outcome: &'static str) {
+    metrics::counter!(
+        super::names::SESSION_READS_TOTAL,
+        super::names::LABEL_KIND => kind,
+        super::names::LABEL_OUTCOME => outcome
+    )
+    .increment(1);
 }
 
 /// Which connection pool a `guardian_db_pool_*` gauge describes. The
@@ -203,8 +270,9 @@ pub enum ReleaseSweepOutcome {
     ChainBehindStored,
     /// The commitment probe or the storage read failed, or the
     /// transaction history search failed for an account whose storage is
-    /// private (a public account falls through to the storage read);
-    /// deferred to a later visit.
+    /// private (a public account falls through to the storage read), or,
+    /// on a block watch visit, the storage read came from a block before
+    /// the observed one; deferred to a later visit.
     ProbeFailed,
 }
 
@@ -219,6 +287,81 @@ impl ReleaseSweepOutcome {
             Self::NoBinding => "no_binding",
             Self::ChainBehindStored => "chain_behind_stored",
             Self::ProbeFailed => "probe_failed",
+        }
+    }
+}
+
+/// What block watch made of one account update in a block
+/// (`guardian_block_watch_account_updates_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockWatchUpdateOutcome {
+    /// Not an account this server guards (unknown, released, or EVM).
+    NotGuarded,
+    /// Guarded, with a candidate in flight, and the account moved to that
+    /// candidate's post-state (its own transaction landed ahead of
+    /// promotion): left to the push path. A move no candidate explains is
+    /// an observation like any other.
+    SkippedPendingCandidate,
+    /// The account moved to the state this server holds (its own
+    /// transaction landed): nothing to do.
+    AtStored,
+    /// The account moved to an earlier state of its own (the post-state of
+    /// one of its canonical deltas): an old transaction of the account's,
+    /// replayed or behind an optimistic commit. Nothing to do.
+    OwnHistory,
+    /// Guarded but no state is stored yet (a first configuration that has
+    /// not finished).
+    UnfinishedConfiguration,
+    /// The account moved to a state this server does not hold: an
+    /// observation was recorded for the release detectors.
+    Observed,
+    /// The entry could not be read (an account ID or commitment this
+    /// server does not understand): one walk of the release sweep
+    /// rotation was requested to cover it.
+    Undecodable,
+}
+
+impl BlockWatchUpdateOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotGuarded => "not_guarded",
+            Self::SkippedPendingCandidate => "skipped_pending_candidate",
+            Self::AtStored => "at_stored",
+            Self::OwnHistory => "own_history",
+            Self::UnfinishedConfiguration => "unfinished_configuration",
+            Self::Observed => "observed",
+            Self::Undecodable => "undecodable",
+        }
+    }
+}
+
+/// Outcome of one visit of a block watch observation
+/// (`guardian_block_watch_observation_visits_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockWatchVisitOutcome {
+    /// The account was checked; the observation is done.
+    Checked,
+    /// A chain read failed; the observation is retried later.
+    Deferred,
+    /// The account cannot be judged yet (its own candidate in flight, or a
+    /// confirmation streak open); the observation waits without spending
+    /// an attempt.
+    Waiting,
+    /// The visit failed (storage error, failed release write); retried.
+    Failed,
+    /// The observation ran out of attempts and was dropped, with one walk
+    /// of the release sweep rotation recorded to cover the account.
+    Dropped,
+}
+
+impl BlockWatchVisitOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Checked => "checked",
+            Self::Deferred => "deferred",
+            Self::Waiting => "waiting",
+            Self::Failed => "failed",
+            Self::Dropped => "dropped",
         }
     }
 }
@@ -265,6 +408,7 @@ mod tests {
             CandidateOutcome::GraceDeferred.as_str(),
             CandidateOutcome::DivergenceDeferred.as_str(),
             CandidateOutcome::Diverged.as_str(),
+            CandidateOutcome::Orphaned.as_str(),
             CandidateOutcome::Abandoned.as_str(),
             CandidateOutcome::StaleBase.as_str(),
             CandidateOutcome::Retained.as_str(),

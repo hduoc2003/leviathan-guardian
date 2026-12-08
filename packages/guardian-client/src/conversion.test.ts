@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import {
   fromServerCanonicalNonce,
@@ -236,7 +237,49 @@ describe('conversion', () => {
 
       expect(result.newCommitment).toBeUndefined();
       expect(result.deltaPayload.metadata).toBeUndefined();
+      expect(result.deltaPayload.transactionRequest).toBeUndefined();
       expect(result.ackSig).toBeUndefined();
+    });
+
+    it('round-trips the stored transaction request from a read back into a push', () => {
+      const envelope = { format_version: 1, protocol_line: '0.17', checksum: '0xabc', bytes: 'AQID' };
+      const server: ServerDeltaObject = {
+        account_id: '0xaccount',
+        nonce: 1,
+        prev_commitment: '0xprev',
+        delta_payload: {
+          tx_summary: { data: 'base64data' },
+          signatures: [],
+          transaction_request: envelope,
+        },
+        status: { status: 'pending', timestamp: '2024-01-01T00:00:00Z', proposer_id: '0xp', cosigner_sigs: [] },
+      };
+
+      const fetched = fromServerDeltaObject(server);
+      expect(fetched.deltaPayload.transactionRequest).toEqual(envelope);
+
+      const reposted = toServerDeltaProposalRequest({
+        accountId: fetched.accountId,
+        nonce: fetched.nonce,
+        deltaPayload: fetched.deltaPayload,
+      });
+      expect(reposted.delta_payload.transaction_request).toEqual(envelope);
+    });
+
+    it('refuses a stored transaction request with a missing field', () => {
+      const server = {
+        account_id: '0xaccount',
+        nonce: 1,
+        prev_commitment: '0xprev',
+        delta_payload: {
+          tx_summary: { data: 'base64data' },
+          signatures: [],
+          transaction_request: { format_version: 1, protocol_line: '0.17', bytes: 'AQID' },
+        },
+        status: { status: 'pending', timestamp: '2024-01-01T00:00:00Z', proposer_id: '0xp', cosigner_sigs: [] },
+      } as unknown as ServerDeltaObject;
+
+      expect(() => fromServerDeltaObject(server)).toThrow(/invalid checksum/);
     });
 
     it('converts StateObject', () => {
@@ -359,6 +402,45 @@ describe('conversion', () => {
       });
     });
 
+    it('carries per-signer schemes in ProposalMetadata both ways (issue #563)', () => {
+      const server: ServerProposalMetadata = {
+        proposal_type: 'add_signer',
+        target_threshold: 2,
+        signer_commitments: ['0x1', '0x2'],
+        signer_schemes: ['falcon', 'ecdsa'],
+      };
+      const meta = fromServerProposalMetadata(server);
+      expect(meta.signerSchemes).toEqual(['falcon', 'ecdsa']);
+      expect(toServerProposalMetadata(meta).signer_schemes).toEqual(['falcon', 'ecdsa']);
+
+      // Absent on the wire stays absent: single-scheme proposals are unchanged.
+      const legacy = toServerProposalMetadata(
+        fromServerProposalMetadata({ proposal_type: 'add_signer', signer_commitments: ['0x1'] }),
+      );
+      expect(JSON.parse(JSON.stringify(legacy))).toEqual({
+        proposal_type: 'add_signer',
+        signer_commitments: ['0x1'],
+      });
+    });
+
+    it('passes a per-signer-scheme Miden auth through ConfigureRequest unchanged', () => {
+      const auth = {
+        Miden: {
+          cosigners: [
+            { commitment: '0x1', scheme: 'falcon' as const },
+            { commitment: '0x2', scheme: 'ecdsa' as const },
+          ],
+          guardian_scheme: 'ecdsa' as const,
+        },
+      };
+      const result = toServerConfigureRequest({
+        accountId: '0xaccount',
+        auth,
+        initialState: { data: 'statedata', accountId: '0xaccount' },
+      });
+      expect(result.auth).toEqual(auth);
+    });
+
     it('converts ConfigureRequest', () => {
       const req: ConfigureRequest = {
         accountId: '0xaccount',
@@ -393,6 +475,23 @@ describe('conversion', () => {
       expect(result.delta_payload.tx_summary.data).toBe('base64data');
       expect(result.delta_payload.signatures[0].signer_id).toBe('0xsig');
       expect(result.delta_payload.metadata?.proposal_type).toBe('add_signer');
+      expect('base_commitment' in result.delta_payload).toBe(false);
+    });
+
+    it('carries the base a proposal was built on in its payload', () => {
+      const base = '0x' + 'c'.repeat(64);
+      const result = toServerDeltaProposalRequest({
+        accountId: '0xaccount',
+        nonce: 6,
+        deltaPayload: {
+          txSummary: { data: 'base64data' },
+          signatures: [],
+          baseCommitment: base,
+        },
+      });
+
+      expect(result.delta_payload.base_commitment).toBe(base);
+      expect(Object.keys(result)).toEqual(['account_id', 'nonce', 'delta_payload']);
     });
 
     it('converts SignProposalRequest', () => {
@@ -503,7 +602,7 @@ describe('conversion', () => {
       expect(result.salt).toBe(original.salt);
     });
 
-    it('chainAnchor survives roundtrip as chain_anchor on the wire', () => {
+    it('a legacy chainAnchor survives roundtrip as chain_anchor on the wire', () => {
       const original: ProposalMetadata = {
         proposalType: 'add_signer',
         targetThreshold: 2,
@@ -516,6 +615,22 @@ describe('conversion', () => {
 
       const result = fromServerProposalMetadata(server);
       expect(result.chainAnchor).toBe('bW9jay1jaGFpbi1hbmNob3I=');
+    });
+
+    it('boundBlockNum survives roundtrip as bound_block_num on the wire', () => {
+      const original: ProposalMetadata = {
+        proposalType: 'add_signer',
+        targetThreshold: 2,
+        signerCommitments: ['0xabc'],
+        boundBlockNum: 42,
+      };
+
+      const server = toServerProposalMetadata(original);
+      expect(server.bound_block_num).toBe(42);
+      expect(server.chain_anchor).toBeUndefined();
+
+      const result = fromServerProposalMetadata(server);
+      expect(result.boundBlockNum).toBe(42);
     });
 
     it('p2id noteType survives roundtrip as note_type on the wire (issue #322)', () => {
@@ -551,6 +666,21 @@ describe('conversion', () => {
       const result = fromServerProposalMetadata(server);
       expect(result.reclaimHeight).toBe(12345);
       expect(result.timelockHeight).toBe(700);
+    });
+
+    describe('shared proposal metadata wire sample (issue #538)', () => {
+      const fixture = JSON.parse(
+        readFileSync(
+          new URL('../../../fixtures/miden-multisig-client/proposal-metadata-wire.json', import.meta.url),
+          'utf-8',
+        ),
+      ) as Record<'current' | 'legacy', { wire: ServerProposalMetadata; guardian: ProposalMetadata }>;
+      const onTheWire = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+
+      it.each(['current', 'legacy'] as const)('maps the %s sample both ways', (sample) => {
+        expect(onTheWire(fromServerProposalMetadata(fixture[sample].wire))).toEqual(fixture[sample].guardian);
+        expect(onTheWire(toServerProposalMetadata(fixture[sample].guardian))).toEqual(fixture[sample].wire);
+      });
     });
   });
 });

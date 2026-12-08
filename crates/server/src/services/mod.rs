@@ -1,15 +1,28 @@
+use crate::coordination::read_records::{HeadRead, PrefetchedHead, ReadRule};
 use crate::error::{GuardianError, Result};
-use crate::metadata::auth::{Credentials, MAX_TIMESTAMP_SKEW_MS};
+use crate::metadata::SessionFloorOutcome;
+use crate::metadata::auth::{
+    Credentials, MAX_TIMESTAMP_SKEW_MS, RequestAuthFormat, SESSION_NONCE_FUTURE_MS,
+    SESSION_READ_SKEW_MS, TimestampWindow,
+};
 use crate::metadata::{AccountMetadata, LEGACY_ACCOUNT_AUTH_FLOOR};
+use crate::metrics::labels::{
+    AuthCredential, AuthRejectionReason, record_auth_rejection, record_session_read,
+};
 use crate::state::AppState;
 use crate::storage::StorageBackend;
 use base64::Engine;
+use guardian_shared::auth_request_message::AuthRequestMessage;
+use guardian_shared::session_request::{ReplayPolicy, SessionOperation, SessionRequestEnvelope};
 use serde_json::Value;
 use std::sync::Arc;
 
 mod abandon_candidate;
 pub mod account_status;
+pub(crate) mod ack_delta_internal;
+pub mod candidate_chain;
 mod configure_account;
+mod create_session;
 mod dashboard_account_delta_detail;
 mod dashboard_account_deltas;
 mod dashboard_account_proposals;
@@ -21,18 +34,27 @@ mod dashboard_info;
 mod dashboard_pagination;
 mod dashboard_stats;
 mod delta_commit;
+pub mod execute_proposal;
+pub mod execution_codec;
+pub mod execution_status;
 mod get_canonical_nonce;
 mod get_delta;
 mod get_delta_history;
 mod get_delta_proposal;
 mod get_delta_proposals;
 mod get_delta_since;
+mod get_policies;
 mod get_state;
+mod get_state_tail;
 mod lookup_account;
+mod multisig_admission;
 pub mod pause_account;
+pub(crate) mod proposal_signature;
 mod push_delta;
 mod push_delta_proposal;
 pub mod release_on_switch;
+mod revoke_all_sessions;
+mod revoke_session;
 mod sign_delta_proposal;
 mod status;
 pub mod unpause_account;
@@ -45,6 +67,7 @@ pub use crate::jobs::canonicalization::{
     process_canonicalizations_now, start_canonicalization_worker,
 };
 pub use configure_account::{ConfigureAccountParams, ConfigureAccountResult, configure_account};
+pub use create_session::{CreateSessionParams, CreateSessionResult, create_session};
 pub use dashboard_account_delta_detail::{
     DashboardDeltaDetail, DetailIncludeFlags, get_account_delta_detail,
 };
@@ -91,16 +114,23 @@ pub use get_delta_proposals::{
     GetDeltaProposalsParams, GetDeltaProposalsResult, get_delta_proposals,
 };
 pub use get_delta_since::{GetDeltaSinceParams, GetDeltaSinceResult, get_delta_since};
+pub use get_policies::{GetPoliciesParams, GetPoliciesResult, get_policies};
 pub use get_state::{GetStateParams, GetStateResult, get_state};
+pub use get_state_tail::{GetStateTailParams, QueuedCandidate, StateTail, get_state_tail};
 pub use lookup_account::{LookupAccountParams, LookupAccountResult, lookup_account};
 pub use push_delta::{PushDeltaParams, PushDeltaResult, push_delta};
 pub use push_delta_proposal::{
-    PushDeltaProposalParams, PushDeltaProposalResult, push_delta_proposal,
+    CheckProposalResult, PushDeltaProposalParams, PushDeltaProposalResult, check_proposal,
+    push_delta_proposal,
 };
+pub use revoke_all_sessions::{
+    RevokeAllSessionsParams, RevokeAllSessionsResult, revoke_all_sessions,
+};
+pub use revoke_session::{RevokeSessionParams, RevokeSessionResult, revoke_session};
 pub use sign_delta_proposal::{
     SignDeltaProposalParams, SignDeltaProposalResult, sign_delta_proposal,
 };
-pub use status::{StatusResponse, build_status};
+pub use status::{ExecutionStatus, SessionsStatus, StatusResponse, build_status};
 
 #[derive(Clone)]
 pub struct ResolvedAccount {
@@ -119,20 +149,400 @@ impl std::fmt::Debug for ResolvedAccount {
     }
 }
 
-#[tracing::instrument(
-    level = "debug",
-    skip(state, creds),
-    fields(account_id = %crate::account_address::display(account_id))
-)]
+/// Resolves an account and authenticates a request on a wallet-only route.
+///
+/// Session (delegated-signer) credentials are denied by default: a route
+/// accepts them only by calling [`resolve_account_allowing_session`]. Routes
+/// added later, and gRPC methods without an HTTP twin, are wallet-only until
+/// they opt in.
 pub async fn resolve_account(
     state: &AppState,
     account_id: &str,
     creds: &Credentials,
 ) -> Result<ResolvedAccount> {
-    let metadata = state
-        .metadata
-        .get(account_id)
+    resolve_account_with(
+        state,
+        account_id,
+        creds,
+        RouteAccess::WalletOnly,
+        MetadataRead::Authoritative,
+    )
+    .await
+}
+
+/// Resolves an account and authenticates a request on a session-eligible
+/// route: reads, proposal list/get, proposal create/sign, delta pushes,
+/// execution requests and status reads (FR-008 of issue #219). The wallet may always sign these too.
+pub async fn resolve_account_allowing_session(
+    state: &AppState,
+    account_id: &str,
+    creds: &Credentials,
+    operation: SessionOperation,
+) -> Result<ResolvedAccount> {
+    resolve_account_with(
+        state,
+        account_id,
+        creds,
+        RouteAccess::Session(operation),
+        MetadataRead::Authoritative,
+    )
+    .await
+}
+
+/// [`resolve_account_allowing_session`] for read routes: the account's
+/// metadata may come from a cached copy at or above the version the database
+/// reported after the request's last wait (a session read re-reads it with
+/// the session), so a signer removal committed before that point refuses the
+/// request and one committed after it is honored on the next request. Routes
+/// that write must use [`resolve_account_allowing_session`].
+pub async fn resolve_account_for_read(
+    state: &AppState,
+    account_id: &str,
+    creds: &Credentials,
+    operation: SessionOperation,
+) -> Result<ResolvedAccount> {
+    debug_assert_eq!(operation.replay_policy(), ReplayPolicy::Read);
+    resolve_account_with(
+        state,
+        account_id,
+        creds,
+        RouteAccess::Session(operation),
+        MetadataRead::ValidatedCopy,
+    )
+    .await
+}
+
+/// [`resolve_account_for_read`] for the canonical nonce poll: a session read
+/// admitted in one database call also brings the canonical state head.
+pub async fn resolve_account_for_head_read(
+    state: &AppState,
+    account_id: &str,
+    creds: &Credentials,
+) -> Result<(ResolvedAccount, PrefetchedHead)> {
+    resolve_account_with_head(
+        state,
+        account_id,
+        creds,
+        RouteAccess::Session(SessionOperation::GetCanonicalNonce),
+        MetadataRead::ValidatedCopy,
+        HeadRead::Include,
+    )
+    .await
+}
+
+/// A session read: the window and the signature over the request's envelope
+/// are checked without the database, then one call looks up the account's
+/// metadata version and the session and admits the read by its rule
+/// ([`SessionReadKind`]): once, or every time inside its window. The metadata comes from the store's
+/// copy at that version, and the grant is checked as for every session
+/// request. A read admitted before an ownership check refuses it stays recorded; it
+/// was not a request its signer could use anyway.
+async fn resolve_unique_session_read(
+    state: &AppState,
+    account_id: &str,
+    creds: &Credentials,
+    operation: SessionOperation,
+    head: HeadRead,
+) -> Result<(ResolvedAccount, PrefetchedHead)> {
+    use crate::coordination::read_records::{
+        InactiveSession, SessionReadAdmission, SessionReadRequest,
+    };
+
+    let kind = SessionReadKind::of(operation);
+    let request_timestamp = validate_request_timestamp_in(state, account_id, creds, kind.window())
+        .inspect_err(|_| {
+            record_auth_rejection(
+                AuthCredential::Session,
+                AuthRejectionReason::TimestampWindow,
+            )
+        })?;
+    let (pubkey_hex, signature_hex, _) = creds.as_signature().ok_or_else(|| {
+        GuardianError::AuthenticationFailed("Session requests require signature credentials".into())
+    })?;
+    let session_public_key = crate::session::credential_public_key(pubkey_hex)?;
+    let message = AuthRequestMessage::from_account_id_hex(
+        account_id,
+        request_timestamp,
+        creds.request_payload().clone(),
+    )
+    .map_err(GuardianError::AuthenticationFailed)?;
+    let envelope = SessionRequestEnvelope::new(creds.transport(), operation, &message);
+    crate::session::verify_signature_bytes(
+        &session_public_key,
+        signature_hex,
+        &envelope.to_bytes(),
+    )
+    .inspect_err(|_| {
+        record_auth_rejection(
+            AuthCredential::Session,
+            AuthRejectionReason::InvalidSignature,
+        )
+    })?;
+
+    let rule = kind.rule(&envelope, &session_public_key);
+    let admission = state
+        .miden_sessions
+        .read_records()
+        .admit_session_read(
+            &StateSessionReadLookups { state },
+            SessionReadRequest {
+                account_id,
+                session_key: crate::session::store_key(&session_public_key),
+                rule,
+                timestamp_ms: request_timestamp,
+                clock: state.clock.as_ref(),
+                head,
+            },
+        )
         .await
+        .map_err(|e| read_record_error(account_id, e))?;
+    let (metadata_version, subject, outcome, prefetched_head) = match admission {
+        SessionReadAdmission::AccountNotFound => {
+            return Err(GuardianError::AccountNotFound(account_id.to_string()));
+        }
+        SessionReadAdmission::Inactive(status) => {
+            record_auth_rejection(AuthCredential::Session, AuthRejectionReason::SessionInvalid);
+            return Err(match status {
+                InactiveSession::Revoked => GuardianError::SessionRevoked,
+                InactiveSession::Expired => GuardianError::SessionExpired,
+                InactiveSession::Unknown => {
+                    GuardianError::AuthenticationFailed("Unknown session key".to_string())
+                }
+            });
+        }
+        SessionReadAdmission::Live {
+            metadata_version,
+            subject,
+            outcome,
+            head,
+        } => (metadata_version, subject, outcome, head),
+    };
+    let session = crate::session::MidenSession::from_subject(subject).ok_or_else(|| {
+        record_auth_rejection(AuthCredential::Session, AuthRejectionReason::SessionInvalid);
+        GuardianError::AuthenticationFailed("Unknown session key".to_string())
+    })?;
+
+    let metadata = match metadata_version {
+        Some(version) => state.metadata.get_for_read_at(account_id, version).await,
+        None => state.metadata.get_for_read(account_id).await,
+    }
+    .map_err(|e| GuardianError::StorageError(format!("Failed to check account: {e}")))?
+    .ok_or_else(|| GuardianError::AccountNotFound(account_id.to_string()))?;
+    if metadata.network_config.is_evm()
+        || matches!(metadata.auth, crate::metadata::Auth::EvmEcdsa { .. })
+    {
+        return Err(GuardianError::UnsupportedForNetwork {
+            network: "evm".to_string(),
+            operation: "delta_api".to_string(),
+        });
+    }
+    let signer_commitment = check_session_grant(state, account_id, &metadata, session)?;
+    admit_read_record(state, account_id, request_timestamp, rule, outcome)?;
+    Ok((
+        ResolvedAccount {
+            metadata,
+            storage: state.storage.clone(),
+            signer_commitment,
+        },
+        prefetched_head,
+    ))
+}
+
+/// How a session read is admitted. The canonical nonce poll is accepted every
+/// time it is presented inside a window of [`SESSION_READ_SKEW_MS`] behind and
+/// [`SESSION_NONCE_FUTURE_MS`] ahead of server time: a copy reveals only when
+/// the account changes, and recording every poll would make the most frequent
+/// request a durable write. Every other session read is admitted once,
+/// fleet-wide, inside [`SESSION_READ_SKEW_MS`] either side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionReadKind {
+    Recorded,
+    WindowOnly,
+}
+
+impl SessionReadKind {
+    fn of(operation: SessionOperation) -> Self {
+        match operation {
+            SessionOperation::GetCanonicalNonce => Self::WindowOnly,
+            SessionOperation::GetState
+            | SessionOperation::GetStateTail
+            | SessionOperation::GetDelta
+            | SessionOperation::GetDeltaSince
+            | SessionOperation::GetDeltaHistory
+            | SessionOperation::GetDeltaProposals
+            | SessionOperation::GetDeltaProposal
+            | SessionOperation::GetDeltaProposalExecution
+            | SessionOperation::GetCurrentExecution
+            | SessionOperation::GetPolicies
+            | SessionOperation::CheckDeltaProposal
+            | SessionOperation::PushDelta
+            | SessionOperation::PushDeltaProposal
+            | SessionOperation::SignDeltaProposal
+            | SessionOperation::ExecuteDeltaProposal => Self::Recorded,
+        }
+    }
+
+    fn window(self) -> TimestampWindow {
+        match self {
+            Self::Recorded => TimestampWindow::symmetric(SESSION_READ_SKEW_MS),
+            Self::WindowOnly => TimestampWindow {
+                past_ms: SESSION_READ_SKEW_MS,
+                future_ms: SESSION_NONCE_FUTURE_MS,
+            },
+        }
+    }
+
+    fn rule(self, envelope: &SessionRequestEnvelope, session_public_key: &[u8]) -> ReadRule {
+        match self {
+            Self::Recorded => ReadRule::Record {
+                key: envelope.record_key(session_public_key),
+                skew_ms: SESSION_READ_SKEW_MS,
+            },
+            Self::WindowOnly => ReadRule::WindowOnly(self.window()),
+        }
+    }
+}
+
+fn read_record_error(account_id: &str, error: String) -> GuardianError {
+    tracing::error!(account_id = %crate::account_address::display(account_id), error = %error, "Failed to admit session read");
+    GuardianError::StorageError(format!("Failed to admit session read: {error}"))
+}
+
+/// Accepts a session read its rule admitted. A copy of one already
+/// admitted, or one at or below the fence, is a replay; one that left its
+/// window while it waited is `timestamp_out_of_window`.
+fn admit_read_record(
+    state: &AppState,
+    account_id: &str,
+    request_timestamp: i64,
+    rule: ReadRule,
+    outcome: crate::coordination::ReadRecordOutcome,
+) -> Result<()> {
+    use crate::coordination::ReadRecordOutcome;
+    record_session_read(rule.kind(), outcome.as_str());
+    let reason = match outcome {
+        ReadRecordOutcome::Recorded | ReadRecordOutcome::Served => return Ok(()),
+        ReadRecordOutcome::OutsideWindow => {
+            record_auth_rejection(
+                AuthCredential::Session,
+                AuthRejectionReason::TimestampWindow,
+            );
+            return Err(late_request(state, request_timestamp, rule.window()));
+        }
+        ReadRecordOutcome::Duplicate => AuthRejectionReason::Replay,
+        ReadRecordOutcome::Stale => AuthRejectionReason::Stale,
+    };
+    record_auth_rejection(AuthCredential::Session, reason);
+    tracing::warn!(
+        account_id = %crate::account_address::display(account_id),
+        request_timestamp = %request_timestamp,
+        outcome = ?outcome,
+        "Replay rejected: session read already admitted or outside its window at admission"
+    );
+    Err(GuardianError::AuthenticationReplay)
+}
+
+/// State head, account and session lookups for stores that admit session
+/// reads locally.
+struct StateSessionReadLookups<'a> {
+    state: &'a AppState,
+}
+
+#[async_trait::async_trait]
+impl crate::coordination::read_records::SessionReadLookups for StateSessionReadLookups<'_> {
+    async fn head(
+        &self,
+        account_id: &str,
+    ) -> std::result::Result<Option<crate::state_object::StateHead>, String> {
+        match self.state.storage.pull_state_head(account_id).await {
+            Ok(head) => Ok(Some(head)),
+            Err(error) if crate::storage::is_storage_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn account_exists(&self, account_id: &str) -> std::result::Result<bool, String> {
+        Ok(self
+            .state
+            .metadata
+            .get_for_read(account_id)
+            .await?
+            .is_some())
+    }
+
+    async fn session(
+        &self,
+        key: &crate::coordination::SessionKey,
+    ) -> std::result::Result<crate::coordination::read_records::SessionStatus, String> {
+        self.state
+            .miden_sessions
+            .status(key, self.state.clock.now())
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Whether a per-account route accepts session credentials, and as which
+/// signed operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteAccess {
+    WalletOnly,
+    Session(SessionOperation),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataRead {
+    Authoritative,
+    ValidatedCopy,
+}
+
+async fn resolve_account_with(
+    state: &AppState,
+    account_id: &str,
+    creds: &Credentials,
+    access: RouteAccess,
+    metadata_read: MetadataRead,
+) -> Result<ResolvedAccount> {
+    resolve_account_with_head(
+        state,
+        account_id,
+        creds,
+        access,
+        metadata_read,
+        HeadRead::Skip,
+    )
+    .await
+    .map(|(resolved, _)| resolved)
+}
+
+#[tracing::instrument(
+    level = "debug",
+    skip(state, creds),
+    fields(account_id = %crate::account_address::display(account_id))
+)]
+async fn resolve_account_with_head(
+    state: &AppState,
+    account_id: &str,
+    creds: &Credentials,
+    access: RouteAccess,
+    metadata_read: MetadataRead,
+    head: HeadRead,
+) -> Result<(ResolvedAccount, PrefetchedHead)> {
+    if creds.auth_format() == RequestAuthFormat::LegacySession {
+        return Err(GuardianError::UnsupportedAuthVersion);
+    }
+    if creds.auth_format() == RequestAuthFormat::Session
+        && let RouteAccess::Session(operation) = access
+        && operation.replay_policy() == ReplayPolicy::Read
+    {
+        return resolve_unique_session_read(state, account_id, creds, operation, head).await;
+    }
+
+    let metadata = match metadata_read {
+        MetadataRead::Authoritative => state.metadata.get(account_id).await,
+        MetadataRead::ValidatedCopy => state.metadata.get_for_read(account_id).await,
+    };
+    let metadata = metadata
         .map_err(|e| {
             tracing::error!(
                 account_id = %crate::account_address::display(account_id),
@@ -143,7 +553,14 @@ pub async fn resolve_account(
         })?
         .ok_or_else(|| GuardianError::AccountNotFound(account_id.to_string()))?;
 
-    let request_timestamp = validate_request_timestamp(state, account_id, creds)?;
+    let credential = if creds.auth_format() == RequestAuthFormat::Session {
+        AuthCredential::Session
+    } else {
+        AuthCredential::Wallet
+    };
+    let window_ms = MAX_TIMESTAMP_SKEW_MS;
+    let request_timestamp = validate_request_timestamp(state, account_id, creds, window_ms)
+        .inspect_err(|_| record_auth_rejection(credential, AuthRejectionReason::TimestampWindow))?;
 
     if metadata.network_config.is_evm()
         || matches!(metadata.auth, crate::metadata::Auth::EvmEcdsa { .. })
@@ -154,82 +571,371 @@ pub async fn resolve_account(
         });
     }
 
-    let signer_commitment = metadata.auth.verify(account_id, creds).map_err(|e| {
-        tracing::warn!(
-            account_id = %crate::account_address::display(account_id),
-            error = %e,
-            "Authentication failed in resolve_account"
-        );
-        GuardianError::AuthenticationFailed(e)
-    })?;
+    let (signer_commitment, floor_key) = if creds.auth_format() == RequestAuthFormat::Session {
+        let RouteAccess::Session(operation) = access else {
+            let message = auth_request_word(account_id, creds)?;
+            return Err(reject_session_credentials(state, creds, message).await);
+        };
+        let verified =
+            verify_session_request(state, account_id, &metadata, creds, operation).await?;
+        (
+            verified.signer_commitment,
+            crate::session::replay_floor_key(&verified.session_public_key),
+        )
+    } else {
+        let signer_commitment = metadata.auth.verify(account_id, creds).map_err(|e| {
+            record_auth_rejection(credential, AuthRejectionReason::InvalidSignature);
+            tracing::warn!(
+                account_id = %crate::account_address::display(account_id),
+                error = %e,
+                "Authentication failed in resolve_account"
+            );
+            GuardianError::AuthenticationFailed(e)
+        })?;
+        (signer_commitment.clone(), signer_commitment)
+    };
 
-    consume_auth_timestamp(state, account_id, &signer_commitment, request_timestamp).await?;
+    consume_auth_timestamp(state, account_id, &floor_key, request_timestamp, window_ms).await?;
 
     let storage = state.storage.clone();
 
-    Ok(ResolvedAccount {
-        metadata,
-        storage,
+    Ok((
+        ResolvedAccount {
+            metadata,
+            storage,
+            signer_commitment,
+        },
+        PrefetchedHead::NotRead,
+    ))
+}
+
+/// Authenticates delegated-signer credentials on a wallet-only route that
+/// does not go through [`resolve_account`] (`/configure`, `/state/lookup`,
+/// `/session/revoke-all`) and returns the error to reject them with:
+/// `wallet_signature_required` once the delegated signature over `message`
+/// verifies and the session is live, otherwise the authentication error.
+/// Never returns success.
+pub(crate) async fn reject_session_credentials(
+    state: &AppState,
+    creds: &Credentials,
+    message: miden_protocol::Word,
+) -> GuardianError {
+    match authenticate_delegated_signer(state, creds, &message.as_bytes()).await {
+        Ok(_) => GuardianError::WalletSignatureRequired,
+        Err(error) => error,
+    }
+}
+
+/// Verifies a delegated signer's signature over `message`, then returns its
+/// session public key and live session, so a signature that does not verify
+/// never reaches the session store. The grant's origin is shown to the user
+/// by the wallet and is not checked against the request: a page that holds
+/// the key can send its requests from anywhere.
+async fn authenticate_delegated_signer(
+    state: &AppState,
+    creds: &Credentials,
+    message: &[u8],
+) -> Result<(
+    [u8; guardian_shared::session_grant::SESSION_PUBLIC_KEY_LEN],
+    crate::session::MidenSession,
+)> {
+    let (pubkey_hex, signature_hex, _) = creds.as_signature().ok_or_else(|| {
+        GuardianError::AuthenticationFailed("Session requests require signature credentials".into())
+    })?;
+    let session_public_key = crate::session::credential_public_key(pubkey_hex)?;
+    crate::session::verify_signature_bytes(&session_public_key, signature_hex, message)
+        .inspect_err(|_| {
+            record_auth_rejection(
+                AuthCredential::Session,
+                AuthRejectionReason::InvalidSignature,
+            )
+        })?;
+    let session = state
+        .miden_sessions
+        .find(&session_public_key, state.clock.now())
+        .await
+        .inspect_err(|_| {
+            record_auth_rejection(AuthCredential::Session, AuthRejectionReason::SessionInvalid)
+        })?;
+    Ok((session_public_key, session))
+}
+
+/// Authenticates a request signed by a delegated signer: verifies the P-256
+/// signature over the version 2 envelope of this request (its transport, the
+/// route's operation, and the `AuthRequestMessage` a wallet would sign),
+/// resolves the session to its grant, re-checks that the grant still names
+/// this Guardian and its network, and that its signer cosigns the account.
+///
+/// A signature made for another operation or transport does not verify, so
+/// it never reaches the session store. A rotated ACK key or another network
+/// ends every session granted before it (`authentication_failed`). A grant
+/// for this Guardian's key of the other scheme, or a signer that does not
+/// cosign the account, is `authorization_failed`: the session stays valid
+/// for the signer's other accounts, and clients keep it.
+async fn verify_session_request(
+    state: &AppState,
+    account_id: &str,
+    metadata: &AccountMetadata,
+    creds: &Credentials,
+    operation: SessionOperation,
+) -> Result<VerifiedSessionRequest> {
+    let message = AuthRequestMessage::from_account_id_hex(
+        account_id,
+        creds.timestamp(),
+        creds.request_payload().clone(),
+    )
+    .map_err(GuardianError::AuthenticationFailed)?;
+    let envelope = SessionRequestEnvelope::new(creds.transport(), operation, &message);
+    let (session_public_key, session) =
+        authenticate_delegated_signer(state, creds, &envelope.to_bytes()).await?;
+    let signer_commitment = check_session_grant(state, account_id, metadata, session)?;
+    Ok(VerifiedSessionRequest {
         signer_commitment,
+        session_public_key,
     })
 }
 
-pub(crate) fn validate_request_timestamp(
+/// A session request whose signature and grant check out.
+struct VerifiedSessionRequest {
+    signer_commitment: String,
+    session_public_key: [u8; guardian_shared::session_grant::SESSION_PUBLIC_KEY_LEN],
+}
+
+/// Re-checks a live session's grant for this request: it must name this
+/// Guardian's current ACK key and network, and its signer must cosign the
+/// account under the scheme of that key. Returns the signer commitment.
+fn check_session_grant(
     state: &AppState,
     account_id: &str,
-    creds: &Credentials,
-) -> Result<i64> {
-    let request_timestamp = creds.timestamp();
-    let server_now_ms = state.clock.now().timestamp_millis();
-    let time_diff_ms = (server_now_ms - request_timestamp).abs();
-    if time_diff_ms > MAX_TIMESTAMP_SKEW_MS {
+    metadata: &AccountMetadata,
+    session: crate::session::MidenSession,
+) -> Result<String> {
+    let names_ack_key = |scheme: &guardian_shared::SignatureScheme| {
+        session
+            .guardian_commitment
+            .eq_ignore_ascii_case(&state.ack.commitment(scheme))
+    };
+    let names_this_guardian = [
+        guardian_shared::SignatureScheme::Falcon,
+        guardian_shared::SignatureScheme::Ecdsa,
+    ]
+    .iter()
+    .any(names_ack_key);
+    if !names_this_guardian || session.network != state.dashboard.environment() {
         tracing::warn!(
             account_id = %crate::account_address::display(account_id),
-            request_timestamp = %request_timestamp,
+            signer_commitment = %session.signer_commitment,
+            "Session grant names another Guardian key or network"
+        );
+        record_auth_rejection(AuthCredential::Session, AuthRejectionReason::SessionInvalid);
+        return Err(GuardianError::AuthenticationFailed(
+            "Session grant names another Guardian key or network".to_string(),
+        ));
+    }
+    // The grant names this Guardian's key of the wallet's scheme, which
+    // must be the scheme the account registers that signer under.
+    let signer_commitment = session.signer_commitment;
+    let registered_scheme = metadata.auth.signer_scheme(&signer_commitment);
+    if !registered_scheme.as_ref().is_some_and(names_ack_key) {
+        tracing::warn!(
+            account_id = %crate::account_address::display(account_id),
+            signer_commitment = %signer_commitment,
+            "Session signer is not an authorized cosigner"
+        );
+        record_auth_rejection(AuthCredential::Session, AuthRejectionReason::NotCosigner);
+        return Err(GuardianError::AuthorizationFailed(
+            "Session signer is not an authorized cosigner of this account".to_string(),
+        ));
+    }
+    Ok(signer_commitment)
+}
+
+/// The `AuthRequestMessage` word of a request. On a wallet-only route a
+/// session key is checked against this word, so the request is refused as
+/// `wallet_signature_required` only when its session is genuine and live.
+pub(crate) fn auth_request_word(
+    account_id: &str,
+    creds: &Credentials,
+) -> Result<miden_protocol::Word> {
+    AuthRequestMessage::from_account_id_hex(
+        account_id,
+        creds.timestamp(),
+        creds.request_payload().clone(),
+    )
+    .map(|message| message.to_word())
+    .map_err(GuardianError::AuthenticationFailed)
+}
+
+/// Longest wallet signature a session route accepts: a Falcon signature with
+/// its embedded public key.
+const MAX_WALLET_SIGNATURE_BYTES: usize = crate::metadata::auth::FALCON_SIGNATURE_LEN;
+
+/// Rejects a wallet signature on an unauthenticated session route
+/// (`POST /session`, `POST /session/revoke-all`) unless it is even-length hex
+/// of at most [`MAX_WALLET_SIGNATURE_BYTES`], before a verifier parses it.
+pub(crate) fn check_wallet_signature_hex(signature: &str) -> Result<()> {
+    let hex = signature.trim_start_matches("0x");
+    if !hex.len().is_multiple_of(2)
+        || hex.len() > 2 * MAX_WALLET_SIGNATURE_BYTES
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(GuardianError::InvalidInput(format!(
+            "Signature must be hex of at most {MAX_WALLET_SIGNATURE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects a session-route request timestamp (ms) outside the allowed clock
+/// skew window. Account requests use [`validate_request_timestamp`].
+pub(crate) fn validate_timestamp_skew(state: &AppState, timestamp_ms: i64) -> Result<()> {
+    let server_now_ms = state.clock.now().timestamp_millis();
+    let time_diff_ms = server_now_ms.abs_diff(timestamp_ms);
+    if time_diff_ms > MAX_TIMESTAMP_SKEW_MS as u64 {
+        tracing::warn!(
+            request_timestamp = %timestamp_ms,
             server_now_ms = %server_now_ms,
             time_diff_ms = %time_diff_ms,
             max_skew_ms = %MAX_TIMESTAMP_SKEW_MS,
             "Request timestamp outside allowed skew window"
         );
-        return Err(GuardianError::AuthenticationFailed(format!(
-            "Request timestamp outside allowed window: {}ms drift (max {}ms)",
-            time_diff_ms, MAX_TIMESTAMP_SKEW_MS
-        )));
+        return Err(GuardianError::TimestampOutOfWindow {
+            drift_ms: time_diff_ms,
+            window_ms: MAX_TIMESTAMP_SKEW_MS as u64,
+        });
+    }
+    Ok(())
+}
+
+/// A request that was inside its window when it arrived but outside it by the
+/// time its replay check ran: the same answer as a late arrival.
+fn late_request(
+    state: &AppState,
+    request_timestamp: i64,
+    window: TimestampWindow,
+) -> GuardianError {
+    let now_ms = state.clock.now().timestamp_millis();
+    GuardianError::TimestampOutOfWindow {
+        drift_ms: now_ms.abs_diff(request_timestamp),
+        window_ms: window.bound_ms(request_timestamp, now_ms) as u64,
+    }
+}
+
+/// Rejects an account request whose timestamp is more than `window_ms` from
+/// server time: [`SESSION_READ_SKEW_MS`] for session reads,
+/// [`MAX_TIMESTAMP_SKEW_MS`] for everything else.
+pub(crate) fn validate_request_timestamp(
+    state: &AppState,
+    account_id: &str,
+    creds: &Credentials,
+    window_ms: i64,
+) -> Result<i64> {
+    validate_request_timestamp_in(
+        state,
+        account_id,
+        creds,
+        TimestampWindow::symmetric(window_ms),
+    )
+}
+
+/// [`validate_request_timestamp`] for a window whose past and future sides
+/// differ.
+fn validate_request_timestamp_in(
+    state: &AppState,
+    account_id: &str,
+    creds: &Credentials,
+    window: TimestampWindow,
+) -> Result<i64> {
+    let request_timestamp = creds.timestamp();
+    let server_now_ms = state.clock.now().timestamp_millis();
+    let time_diff_ms = server_now_ms.abs_diff(request_timestamp);
+    let window_ms = window.bound_ms(request_timestamp, server_now_ms);
+    if !window.contains(request_timestamp, server_now_ms) {
+        tracing::warn!(
+            account_id = %crate::account_address::display(account_id),
+            request_timestamp = %request_timestamp,
+            server_now_ms = %server_now_ms,
+            time_diff_ms = %time_diff_ms,
+            max_skew_ms = %window_ms,
+            "Request timestamp outside allowed skew window"
+        );
+        return Err(GuardianError::TimestampOutOfWindow {
+            drift_ms: time_diff_ms,
+            window_ms: window_ms as u64,
+        });
     }
     Ok(request_timestamp)
 }
 
+/// Advances the replay floor of (`account_id`, `signer_commitment`). For a
+/// session request `signer_commitment` is the delegated key's floor key
+/// (`session-…`), so a session never advances its wallet's floor; its floor
+/// update re-checks the timestamp against `window_ms`, the request's window.
 pub(crate) async fn consume_auth_timestamp(
     state: &AppState,
     account_id: &str,
     signer_commitment: &str,
     request_timestamp: i64,
+    window_ms: i64,
 ) -> Result<()> {
     debug_assert_ne!(signer_commitment, LEGACY_ACCOUNT_AUTH_FLOOR);
-    let updated = state
-        .metadata
-        .update_last_auth_timestamp_cas(account_id, signer_commitment, request_timestamp)
-        .await
-        .map_err(|e| {
-            tracing::error!(
-                account_id = %crate::account_address::display(account_id),
-                error = %e,
-                "Failed to update last auth timestamp"
-            );
-            GuardianError::StorageError(format!("Failed to update last auth timestamp: {e}"))
-        })?;
-
-    if !updated {
-        tracing::warn!(
+    let storage_error = |e: String| {
+        tracing::error!(
             account_id = %crate::account_address::display(account_id),
-            signer_commitment = %signer_commitment,
-            request_timestamp = %request_timestamp,
-            "Replay rejected: timestamp not greater than last seen for signer (CAS failed)"
+            error = %e,
+            "Failed to update last auth timestamp"
         );
-        return Err(GuardianError::AuthenticationReplay);
-    }
+        GuardianError::StorageError(format!("Failed to update last auth timestamp: {e}"))
+    };
+    let (credential, outcome) = if crate::session::is_replay_floor_key(signer_commitment) {
+        let outcome = state
+            .metadata
+            .advance_session_floor(
+                account_id,
+                signer_commitment,
+                request_timestamp,
+                window_ms,
+                state.clock.as_ref(),
+            )
+            .await
+            .map_err(storage_error)?;
+        (AuthCredential::Session, outcome)
+    } else {
+        let advanced = state
+            .metadata
+            .update_last_auth_timestamp_cas(account_id, signer_commitment, request_timestamp)
+            .await
+            .map_err(storage_error)?;
+        let outcome = if advanced {
+            SessionFloorOutcome::Advanced
+        } else {
+            SessionFloorOutcome::Replay
+        };
+        (AuthCredential::Wallet, outcome)
+    };
 
-    Ok(())
+    let reason = match outcome {
+        SessionFloorOutcome::Advanced => return Ok(()),
+        SessionFloorOutcome::OutsideWindow => {
+            record_auth_rejection(credential, AuthRejectionReason::TimestampWindow);
+            return Err(late_request(
+                state,
+                request_timestamp,
+                TimestampWindow::symmetric(window_ms),
+            ));
+        }
+        SessionFloorOutcome::Replay => AuthRejectionReason::Replay,
+        SessionFloorOutcome::Stale => AuthRejectionReason::Stale,
+    };
+    record_auth_rejection(credential, reason);
+    tracing::warn!(
+        account_id = %crate::account_address::display(account_id),
+        signer_commitment = %signer_commitment,
+        request_timestamp = %request_timestamp,
+        outcome = ?outcome,
+        "Replay rejected: timestamp not above the floor, or outside its window at the update"
+    );
+    Err(GuardianError::AuthenticationReplay)
 }
 
 pub fn normalize_payload(payload: Value) -> Result<Value> {
@@ -437,6 +1143,19 @@ mod normalize_tests {
             "unexpected error: {error}"
         );
     }
+
+    /// Client fields the server does not model pass through unread, so a new
+    /// SDK field needs no server deploy.
+    #[test]
+    fn normalize_payload_passes_bound_block_num_through() {
+        let payload = json!({
+            "tx_summary": { "data": "AAAA" },
+            "metadata": { "proposal_type": "p2id", "bound_block_num": 42 },
+        });
+
+        let normalized = normalize_payload(payload).expect("payload normalizes");
+        assert_eq!(normalized["metadata"]["bound_block_num"], json!(42));
+    }
 }
 
 #[cfg(all(test, not(any(feature = "integration", feature = "e2e"))))]
@@ -464,12 +1183,16 @@ mod tests {
             .expect("Failed to create ack registry");
 
         AppState {
+            execution: Default::default(),
+            miden_sessions: std::sync::Arc::new(crate::session::MidenSessions::default()),
+            modules: None,
             storage: Arc::new(storage),
             metadata: Arc::new(metadata),
             network_client: Arc::new(network),
             ack,
             canonicalization: None,
             release_sweep: None,
+            block_watch: None,
             clock: Arc::new(clock),
             dashboard: Arc::new(crate::dashboard::DashboardState::default()),
             auditor: Arc::new(crate::audit::LogAuditor::new()),
@@ -520,10 +1243,10 @@ mod tests {
 
         assert!(result.is_err());
         match result.unwrap_err() {
-            GuardianError::AuthenticationFailed(msg) => {
-                assert!(msg.contains("outside allowed window"));
+            GuardianError::TimestampOutOfWindow { window_ms, .. } => {
+                assert_eq!(window_ms, MAX_TIMESTAMP_SKEW_MS as u64);
             }
-            e => panic!("Expected AuthenticationFailed, got: {:?}", e),
+            e => panic!("Expected TimestampOutOfWindow, got: {:?}", e),
         }
     }
 
@@ -553,10 +1276,10 @@ mod tests {
 
         assert!(result.is_err());
         match result.unwrap_err() {
-            GuardianError::AuthenticationFailed(msg) => {
-                assert!(msg.contains("outside allowed window"));
+            GuardianError::TimestampOutOfWindow { window_ms, .. } => {
+                assert_eq!(window_ms, MAX_TIMESTAMP_SKEW_MS as u64);
             }
-            e => panic!("Expected AuthenticationFailed, got: {:?}", e),
+            e => panic!("Expected TimestampOutOfWindow, got: {:?}", e),
         }
     }
 
@@ -727,6 +1450,61 @@ mod replay_protection_tests {
             .await
             .expect("first request accepted");
         assert_replay_rejected(resolve_account(&state, ACCOUNT_ID, &creds).await);
+    }
+
+    fn auth_rejection_lines(run: impl std::future::Future<Output = ()>) -> Vec<String> {
+        let recorder = crate::metrics::recorder::build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run)
+        });
+        handle
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("guardian_auth_rejections_total{"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn wallet_rejections_are_counted_by_reason() {
+        let lines = auth_rejection_lines(async {
+            let signer = TestSigner::new();
+            let state = app_state_with_account(Auth::MidenFalconRpo {
+                cosigner_commitments: vec![signer.commitment_hex.clone()],
+            })
+            .await;
+            let now = chrono::Utc::now().timestamp_millis();
+
+            let (signature, _) = signer.sign_with_timestamp(ACCOUNT_ID, now);
+            let creds = Credentials::signature(signer.pubkey_hex.clone(), signature, now);
+            resolve_account(&state, ACCOUNT_ID, &creds).await.unwrap();
+            let _ = resolve_account(&state, ACCOUNT_ID, &creds).await;
+
+            let stale = now - MAX_TIMESTAMP_SKEW_MS - 1_000;
+            let (signature, _) = signer.sign_with_timestamp(ACCOUNT_ID, stale);
+            let creds = Credentials::signature(signer.pubkey_hex.clone(), signature, stale);
+            let _ = resolve_account(&state, ACCOUNT_ID, &creds).await;
+
+            let (signature, _) = TestSigner::new().sign_with_timestamp(ACCOUNT_ID, now + 1);
+            let creds = Credentials::signature(signer.pubkey_hex.clone(), signature, now + 1);
+            let _ = resolve_account(&state, ACCOUNT_ID, &creds).await;
+        });
+
+        for reason in ["replay", "timestamp_window", "invalid_signature"] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("credential=\"wallet\"")
+                        && line.contains(&format!("reason=\"{reason}\""))
+                        && line.ends_with(" 1")),
+                "missing {reason} in {lines:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -979,6 +1757,7 @@ mod replay_protection_tests {
     async fn every_authenticated_read_endpoint_rejects_a_replayed_request() {
         for endpoint in [
             "get_state",
+            "get_state_tail",
             "get_delta_since",
             "get_delta_proposals",
             "get_delta_proposal",
@@ -998,6 +1777,15 @@ mod replay_protection_tests {
                 "get_state" => get_state(
                     &state,
                     GetStateParams {
+                        account_id: ACCOUNT_ID.to_string(),
+                        credentials,
+                    },
+                )
+                .await
+                .map(|_| ()),
+                "get_state_tail" => get_state_tail(
+                    &state,
+                    GetStateTailParams {
                         account_id: ACCOUNT_ID.to_string(),
                         credentials,
                     },

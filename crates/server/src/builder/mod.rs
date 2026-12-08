@@ -6,8 +6,10 @@
 //! - Authentication methods (MidenFalconRpo, EthereumECDSA, etc.)
 //! - API protocols (HTTP, gRPC)
 
+pub mod block_watch;
 pub mod canonicalization;
 pub mod clock;
+pub mod env;
 pub mod handle;
 pub mod logging;
 pub mod release_sweep;
@@ -16,6 +18,7 @@ pub mod state;
 pub mod storage;
 
 use crate::ack::AckRegistry;
+use crate::block_watch::BlockWatchConfig;
 use crate::builder::handle::ServerHandle;
 use crate::canonicalization::CanonicalizationConfig;
 use crate::clock::SystemClock;
@@ -33,6 +36,18 @@ use crate::storage::StorageBackend;
 use guardian_shared::SignatureScheme;
 use std::sync::Arc;
 
+/// Why a server could not be configured from the environment or built: a missing component,
+/// an invalid setting, or a backend that could not be opened. The message names which.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct BuildError(String);
+
+impl From<String> for BuildError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
 /// Builder for configuring and creating a server instance
 pub struct ServerBuilder {
     network_type: Option<NetworkType>,
@@ -41,7 +56,9 @@ pub struct ServerBuilder {
     auditor: Option<crate::audit::SharedAuditor>,
     ack: Option<AckRegistry>,
     canonicalization: Option<CanonicalizationConfig>,
+    execution: crate::config::execution::ExecutionConfig,
     release_sweep: Option<ReleaseSweepConfig>,
+    block_watch: Option<BlockWatchConfig>,
     rpc: Option<crate::network::RpcSettings>,
     dashboard: Option<Arc<DashboardState>>,
     coordination: Option<crate::coordination::CoordinationHandles>,
@@ -50,6 +67,8 @@ pub struct ServerBuilder {
     rate_limit_config: Option<RateLimitConfig>,
     body_limit_config: Option<BodyLimitConfig>,
     metrics_config: Option<MetricsConfig>,
+    module_kinds: Vec<(String, Arc<dyn guardian_module_sdk::ModuleFactory>)>,
+    startup_recovery: handle::StartupRecoveryMode,
     http_enabled: bool,
     http_port: u16,
     grpc_enabled: bool,
@@ -66,7 +85,9 @@ impl ServerBuilder {
             auditor: None,
             ack: None,
             canonicalization: Some(CanonicalizationConfig::default()),
+            execution: crate::config::execution::ExecutionConfig::default(),
             release_sweep: Some(ReleaseSweepConfig::default()),
+            block_watch: Some(BlockWatchConfig::default()),
             rpc: None,
             dashboard: None,
             coordination: None,
@@ -75,6 +96,8 @@ impl ServerBuilder {
             rate_limit_config: None,
             body_limit_config: None,
             metrics_config: None,
+            module_kinds: Vec::new(),
+            startup_recovery: handle::StartupRecoveryMode::Off,
             http_enabled: true,
             http_port: 3000,
             grpc_enabled: true,
@@ -196,12 +219,29 @@ impl ServerBuilder {
         self
     }
 
-    /// Configure the chain-driven release sweep (issue #434). `None`, or
-    /// a config with `enabled = false`, disables the sweep task entirely;
-    /// the default runs it. A disabled config is stored as `None`, so the
-    /// rest of the server has one way to see "not running".
+    /// Configure the chain-driven release sweep (issue #434). A config
+    /// with `enabled = false` turns the rotation (the walk of the fleet)
+    /// off; its pacing and confirmation settings still govern block
+    /// watch's observation visits. The sweep task runs when the rotation
+    /// or block watch is enabled. The default runs the rotation.
     pub fn with_release_sweep(mut self, config: Option<ReleaseSweepConfig>) -> Self {
-        self.release_sweep = config.filter(|config| config.enabled);
+        self.release_sweep = config;
+        self
+    }
+
+    /// Configure block watch (issue #585), the committed-block feed that
+    /// drives switch detection. `None`, or a config with `enabled =
+    /// false`, disables it; the default runs it. A disabled config is
+    /// stored as `None`.
+    pub fn with_block_watch(mut self, config: Option<BlockWatchConfig>) -> Self {
+        self.block_watch = config.filter(|config| config.enabled);
+        self
+    }
+
+    /// The startup account recovery [`ServerHandle::start`](handle::ServerHandle::start) runs
+    /// before serving. Off by default.
+    pub fn with_startup_recovery(mut self, mode: handle::StartupRecoveryMode) -> Self {
+        self.startup_recovery = mode;
         self
     }
 
@@ -227,6 +267,13 @@ impl ServerBuilder {
     /// let builder = ServerBuilder::new()
     ///     .with_canonicalization(None);
     /// ```
+    /// Configure Guardian execution. The default offers none: no prover is
+    /// configured.
+    pub fn with_execution(mut self, config: crate::config::execution::ExecutionConfig) -> Self {
+        self.execution = config;
+        self
+    }
+
     pub fn with_canonicalization(mut self, config: Option<CanonicalizationConfig>) -> Self {
         self.canonicalization = config;
         self
@@ -417,6 +464,26 @@ impl ServerBuilder {
         self
     }
 
+    /// Registers a policy module kind that runs in this process, so catalog entries
+    /// (`GUARDIAN_MODULES_CONFIG`) can name it in `kind`. The module shares the process that
+    /// holds the acknowledgement keys, so register only code you have reviewed. `build` fails
+    /// if the name is already taken, including by the first-party policies (`spending-limit`,
+    /// `recipient-policy`, `signer-policy`, `code-policy`) and `grpc`.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let builder = ServerBuilder::new()
+    ///     .with_module_kind("note-policy", Arc::new(NotePolicyFactory));
+    /// ```
+    pub fn with_module_kind(
+        mut self,
+        kind: impl Into<String>,
+        factory: Arc<dyn guardian_module_sdk::ModuleFactory>,
+    ) -> Self {
+        self.module_kinds.push((kind.into(), factory));
+        self
+    }
+
     /// Build the server handle
     ///
     /// Validates that all required components are configured and returns
@@ -435,7 +502,7 @@ impl ServerBuilder {
     /// use std::sync::Arc;
     /// use std::path::PathBuf;
     ///
-    /// # async fn example() -> Result<(), String> {
+    /// # async fn example() -> Result<(), server::builder::BuildError> {
     /// let storage = FilesystemService::new(PathBuf::from("/var/guardian/storage")).await?;
     /// let metadata = FilesystemMetadataStore::new(PathBuf::from("/var/guardian/metadata")).await?;
     ///
@@ -450,13 +517,18 @@ impl ServerBuilder {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn build(self) -> Result<ServerHandle, String> {
+    pub async fn build(self) -> Result<ServerHandle, BuildError> {
+        self.assemble().await.map_err(BuildError)
+    }
+
+    async fn assemble(self) -> Result<ServerHandle, String> {
         if let Some(ref config) = self.logging_config {
             config.init();
         }
         let network_type = self
             .network_type
             .ok_or("Network type not set. Use .network(NetworkType::Miden)")?;
+        validate_execution(&self.execution, self.canonicalization.as_ref())?;
 
         let storage = self
             .storage
@@ -482,6 +554,14 @@ impl ServerBuilder {
 
         let ack = self.ack.ok_or("AckRegistry not set. Use .ack(...)")?;
         let coordination = self.coordination;
+        let module_store = coordination
+            .as_ref()
+            .and_then(|handles| handles.module_store.clone());
+        #[cfg(feature = "postgres")]
+        let account_recovery = coordination
+            .as_ref()
+            .and_then(|handles| handles.account_recovery.clone())
+            .map(|store| (store, crate::metadata::MidenNetworkType::from(network_type)));
         // Fail closed before anything else: the Postgres backend must never fall
         // back to per-process coordination (AlwaysLeader + in-memory sessions),
         // which would let every replica run canonicalization and split auth
@@ -508,6 +588,13 @@ impl ServerBuilder {
                     return Err("Postgres storage requires fenceable coordination \
                          (CoordinationHandles::postgres); in-memory handles would run \
                          canonicalization on every replica with unfenced writes"
+                        .to_string());
+                }
+                Some(handles) if !handles.execution_leases.is_shared() => {
+                    return Err("Postgres storage requires execution leases in the shared \
+                         database (CoordinationHandles::postgres); in-memory execution leases \
+                         carry fences the backend cannot validate, so every execution write \
+                         would be refused"
                         .to_string());
                 }
                 Some(_) => {}
@@ -574,8 +661,123 @@ impl ServerBuilder {
             Arc::new(EvmAppState::from_env_with_sessions(sessions).await?)
         };
 
+        let miden_sessions = {
+            let config =
+                crate::session::SessionConfig::from_env().map_err(|error| error.to_string())?;
+            match coordination.as_ref() {
+                Some(handles) => Arc::new(
+                    crate::session::MidenSessions::new(config, handles.miden_sessions.clone())
+                        .with_read_records(handles.read_records.clone()),
+                ),
+                None => Arc::new(crate::session::MidenSessions::new(
+                    config,
+                    Arc::new(crate::coordination::InMemorySessionStore::new()),
+                )),
+            }
+        };
+        miden_sessions
+            .read_records()
+            .maintain(
+                chrono::Utc::now().timestamp_millis(),
+                crate::session::READ_RECORD_RETAIN_MS,
+                crate::session::READ_RECORD_AHEAD_MS,
+            )
+            .await
+            .map_err(|error| {
+                format!("Failed to prepare the session read records before serving: {error}")
+            })?;
+
         let rpc_settings = crate::network::RpcSettings::resolve_for(self.rpc, network_type)?;
         let network_client = rpc_settings.connect().await?;
+        match self.execution.startup_notice() {
+            crate::config::execution::ExecutionNotice::Enabled
+                if self.execution.batch.batches() =>
+            {
+                tracing::info!(
+                    max_txs_per_batch = self.execution.batch.max_transactions,
+                    batch_window_ms = self.execution.batch.window.as_millis(),
+                    "Guardian execution is offered; transactions of different accounts proved \
+                     within the batch window are submitted together as one batch"
+                )
+            }
+            crate::config::execution::ExecutionNotice::Enabled => {
+                tracing::info!("Guardian execution is offered")
+            }
+            crate::config::execution::ExecutionNotice::Off(reason) => tracing::info!(
+                reason = reason.describe(),
+                "Guardian execution is not offered; execution requests are refused"
+            ),
+            crate::config::execution::ExecutionNotice::OffDespiteProver(reason) => tracing::warn!(
+                reason = reason.describe(),
+                "a prover is configured but Guardian execution is not offered; every execution \
+                 request is refused with GUARDIAN_PROVING_UNAVAILABLE"
+            ),
+        }
+        if let Some(prover_network) = self
+            .execution
+            .prover
+            .as_ref()
+            .and_then(|prover| prover.public_network())
+            && prover_network != network_type
+        {
+            tracing::warn!(
+                prover_network = ?prover_network,
+                network = ?network_type,
+                "GUARDIAN_TX_PROVER_URL is the public prover run for another network; proofs fail \
+                 whenever that network's protocol version differs from this one's"
+            );
+        }
+        let execution_shutdown = tokio_util::sync::CancellationToken::new();
+        let execution = crate::services::execute_proposal::ExecutionState {
+            executor: rpc_settings
+                .proposal_executor(&self.execution, execution_shutdown.clone())?,
+            leases: coordination
+                .as_ref()
+                .map(|handles| handles.execution_leases.clone())
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(crate::coordination::InMemoryExecutionLeases::new())
+                }),
+            replica_id: {
+                let mut id = [0u8; 6];
+                rand::RngExt::fill(&mut rand::rng(), &mut id);
+                format!("replica-{}", hex::encode(id))
+            },
+            capacity: crate::services::execute_proposal::ExecutionState::capacity_for(
+                &self.execution,
+            ),
+            config: self.execution.clone(),
+            shutdown: execution_shutdown,
+        };
+
+        // Block watch reads the same node over sources of its own (a
+        // dedicated streaming channel, a unary client connected on first
+        // use), and keeps its state in the coordination store: shared on
+        // Postgres, in this process on the filesystem backend.
+        if let Some(config) = &self.block_watch {
+            config.validate()?;
+        }
+        let block_watch = self.block_watch.clone().map(|config| {
+            let factory = rpc_settings.block_source_factory(&config);
+            let (store, durable_observations) = match coordination.as_ref() {
+                Some(handles) => (
+                    handles.block_watch_store.clone(),
+                    handles.mode == crate::coordination::CoordinationMode::Shared,
+                ),
+                None => (
+                    Arc::new(crate::coordination::InMemoryBlockWatchStore::new())
+                        as Arc<dyn crate::coordination::BlockWatchStore>,
+                    false,
+                ),
+            };
+            crate::jobs::block_watch::BlockWatchHandle {
+                config,
+                network: network_type,
+                store,
+                factory,
+                status: Arc::default(),
+                durable_observations,
+            }
+        });
 
         let startup_info = startup::StartupInfo::new(
             network_type,
@@ -593,7 +795,8 @@ impl ServerBuilder {
             self.http_enabled.then_some(self.http_port),
             self.grpc_enabled.then_some(self.grpc_port),
             metrics_config.enabled.then_some(metrics_config.bind_addr),
-        );
+        )
+        .with_block_watch(self.block_watch.clone());
 
         // Prod fail-fast pair for rate-limit partitioning; non-prod keeps the
         // warnings emitted by RateLimitConfig::from_env. (A missing cursor
@@ -633,6 +836,20 @@ impl ServerBuilder {
             );
         }
 
+        crate::modules::check_limit::init_from_env()?;
+        let mut module_registry = crate::modules::Registry::first_party();
+        for (kind, factory) in self.module_kinds {
+            module_registry.register(kind, factory)?;
+        }
+        let modules = crate::modules::from_env(
+            chrono::Utc::now().to_rfc3339(),
+            module_store,
+            &module_registry,
+            self.execution.lease,
+            network_type,
+        )
+        .await?;
+
         let app_state = AppState {
             storage,
             metadata,
@@ -640,9 +857,13 @@ impl ServerBuilder {
             ack,
             canonicalization: self.canonicalization,
             release_sweep: self.release_sweep,
+            block_watch,
             clock: Arc::new(SystemClock),
             dashboard,
             auditor,
+            execution,
+            miden_sessions,
+            modules,
             #[cfg(feature = "evm")]
             evm,
         };
@@ -652,6 +873,9 @@ impl ServerBuilder {
             leader,
             stats_leader,
             release_sweep_leader,
+            #[cfg(feature = "postgres")]
+            account_recovery,
+            startup_recovery: self.startup_recovery,
             startup_info,
             cors_layer: self.cors_layer,
             rate_limit_config: Some(rate_limit_config),
@@ -685,5 +909,55 @@ mod tests {
         let builder = ServerBuilder::new().with_rpc(settings);
         assert!(builder.rpc.is_some());
         assert!(ServerBuilder::new().rpc.is_none());
+    }
+}
+
+/// Guardian execution resolves a submitted transaction only through the
+/// candidate lifecycle, so a server that offers execution without
+/// canonicalization could never tell a caller whether it took effect.
+fn validate_execution(
+    execution: &crate::config::execution::ExecutionConfig,
+    canonicalization: Option<&CanonicalizationConfig>,
+) -> Result<(), String> {
+    if execution.availability().is_ok() && canonicalization.is_none() {
+        return Err(
+            "Guardian execution requires canonicalization: a prover is configured and proving \
+             is enabled, but the server runs in optimistic delta-commit mode. Enable \
+             canonicalization or unset GUARDIAN_TX_PROVER_URL"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod execution_validation_tests {
+    use super::*;
+    use crate::config::execution::{ENV_PROVING_ENABLED, ENV_TX_PROVER_URL, ExecutionConfig};
+
+    fn execution(vars: &[(&str, &str)]) -> ExecutionConfig {
+        let vars: std::collections::HashMap<&str, &str> = vars.iter().copied().collect();
+        ExecutionConfig::from_lookup(|key| Ok(vars.get(key).map(|value| value.to_string())))
+            .unwrap()
+    }
+
+    #[test]
+    fn optimistic_mode_with_execution_enabled_refuses_to_start() {
+        let enabled = execution(&[(ENV_TX_PROVER_URL, "https://prover.example")]);
+        let error = validate_execution(&enabled, None).unwrap_err();
+        assert!(error.contains("requires canonicalization"));
+    }
+
+    #[test]
+    fn execution_off_or_canonicalization_on_starts() {
+        let canonicalization = CanonicalizationConfig::default();
+        let enabled = execution(&[(ENV_TX_PROVER_URL, "https://prover.example")]);
+        let disabled = execution(&[
+            (ENV_TX_PROVER_URL, "https://prover.example"),
+            (ENV_PROVING_ENABLED, "false"),
+        ]);
+        assert!(validate_execution(&enabled, Some(&canonicalization)).is_ok());
+        assert!(validate_execution(&disabled, None).is_ok());
+        assert!(validate_execution(&ExecutionConfig::default(), None).is_ok());
     }
 }

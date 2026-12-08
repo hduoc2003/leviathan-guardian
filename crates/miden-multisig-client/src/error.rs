@@ -28,18 +28,112 @@ pub enum MultisigError {
     #[error("GUARDIAN server error: {0}")]
     GuardianServer(String),
 
+    /// A GUARDIAN policy module refused the request, or GUARDIAN refused one too large for its
+    /// modules to judge (`reason_code = request_too_large`). Final: retrying the same request
+    /// gets the same answer.
+    #[error("GUARDIAN policy {}denied the request: {reason_code}{}", module.as_deref().map(|module| format!("module {module} ")).unwrap_or_default(), layer.as_deref().map(|layer| format!(" ({layer} layer)")).unwrap_or_default())]
+    ModuleDenied {
+        /// Absent for a generic denial, which reports only `policy_denied`.
+        module: Option<String>,
+        reason_code: String,
+        layer: Option<String>,
+        /// The module's text for the requester, when the instance allows it.
+        client_message: Option<String>,
+    },
+
+    /// A fail-closed GUARDIAN policy module could not decide, or GUARDIAN could not build the
+    /// request a module judges. Retryable.
+    /// `module` is absent for an instance whose denials are generic.
+    #[error("a GUARDIAN policy module is unavailable; try again shortly")]
+    ModuleUnavailable { module: Option<String> },
+
+    /// GUARDIAN refused a Guardian-execution request with a stable code, such as
+    /// `GUARDIAN_PROPOSAL_NOT_READY` or `GUARDIAN_EXECUTION_CONFLICT`. `retryable` is the
+    /// server's `meta.retryable`; `retry_after` is the server's backoff hint, when it sent one;
+    /// `blocking_proposal_id` names the proposal whose execution holds the account, on a
+    /// conflict.
+    #[error("GUARDIAN refused execution ({code}): {message}")]
+    GuardianExecutionRefused {
+        code: String,
+        message: String,
+        retryable: bool,
+        retry_after: Option<std::time::Duration>,
+        blocking_proposal_id: Option<String>,
+    },
+
+    /// GUARDIAN refused to store a new proposal with a stable code, such as
+    /// `GUARDIAN_PROPOSAL_REQUEST_TOO_LARGE` or `GUARDIAN_ACCOUNT_REQUEST_CAPACITY_EXCEEDED`.
+    /// `retryable` is the server's `meta.retryable`; `retry_after` is the server's backoff hint,
+    /// when it sent one. A push failure that carries no GUARDIAN code stays
+    /// [`GuardianServer`](MultisigError::GuardianServer).
+    #[error("GUARDIAN refused the proposal ({code}): {message}")]
+    GuardianProposalRefused {
+        code: String,
+        message: String,
+        retryable: bool,
+        retry_after: Option<std::time::Duration>,
+    },
+
+    /// The proposal must be executed by a client, not by GUARDIAN; `reason` says why. Execute it
+    /// with [`execute_proposal`](crate::MultisigClient::execute_proposal).
+    #[error(
+        "proposal {proposal_id} must be executed locally, not by GUARDIAN: {}",
+        reason.description()
+    )]
+    LocalExecutionRequired {
+        proposal_id: String,
+        reason: crate::local_execution::LocalExecutionReason,
+    },
+
+    /// A GUARDIAN execution was requested for a proposal this client has not listed, fetched,
+    /// signed or created, so it cannot tell whether GUARDIAN may execute it.
+    #[error(
+        "proposal {proposal_id} is not held by this client, so it cannot be checked before \
+         GUARDIAN executes it: list proposals and request again"
+    )]
+    ProposalNotHeldLocally { proposal_id: String },
+
+    /// [`wait_for_guardian_execution`](crate::MultisigClient::wait_for_guardian_execution)
+    /// reached its deadline before the execution finished. `last_observed` is the last execution
+    /// it read, if any read succeeded; the execution itself keeps running.
+    #[error("GUARDIAN execution of proposal {proposal_id} did not finish within {deadline:?}")]
+    GuardianExecutionWaitTimedOut {
+        proposal_id: String,
+        deadline: std::time::Duration,
+        last_observed: Option<Box<guardian_client::ProposalExecution>>,
+    },
+
     /// Miden client error.
     #[error("miden client error: {0}")]
     MidenClient(String),
 
+    /// A proposal's `bound_block_num` names a block other than the one its
+    /// signed summary binds. TypeScript custom producers rebuild at that
+    /// number, so both SDKs refuse a wrong one by name.
     #[error(
-        "the transaction summary binds block commitment {summary_block_commitment} but the \
-         captured chain anchor is {anchor_commitment}; a sync landed between building the \
-         request and capturing its anchor, so rebuild the request and retry"
+        "proposal {proposal_id} declares bound_block_num {declared}, but its signed \
+         transaction summary binds block {bound}"
     )]
-    SummaryAnchorMismatch {
-        anchor_commitment: String,
-        summary_block_commitment: String,
+    BoundBlockMismatch {
+        proposal_id: String,
+        declared: u32,
+        bound: BlockNumber,
+    },
+
+    /// GUARDIAN pinned the proposal to an account state other than the one
+    /// this client holds, so executing it here would run its transaction on
+    /// a state its signers did not approve it for. Sync the account and
+    /// retry, or create a new proposal if the account has moved past the
+    /// pinned state.
+    #[error(
+        "proposal {proposal_id} was made for account state {pinned}, but this client's account \
+         is at {local}: sync the account and retry, or create a new proposal if the account has \
+         moved past that state"
+    )]
+    ProposalBaseMismatch {
+        proposal_id: String,
+        pinned: String,
+        local: String,
     },
 
     /// A multisig request binds a block in its auth args without declaring it
@@ -117,6 +211,37 @@ pub enum MultisigError {
     /// Serialization/deserialization error.
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+
+    /// A signer update would write an approver under another signature scheme
+    /// than the one the account stores for it. The approver's key verifies
+    /// only under its own scheme, so the update would lock it out. Raised for
+    /// a proposal that names such a scheme, and for one that names none (any
+    /// from before per-signer schemes) on an account whose kept approvers do
+    /// not share one. The TypeScript SDK's counterpart is
+    /// `SignerSchemeMismatchError` (`signer_scheme_mismatch`).
+    #[error(
+        "signer update would change the signature scheme of {}; an approver's key verifies \
+         only under its own scheme",
+        crate::signers::SignerSchemeChange::list(.changes)
+    )]
+    SignerSchemeMismatch {
+        changes: Vec<crate::signers::SignerSchemeChange>,
+    },
+
+    /// The account stores this client's key under another signature scheme
+    /// than the key's own, or under none it supports. Its approvals would not
+    /// verify on chain, and GUARDIAN refuses them, so it neither proposes nor
+    /// signs.
+    #[error(
+        "this client's {key} key {commitment} is stored on the account under {}; its approvals \
+         cannot verify",
+        .stored.map_or_else(|| "no supported scheme".to_string(), |scheme| format!("'{scheme}'"))
+    )]
+    KeySchemeMismatch {
+        commitment: String,
+        key: guardian_shared::SignatureScheme,
+        stored: Option<guardian_shared::SignatureScheme>,
+    },
 
     /// User is not a cosigner for this account.
     #[error("not a cosigner for this account")]
@@ -295,9 +420,56 @@ pub(crate) fn rpc_kind(error: &RpcError) -> Option<&GrpcError> {
     }
 }
 
+impl MultisigError {
+    /// A GUARDIAN call failure with `context`; a policy module refusal keeps its typed variant.
+    pub(crate) fn guardian(context: &str, err: guardian_client::ClientError) -> Self {
+        if err.module_refusal().is_some() {
+            Self::from(err)
+        } else {
+            Self::GuardianServer(format!("{context}: {err}"))
+        }
+    }
+}
+
 impl From<guardian_client::ClientError> for MultisigError {
     fn from(err: guardian_client::ClientError) -> Self {
-        MultisigError::GuardianServer(err.to_string())
+        match err.module_refusal() {
+            Some(guardian_client::ModuleRefusal::Denied {
+                module,
+                reason_code,
+                layer,
+                client_message,
+            }) => MultisigError::ModuleDenied {
+                module,
+                reason_code,
+                layer,
+                client_message,
+            },
+            Some(guardian_client::ModuleRefusal::Unavailable { module }) => {
+                MultisigError::ModuleUnavailable { module }
+            }
+            None => MultisigError::GuardianServer(err.to_string()),
+        }
+    }
+}
+
+impl MultisigError {
+    /// A failed proposal push: [`GuardianProposalRefused`](MultisigError::GuardianProposalRefused)
+    /// when GUARDIAN answered with a stable code, else
+    /// [`GuardianServer`](MultisigError::GuardianServer).
+    pub(crate) fn proposal_push(err: guardian_client::ClientError) -> Self {
+        if err.module_refusal().is_some() {
+            return Self::from(err);
+        }
+        match err.guardian_code() {
+            Some(code) => MultisigError::GuardianProposalRefused {
+                message: err.user_message().unwrap_or_else(|| err.to_string()),
+                retryable: err.is_retryable(),
+                retry_after: err.retry_after(),
+                code,
+            },
+            None => MultisigError::GuardianServer(format!("failed to push proposal: {err}")),
+        }
     }
 }
 
@@ -349,6 +521,72 @@ mod tests {
             source: None,
         }
         .into()
+    }
+
+    fn guardian_status(
+        code: tonic::Code,
+        details: serde_json::Value,
+    ) -> guardian_client::ClientError {
+        tonic::Status::with_details(code, "refused", details.to_string().into_bytes().into()).into()
+    }
+
+    #[test]
+    fn guardian_module_refusals_keep_module_and_reason() {
+        let denied = MultisigError::from(guardian_status(
+            tonic::Code::PermissionDenied,
+            serde_json::json!({
+                "code": "GUARDIAN_MODULE_DENIED",
+                "message": "denied",
+                "meta": { "retryable": false, "module": "caps", "reason_code": "amount_cap_exceeded" }
+            }),
+        ));
+        assert!(matches!(
+            denied,
+            MultisigError::ModuleDenied { ref module, ref reason_code, .. }
+                if module.as_deref() == Some("caps") && reason_code == "amount_cap_exceeded"
+        ));
+
+        let unavailable = MultisigError::from(guardian_status(
+            tonic::Code::Unavailable,
+            serde_json::json!({
+                "code": "GUARDIAN_MODULE_UNAVAILABLE",
+                "message": "unavailable",
+                "meta": { "retryable": true, "module": "sanctions" }
+            }),
+        ));
+        assert!(matches!(
+            unavailable,
+            MultisigError::ModuleUnavailable { ref module } if module.as_deref() == Some("sanctions")
+        ));
+    }
+
+    #[test]
+    fn a_proposal_push_keeps_a_module_refusal_typed_and_maps_other_refusals() {
+        let denied = MultisigError::proposal_push(guardian_status(
+            tonic::Code::PermissionDenied,
+            serde_json::json!({
+                "code": "GUARDIAN_MODULE_DENIED",
+                "message": "denied",
+                "meta": { "retryable": false, "module": "caps", "reason_code": "amount_cap_exceeded" }
+            }),
+        ));
+        assert!(
+            matches!(denied, MultisigError::ModuleDenied { ref reason_code, .. } if reason_code == "amount_cap_exceeded"),
+            "{denied:?}"
+        );
+
+        let full = MultisigError::proposal_push(guardian_status(
+            tonic::Code::InvalidArgument,
+            serde_json::json!({
+                "code": "GUARDIAN_PROPOSAL_REQUEST_TOO_LARGE",
+                "message": "too large",
+                "meta": { "retryable": false }
+            }),
+        ));
+        assert!(matches!(
+            full,
+            MultisigError::GuardianProposalRefused { .. }
+        ));
     }
 
     #[test]
@@ -424,5 +662,68 @@ mod tests {
             error.miden_rpc_kind(),
             Some(GrpcError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn a_coded_push_refusal_is_typed_with_its_code_and_retry_meta() {
+        let error = MultisigError::proposal_push(guardian_status(
+            tonic::Code::InvalidArgument,
+            serde_json::json!({
+                "code": "GUARDIAN_PROPOSAL_REQUEST_TOO_LARGE",
+                "message": "This transaction is too large for Guardian to store.",
+                "meta": { "retryable": false }
+            }),
+        ));
+        let MultisigError::GuardianProposalRefused {
+            code,
+            message,
+            retryable,
+            retry_after,
+        } = error
+        else {
+            panic!("expected a typed proposal refusal, got {error:?}");
+        };
+        assert_eq!(code, "GUARDIAN_PROPOSAL_REQUEST_TOO_LARGE");
+        assert_eq!(
+            message,
+            "This transaction is too large for Guardian to store."
+        );
+        assert!(!retryable);
+        assert_eq!(retry_after, None);
+    }
+
+    #[test]
+    fn a_retryable_push_refusal_keeps_the_server_retry_hint() {
+        let error = MultisigError::proposal_push(guardian_status(
+            tonic::Code::ResourceExhausted,
+            serde_json::json!({
+                "code": "rate_limit_exceeded",
+                "message": "Too many requests, please try again shortly.",
+                "meta": { "retryable": true, "retry_after_secs": 7 }
+            }),
+        ));
+        let MultisigError::GuardianProposalRefused {
+            code,
+            retryable,
+            retry_after,
+            ..
+        } = error
+        else {
+            panic!("expected a typed proposal refusal, got {error:?}");
+        };
+        assert_eq!(code, "rate_limit_exceeded");
+        assert!(retryable);
+        assert_eq!(retry_after, Some(std::time::Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn a_push_failure_without_a_guardian_code_stays_a_server_error() {
+        let error = MultisigError::proposal_push(guardian_client::ClientError::from(
+            tonic::Status::unavailable("connection refused"),
+        ));
+        let MultisigError::GuardianServer(message) = error else {
+            panic!("expected an untyped server error, got {error:?}");
+        };
+        assert!(message.starts_with("failed to push proposal: "));
     }
 }

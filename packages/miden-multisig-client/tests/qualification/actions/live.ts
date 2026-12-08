@@ -2,14 +2,16 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { GuardianHttpClient } from '@openzeppelin/guardian-client';
+import { GuardianHttpClient, type ProposalExecution } from '@openzeppelin/guardian-client';
+import type { ProposalExecutionMode } from '../../../src/transaction/expiration.js';
 
 import { AccountInspector } from '../../../src/inspector.js';
-import { AccountId, FeltArray, Poseidon2, TransactionSummary, Word } from '@miden-sdk/miden-sdk';
+import { AccountId, FeltArray, NoteType, Poseidon2, TransactionSummary, Word } from '@miden-sdk/miden-sdk';
 
 import { computeCommitmentFromTxSummary } from '../../../src/multisig/helpers.js';
 import { ProposalMetadataCodec } from '../../../src/proposal/metadata.js';
 import { buildP2idTransactionRequest } from '../../../src/transaction.js';
+import type { Signer } from '../../../src/types.js';
 import {
   base64ToUint8Array,
   bytesToHex,
@@ -24,7 +26,8 @@ import {
   type LiveSession,
   type Scheme,
 } from '../live.js';
-import { setAccountPaused } from './operator.js';
+import { CAP, RECIPIENT, expectDenied } from './modules.js';
+import { setAccountModules, setAccountPaused } from './operator.js';
 import type { ActionContext, ActionOutcome } from '../runner.js';
 
 /** Matches the Rust driver, so the two legs fund identically. */
@@ -59,6 +62,7 @@ export async function createAccount(
   scenarioId: string,
   shape: string,
   scheme: Scheme,
+  executionMode: ProposalExecutionMode,
 ): Promise<ActionOutcome> {
   const missing = requireLive(context);
   if (missing) return missing;
@@ -69,7 +73,13 @@ export async function createAccount(
   }
 
   try {
-    const cosigners = await buildCosigners(context.live!, parsed.total, scheme, `${scenarioId}-${Date.now()}`);
+    const cosigners = await buildCosigners(
+      context.live!,
+      parsed.total,
+      scheme,
+      `${scenarioId}-${Date.now()}`,
+      executionMode,
+    );
     const commitment = await guardianCommitment(cosigners[0], scheme);
 
     const multisig = await cosigners[0].multisigClient.create(
@@ -84,6 +94,7 @@ export async function createAccount(
 
     sessions.set(scenarioId, {
       cosigners,
+      guardianEndpoint: context.live!.guardianEndpoint,
       threshold: parsed.threshold,
       scheme,
       multisig,
@@ -431,6 +442,99 @@ export async function createProposal(context: ActionContext, scenarioId: string)
   }
 }
 
+/** Lifetime of the sessions a scenario starts: well past any step budget. */
+const SESSION_TTL_SECONDS = 3600;
+
+/**
+ * Guardian requests the cosigners' wallets signed since `session-start`, per
+ * scenario. With a session active the wallets sign only transaction
+ * approvals, so any count here is a request the session did not sign.
+ */
+const walletRequestsSinceSession = new Map<string, { count: number }>();
+
+/** Counts the wallet's request signatures from now on into `counter`. */
+function countWalletRequests(signer: Signer, counter: { count: number }): void {
+  const signAccountIdWithTimestamp = signer.signAccountIdWithTimestamp.bind(signer);
+  signer.signAccountIdWithTimestamp = (accountId, timestamp) => {
+    counter.count += 1;
+    return signAccountIdWithTimestamp(accountId, timestamp);
+  };
+  const signRequest = signer.signRequest?.bind(signer);
+  if (signRequest) {
+    signer.signRequest = (accountId, timestamp, requestPayload) => {
+      counter.count += 1;
+      return signRequest(accountId, timestamp, requestPayload);
+    };
+  }
+}
+
+/**
+ * Starts a Guardian session on every cosigner: each wallet signs one grant,
+ * then a delegated signer signs that cosigner's later Guardian requests, its
+ * delta pushes included. The raw wallets used here show only a hash, so the
+ * grant is confirmed for them.
+ */
+export async function startSessions(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.accountId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  for (const [index, cosigner] of session.cosigners.entries()) {
+    try {
+      await cosigner.multisigClient.startSession(cosigner.signer, {
+        ttlSeconds: SESSION_TTL_SECONDS,
+        confirm: () => true,
+      });
+    } catch (error) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `cosigner ${index} could not start a Guardian session: ${String(error)}`,
+      };
+    }
+  }
+  const counter = { count: 0 };
+  for (const cosigner of session.cosigners) countWalletRequests(cosigner.signer, counter);
+  walletRequestsSinceSession.set(scenarioId, counter);
+  return { kind: 'passed' };
+}
+
+/**
+ * Confirms the cosigners' Guardian requests since `session-start`, delta
+ * pushes included, were signed by their sessions: every cosigner still holds
+ * its session, and no wallet signed a request.
+ */
+export async function assertSessionsActive(
+  _context: ActionContext,
+  scenarioId: string,
+): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  for (const [index, cosigner] of session.cosigners.entries()) {
+    if (!cosigner.multisigClient.guardianClient.getSession()) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `cosigner ${index} lost its Guardian session; its requests fell back to the wallet`,
+      };
+    }
+  }
+  const counter = walletRequestsSinceSession.get(scenarioId);
+  if (!counter) {
+    return { kind: 'failed', classification: 'setup', reason: 'no session was started in this scenario' };
+  }
+  if (counter.count > 0) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `the wallets signed ${counter.count} Guardian request(s) while a session was active`,
+    };
+  }
+  return { kind: 'passed' };
+}
+
 export async function signProposal(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
   const session = sessions.get(scenarioId);
   if (!session?.multisig || !session.proposalId || !session.accountId) {
@@ -510,6 +614,244 @@ export async function executeProposal(_context: ActionContext, scenarioId: strin
   }
 
   return { kind: 'environment_blocked', reason: `the executed proposal was ${completion.reason}` };
+}
+
+/**
+ * How far past the block a proposal's summary binds the chain must move before a late execution:
+ * beyond the fifty or so blocks devnet serves historical account state for. Mirrors
+ * `LATE_EXECUTION_BLOCKS` in the Rust driver.
+ */
+const LATE_EXECUTION_BLOCKS = 60;
+const LATE_EXECUTION_DEADLINE_MS = 600_000;
+
+/**
+ * Waits until the chain tip is `LATE_EXECUTION_BLOCKS` past the block the scenario's proposal
+ * binds, read from the proposal's `boundBlockNum`, which the SDK has already checked against the
+ * summary when it listed the proposal. Mirrors `advance_past_bound` in the Rust driver.
+ */
+export async function advancePastBound(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig || !session.proposalId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no proposal has been created in this scenario' };
+  }
+  const proposal = session.multisig.listProposals().find((entry) => entry.id === session.proposalId);
+  if (proposal?.metadata.boundBlockNum === undefined) {
+    return {
+      kind: 'failed',
+      classification: 'setup',
+      reason: `proposal ${session.proposalId} is not listed with a bound block`,
+    };
+  }
+  const target = proposal.metadata.boundBlockNum + LATE_EXECUTION_BLOCKS;
+  const started = Date.now();
+  for (;;) {
+    try {
+      const summary = await session.cosigners[0].midenClient.sync();
+      if (summary.blockNum() >= target) return { kind: 'passed' };
+    } catch {
+      // A failed sync is retried until the deadline, like a block that has not arrived.
+    }
+    if (Date.now() - started > LATE_EXECUTION_DEADLINE_MS) {
+      return {
+        kind: 'environment_blocked',
+        reason: `the chain did not reach block ${target} within ${LATE_EXECUTION_DEADLINE_MS} ms`,
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
+}
+
+const GUARDIAN_EXECUTION_DEADLINE_MS = 600_000;
+
+/**
+ * Refusals a repeated request may meet once the accepted execution has moved past the point
+ * where GUARDIAN answers with it: the lease changing hands as it finishes, the proposal turned
+ * into a candidate, or the proposal removed once the candidate settled. None starts anything.
+ * Mirrors `REPEAT_AFTER_PROGRESS` in the Rust driver.
+ */
+const REPEAT_AFTER_PROGRESS: readonly string[] = [
+  'GUARDIAN_EXECUTION_BUSY',
+  'conflict_pending_delta',
+  'proposal_not_found',
+];
+
+/**
+ * Exactly once: a second request for the proposal GUARDIAN has just accepted, sent at once, is
+ * answered with the same execution and starts nothing, or is refused only because that execution
+ * already moved on. A repeat GUARDIAN newly accepted means a second attempt, which is also how a
+ * first attempt that already failed reads. Mirrors `RepeatAnswer::verdict` in the Rust driver.
+ */
+async function assertRepeatStartsNothing(
+  proposalId: string,
+  repeat: () => Promise<ProposalExecution>,
+): Promise<ActionOutcome | null> {
+  try {
+    const again = await repeat();
+    if (!again.newlyAccepted && again.proposalId.toLowerCase() === proposalId.toLowerCase()) return null;
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `a repeated request for the execution in flight started another or answered for another proposal: ${JSON.stringify(again)}`,
+    };
+  } catch (error) {
+    const failure = error as { rawCode?: string | null; code?: string | null };
+    const code = failure.rawCode ?? failure.code ?? null;
+    if (code !== null && REPEAT_AFTER_PROGRESS.includes(code)) return null;
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `a repeated request for the execution in flight was refused: ${String(error)}`,
+    };
+  }
+}
+
+/**
+ * Hands the threshold-met proposal to GUARDIAN and waits for GUARDIAN to report it committed,
+ * then for the chain and GUARDIAN's history to agree, exactly as a self-execution is judged.
+ * No cosigner proves or submits anything. Mirrors `guardian_execute` in the Rust driver.
+ */
+export async function guardianExecute(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig || !session.proposalId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no proposal has been created in this scenario' };
+  }
+  if (session.multisig.executionMode !== 'guardian_executable') {
+    return {
+      kind: 'failed',
+      classification: 'setup',
+      reason: 'the proposal was created by a self-executed client, so GUARDIAN holds no request',
+    };
+  }
+  const proposalLandsAt = await bindExecution(session, session.proposalId);
+  if ('failure' in proposalLandsAt) return proposalLandsAt.failure;
+
+  try {
+    const accepted = await session.multisig.requestGuardianExecution(session.proposalId);
+    if (!accepted.newlyAccepted) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `GUARDIAN reported an execution it did not start: ${JSON.stringify(accepted)}`,
+      };
+    }
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `GUARDIAN refused to execute the proposal: ${String(error)}` };
+  }
+  const multisig = session.multisig;
+  const proposalId = session.proposalId;
+  const repeated = await assertRepeatStartsNothing(proposalId, () => multisig.requestGuardianExecution(proposalId));
+  if (repeated) return repeated;
+
+  const started = Date.now();
+  const observed: string[] = [];
+  for (;;) {
+    let execution;
+    try {
+      execution = await session.multisig.executionStatus(session.proposalId);
+    } catch (error) {
+      return { kind: 'failed', classification: 'product', reason: `reading the execution failed after ${observed.join(' > ')}: ${String(error)}` };
+    }
+    if (observed[observed.length - 1] !== execution.state) observed.push(execution.state);
+    if (execution.state === 'committed') break;
+    if (execution.state === 'failed') {
+      const cause = execution.error ? `${execution.error.code}: ${execution.error.message}` : 'no cause';
+      return { kind: 'execution_failed', reason: `GUARDIAN execution failed after ${observed.join(' > ')}: ${cause}` };
+    }
+    if (Date.now() - started > GUARDIAN_EXECUTION_DEADLINE_MS) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `GUARDIAN execution did not commit in time; states seen ${observed.join(' > ')}`,
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+
+  return confirmGuardianCommit(session, session.proposalId, proposalLandsAt);
+}
+
+/**
+ * Once GUARDIAN reports `committed`, the chain and GUARDIAN's history must agree, exactly as a
+ * self-execution is judged.
+ */
+async function confirmGuardianCommit(
+  session: LiveSession,
+  proposalId: string,
+  proposalLandsAt: Parameters<typeof waitForExecution>[2],
+): Promise<ActionOutcome> {
+  try {
+    await session.cosigners[0].midenClient.sync();
+    await session.multisig!.syncState();
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `syncing after execution failed: ${String(error)}` };
+  }
+  const completion = await waitForExecution(session, proposalId, proposalLandsAt);
+  if (completion.kind === 'confirmed') return { kind: 'passed' };
+  return {
+    kind: 'failed',
+    classification: 'product',
+    reason: `GUARDIAN reported committed but the account did not agree: ${completion.reason}`,
+  };
+}
+
+/**
+ * Takes the threshold-met proposal to its outcome with the base client alone: authenticated
+ * GUARDIAN requests signed as one cosigner, with no multisig SDK and no node involved in the
+ * request or the polling. The multisig client only reads the chain afterwards, to judge the
+ * outcome. Mirrors `guardian_execute_base_client` in the Rust driver.
+ */
+export async function guardianExecuteBaseClient(context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig || !session.proposalId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no proposal has been created in this scenario' };
+  }
+  if (session.multisig.executionMode !== 'guardian_executable') {
+    return {
+      kind: 'failed',
+      classification: 'setup',
+      reason: 'the proposal was created by a self-executed client, so GUARDIAN holds no request',
+    };
+  }
+  const proposalLandsAt = await bindExecution(session, session.proposalId);
+  if ('failure' in proposalLandsAt) return proposalLandsAt.failure;
+
+  const base = new GuardianHttpClient(context.httpEndpoint);
+  base.setSigner(session.cosigners[0].signer);
+  const accountId = session.multisig.accountId;
+  try {
+    const accepted = await base.executeDeltaProposal(accountId, session.proposalId);
+    if (!accepted.newlyAccepted) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `GUARDIAN reported an execution it did not start: ${JSON.stringify(accepted)}`,
+      };
+    }
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `GUARDIAN refused the base client's execution request: ${String(error)}` };
+  }
+  const proposalId = session.proposalId;
+  const repeated = await assertRepeatStartsNothing(proposalId, () => base.executeDeltaProposal(accountId, proposalId));
+  if (repeated) return repeated;
+  const started = Date.now();
+  for (;;) {
+    let execution;
+    try {
+      execution = await base.getDeltaProposalExecution(accountId, session.proposalId);
+    } catch (error) {
+      return { kind: 'failed', classification: 'product', reason: `the base client could not read the execution: ${String(error)}` };
+    }
+    if (execution.state === 'committed') break;
+    if (execution.state === 'failed') {
+      const cause = execution.error ? `${execution.error.code}: ${execution.error.message}` : 'no cause';
+      return { kind: 'execution_failed', reason: `the base client saw the execution fail: ${cause}` };
+    }
+    if (Date.now() - started > GUARDIAN_EXECUTION_DEADLINE_MS) {
+      return { kind: 'failed', classification: 'product', reason: 'GUARDIAN execution did not commit in time' };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  return confirmGuardianCommit(session, session.proposalId, proposalLandsAt);
 }
 
 /**
@@ -1114,6 +1456,116 @@ export async function assertGuardianSwitched(
 }
 
 /**
+ * Rotates the account back from the second GUARDIAN to the main one.
+ *
+ * The online rotation leaves the main GUARDIAN holding the account as released.
+ * Switching back registers the account there again, and GUARDIAN takes a
+ * released account's state from the chain only: the registration that follows
+ * the switch transaction is refused as `state_not_on_chain` until that
+ * transaction lands, and the SDK has to wait it out. Every cosigner moves to
+ * the second GUARDIAN first, since the switch back is proposed and signed there.
+ */
+export async function switchGuardianBack(
+  context: ActionContext,
+  scenarioId: string,
+): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  const missing = requireLive(context);
+  if (missing) return missing;
+
+  const current = context.live!.migrationEndpoint;
+  if (!current) {
+    return { kind: 'failed', classification: 'setup', reason: 'no rotation target is configured' };
+  }
+  if (!session.migrating) {
+    return {
+      kind: 'failed',
+      classification: 'setup',
+      reason: 'switching back needs a rotation to the second GUARDIAN first',
+    };
+  }
+  const home = session.guardianEndpoint;
+
+  try {
+    const pubkey = await new GuardianHttpClient(home).getPubkey(session.scheme);
+    const commitment = typeof pubkey === 'string' ? pubkey : pubkey.commitment;
+
+    for (const cosigner of session.cosigners.slice(1)) {
+      cosigner.multisigClient.setGuardianEndpoint(current);
+    }
+
+    const proposal = await session.multisig.createSwitchGuardianProposal(home, commitment);
+    const pending = await session.multisig.syncProposals();
+    if (!pending.some((entry) => entry.id === proposal.id)) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the switch-back proposal ${proposal.id} is not in the pending set at ${current}`,
+      };
+    }
+
+    session.proposalId = proposal.id;
+    return { kind: 'passed' };
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `proposing the switch back to ${home} through ${current} failed: ${String(error)}`,
+    };
+  }
+}
+
+/**
+ * Confirms the account is bound to the main GUARDIAN again, and that the main
+ * GUARDIAN serves it: a cosigner that loads the account from it receives the
+ * state that binds it. A GUARDIAN that still held the account as released
+ * would refuse the load.
+ */
+export async function assertGuardianSwitchedBack(
+  context: ActionContext,
+  scenarioId: string,
+): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig || !session.accountId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  const missing = requireLive(context);
+  if (missing) return missing;
+
+  const home = session.guardianEndpoint;
+  const cosigner = session.cosigners[1];
+  if (!cosigner) {
+    return { kind: 'failed', classification: 'setup', reason: 'switching back needs a second cosigner' };
+  }
+
+  try {
+    const pubkey = await new GuardianHttpClient(home).getPubkey(session.scheme);
+    const expected = typeof pubkey === 'string' ? pubkey : pubkey.commitment;
+
+    cosigner.multisigClient.setGuardianEndpoint(home);
+    const reloaded = await cosigner.multisigClient.load(session.accountId, cosigner.signer);
+    const bound = await reloaded.getGuardianPublicKeyCommitment();
+    if (bound !== expected) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the main GUARDIAN at ${home} serves a state that binds ${bound}, not its own ${expected}`,
+      };
+    }
+    return { kind: 'passed' };
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `the main GUARDIAN at ${home} does not serve the account after the switch back: ${String(error)}`,
+    };
+  }
+}
+
+/**
  * A paused account is refused on a live network, and works again once unpaused.
  *
  * `det-account-paused` proves GUARDIAN's gate without a chain. This is the half
@@ -1339,9 +1791,10 @@ export async function handoffToRust(
 const SETTLE_DEADLINE_MS = 180_000;
 
 /**
- * Proposes, waiting out the window where GUARDIAN still reports the previous
- * change as pending. Creating a proposal is a GUARDIAN call, not a chain
- * submission, so retrying it risks nothing.
+ * Proposes, waiting out the window where GUARDIAN refuses a new proposal
+ * because earlier changes are still pending: the account's candidate queue is
+ * full, or, with a queue depth of 1, any change is pending. Creating a proposal
+ * is a GUARDIAN call, not a chain submission, so retrying it risks nothing.
  */
 async function proposeWhenSettled<T>(propose: () => Promise<T>): Promise<T> {
   const deadline = Date.now() + SETTLE_DEADLINE_MS;
@@ -1381,11 +1834,14 @@ export async function addSigner(context: ActionContext, scenarioId: string): Pro
   if (missing) return missing;
 
   try {
+    // The incoming signer talks to the GUARDIAN the account is registered
+    // with, which is not the main one for the candidate-queue scenarios.
     const [incoming] = await buildCosigners(
-      context.live!,
+      { ...context.live!, guardianEndpoint: session.guardianEndpoint },
       1,
       session.scheme,
       `${scenarioId}-incoming-${Date.now()}`,
+      session.cosigners[0].executionMode,
     );
     const before = await currentSignerSet(session);
     const commitment = incoming.signer.commitment.toLowerCase();
@@ -1575,6 +2031,154 @@ async function heldBalance(session: LiveSession): Promise<bigint> {
 }
 
 /**
+ * Proposes a private P2ID from the account to itself, and has the cosigner that exports the note
+ * list and keep its own copy of the proposal: GUARDIAN deletes the proposal once its transaction is
+ * canonical. Mirrors `send_private_p2id` in the Rust driver: the account is its own recipient, so it
+ * learns the note only from the note file a cosigner exports.
+ */
+export async function sendPrivateP2id(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig || !session.accountId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  if (!session.faucetId) {
+    return { kind: 'failed', classification: 'setup', reason: 'the account was never funded, so it holds nothing to send' };
+  }
+
+  try {
+    await session.cosigners[0].midenClient.sync();
+    const proposal = await proposeWhenSettled(() =>
+      session.multisig!.createP2idProposal(session.accountId!, session.faucetId!, P2ID_AMOUNT, {
+        noteType: NoteType.Private,
+      }),
+    );
+    session.proposalId = proposal.id;
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `proposing the private transfer failed: ${String(error)}`,
+    };
+  }
+  if (session.cosigners.length < 2) {
+    return {
+      kind: 'failed',
+      classification: 'setup',
+      reason: 'delivery needs a cosigner other than the proposer to export the note',
+    };
+  }
+  try {
+    const exporter = session.cosigners[1];
+    const loaded = await exporter.multisigClient.load(session.accountId, exporter.signer);
+    await exporter.midenClient.sync();
+    await loaded.syncState();
+    const listed = await loaded.syncProposals();
+    const ownCopy = listed.find((candidate) => normalizeHex(candidate.id) === normalizeHex(session.proposalId!));
+    if (!ownCopy) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the exporting cosigner does not see the pending proposal ${session.proposalId}`,
+      };
+    }
+    session.privateSend = ownCopy;
+    return { kind: 'passed' };
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `the exporting cosigner could not list proposals: ${String(error)}`,
+    };
+  }
+}
+
+/**
+ * Delivers the executed private P2ID note the way a recipient receives it. Mirrors
+ * `deliver_private_note` in the Rust driver: the note is first shown not to be consumable, a
+ * cosigner other than the proposer exports it from its own copy of the proposal, listed before
+ * GUARDIAN executed it, and the account imports the file and waits for that note to become
+ * consumable, which `note-consume` then spends.
+ */
+export async function deliverPrivateNote(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig || !session.accountId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  const proposal = session.privateSend;
+  if (!proposal) {
+    return { kind: 'failed', classification: 'setup', reason: 'no private transfer was proposed in this scenario' };
+  }
+  let noteId: string;
+  try {
+    noteId = normalizeHex(await session.multisig.getP2idNoteId(proposal));
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `rebuilding the private note id failed: ${String(error)}` };
+  }
+  const consumable = (ids: string[]) => ids.some((id) => normalizeHex(id) === noteId);
+
+  try {
+    await session.cosigners[0].midenClient.sync();
+    await session.multisig.syncState();
+    const before = await session.multisig.getConsumableNotes();
+    if (consumable(before.map((note) => note.id))) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `private note ${noteId} was consumable before its file was imported, so the import proves nothing`,
+      };
+    }
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `listing consumable notes failed: ${String(error)}` };
+  }
+
+  let bytes: Uint8Array;
+  try {
+    const exporter = session.cosigners[1];
+    const loaded = await exporter.multisigClient.load(session.accountId, exporter.signer);
+    bytes = await loaded.exportP2idNoteToBytes(proposal);
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `a cosigner could not export the private note from the proposal: ${String(error)}`,
+    };
+  }
+  try {
+    const imported = await session.multisig.importNoteFromBytes(bytes);
+    if (normalizeHex(imported) !== noteId) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the exported file imported note ${imported}, not ${noteId}`,
+      };
+    }
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `importing the exported note file failed: ${String(error)}` };
+  }
+
+  const deadline = Date.now() + NOTE_ARRIVAL_DEADLINE_MS;
+  let wait = POLL_START_MS;
+  let lastError: string | undefined;
+  while (Date.now() < deadline) {
+    try {
+      await session.cosigners[0].midenClient.sync();
+      await session.multisig.syncState();
+      const notes = await session.multisig.getConsumableNotes();
+      if (consumable(notes.map((note) => note.id))) return { kind: 'passed' };
+    } catch (error) {
+      lastError = String(error);
+    }
+    wait = await backoff(wait);
+  }
+  return {
+    kind: 'environment_blocked',
+    reason: `the imported private note ${noteId} did not become consumable within ${NOTE_ARRIVAL_DEADLINE_MS / 1000}s${
+      lastError ? `; last error: ${lastError}` : ''
+    }`,
+  };
+}
+
+/**
  * Proposes sending assets out of the multisig, back to the treasury that funded
  * it. A real counterparty rather than the account itself, so the note has to
  * leave the vault to somewhere that can actually claim it.
@@ -1645,6 +2249,42 @@ export async function assertAssetSent(_context: ActionContext, scenarioId: strin
       kind: 'failed',
       classification: 'product',
       reason: `reading the balance after the transfer failed: ${String(error)}`,
+    };
+  }
+}
+
+/**
+ * Proposes lowering the send override to one signature while the account
+ * threshold stays above it. A P2ID transfer also calls `create_note`, which
+ * keeps the account threshold, so the chain still needs that many signatures
+ * for a transfer: an SDK that asks for the send override alone gets an
+ * acknowledgement for a transfer the chain refuses (issue #524).
+ */
+export async function lowerProcedureThreshold(
+  _context: ActionContext,
+  scenarioId: string,
+): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  if (session.threshold < 2) {
+    return { kind: 'skipped', reason: 'a 1-of-n account has no override below its threshold' };
+  }
+
+  try {
+    const proposal = await proposeWhenSettled(() =>
+      session.multisig!.createUpdateProcedureThresholdProposal(OVERRIDE_PROCEDURE, 1),
+    );
+    session.proposalId = proposal.id;
+    session.expectedProcedure = OVERRIDE_PROCEDURE;
+    session.expectedProcedureThreshold = 1;
+    return { kind: 'passed' };
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `proposing the lower procedure threshold override failed: ${String(error)}`,
     };
   }
 }
@@ -1840,6 +2480,7 @@ export async function createCustomProposal(
 
     session.proposalId = proposal.id;
     session.customNonce = Number(proposal.nonce);
+    session.customProposalId = proposal.id;
     session.customRequest = bytes;
     return { kind: 'passed' };
   } catch (error) {
@@ -2051,11 +2692,11 @@ export async function abandonAndAssertHidden(
   if (session.customNonce === undefined) {
     return { kind: 'failed', classification: 'setup', reason: 'no custom proposal was prepared in this scenario' };
   }
-  if (!session.proposalId) {
-    return { kind: 'failed', classification: 'setup', reason: 'no proposal has been created in this scenario' };
+  if (!session.customProposalId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no custom proposal was prepared in this scenario' };
   }
   const nonce = session.customNonce;
-  const proposalId = session.proposalId;
+  const proposalId = session.customProposalId;
 
   // Established before abandoning, or the check afterwards means nothing: a
   // proposal already gone from the pending set would satisfy it without the
@@ -2077,8 +2718,9 @@ export async function abandonAndAssertHidden(
     };
   }
 
+  let abandoned: string;
   try {
-    await session.multisig.abandonCandidate(nonce);
+    abandoned = (await session.multisig.abandonCandidate(nonce, proposalId)).commitment;
   } catch (error) {
     return {
       kind: 'failed',
@@ -2092,7 +2734,7 @@ export async function abandonAndAssertHidden(
   let state = 'never answered';
   for (;;) {
     try {
-      const status = await session.multisig.abandonStatus(nonce);
+      const status = await session.multisig.abandonStatus(nonce, abandoned);
       if (status === 'abandoned') break;
       if (status === 'landed') {
         return {
@@ -2319,6 +2961,682 @@ export async function assertP2ideTimelocked(
       kind: 'failed',
       classification: 'product',
       reason: `reading the timelocked note back failed: ${String(error)}`,
+    };
+  }
+}
+
+/**
+ * Creates the account against the queue server, so every later action of the
+ * scenario talks to a GUARDIAN that queues chained candidates (issue #17). The
+ * main one keeps the default of one in-flight candidate per account.
+ */
+export async function createQueuedAccount(
+  context: ActionContext,
+  scenarioId: string,
+  shape: string,
+  scheme: Scheme,
+  executionMode: ProposalExecutionMode,
+): Promise<ActionOutcome> {
+  const missing = requireLive(context);
+  if (missing) return missing;
+  const queueEndpoint = context.live!.queueEndpoint;
+  if (!queueEndpoint) {
+    return {
+      kind: 'environment_blocked',
+      reason:
+        'QUAL_GUARDIAN_QUEUE_ENDPOINT is unset, so no queue-enabled GUARDIAN is running to qualify the candidate queue against',
+    };
+  }
+  return createAccount(
+    { ...context, live: { ...context.live!, guardianEndpoint: queueEndpoint } },
+    scenarioId,
+    shape,
+    scheme,
+    executionMode,
+  );
+}
+
+/** Matches the Rust driver's chained scenario. */
+const CHAINED_TRANSFERS = 3;
+
+/**
+ * Sends {@link CHAINED_TRANSFERS} transfers from one device back to back, never
+ * waiting for one to canonicalize before proposing the next, and asserts all of
+ * them landed and were promoted in nonce order, with GUARDIAN's state agreeing
+ * with the chain at the end.
+ *
+ * This is the premise of queueing chained candidates (issue #17), and the part
+ * no mock establishes: each transaction builds on the state the one before it
+ * produced while that one is still a queued candidate on GUARDIAN, and perhaps
+ * still in the node's mempool. At the default depth of one, GUARDIAN refuses
+ * the second proposal outright.
+ *
+ * Whether a transfer's delta was admitted behind a still-queued predecessor is
+ * timing, so it is observed rather than forced, on GUARDIAN's own clock: the
+ * time a delta was admitted, read right after its execution, against the time
+ * its predecessor became canonical (the stack runs a single queue server, so
+ * both are stamped by one clock). A proposal accepted behind a queued
+ * predecessor is not enough, because the predecessor can settle before that
+ * proposal's delta is pushed. A run that never saw a delta admitted behind a
+ * queued predecessor is environment-blocked rather than passed, because it
+ * would not have exercised the queue at all. Mirrors `send_chained_transfers`
+ * in the Rust driver.
+ */
+export async function sendChainedTransfers(
+  _context: ActionContext,
+  scenarioId: string,
+): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  if (!session.faucetId || !session.treasuryId) {
+    return { kind: 'failed', classification: 'setup', reason: 'the account was never funded, so it holds nothing to send' };
+  }
+
+  try {
+    await session.cosigners[0].midenClient.sync();
+    const before = await heldBalance(session);
+    const sending = P2ID_AMOUNT * BigInt(CHAINED_TRANSFERS);
+    if (before <= sending) {
+      return {
+        kind: 'failed',
+        classification: 'setup',
+        reason: `the account holds ${before}, which is not enough to send ${sending} and pay the fees`,
+      };
+    }
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `syncing before the transfers failed: ${String(error)}` };
+  }
+
+  const executed: { id: string; nonce: number; postState: string; admittedAt?: number }[] = [];
+  for (let index = 1; index <= CHAINED_TRANSFERS; index += 1) {
+    // Not `proposeWhenSettled`: waiting for the predecessor is exactly what this
+    // scenario must not do, so a refusal here is the failure. The SDK's
+    // default label (the store account's nonce plus one) is what must clear
+    // the queue's nonce rule here, so no nonce is passed.
+    let proposal;
+    try {
+      proposal = await session.multisig.createP2idProposal(session.treasuryId, session.faucetId, P2ID_AMOUNT);
+    } catch (error) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `proposing transfer ${index} of ${CHAINED_TRANSFERS} while ${executed.length} earlier one(s) were still settling was refused: ${String(error)}`,
+      };
+    }
+    const previous = executed[executed.length - 1];
+    if (previous && proposal.nonce !== previous.nonce + 1) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `transfer ${index} was proposed at nonce ${proposal.nonce}, not ${previous.nonce + 1} after its predecessor: the client did not build on the state its last transfer produced`,
+      };
+    }
+    try {
+      // This client does not sign its own proposal at creation.
+      await session.multisig.signProposal(proposal.id);
+      await session.multisig.executeProposal(proposal.id);
+      const account = await session.multisig.getStoreAccount();
+      executed.push({
+        id: proposal.id,
+        nonce: proposal.nonce,
+        postState: normalizeWord(account.to_commitment().toHex()),
+      });
+    } catch (error) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `executing transfer ${index} of ${CHAINED_TRANSFERS} (nonce ${proposal.nonce}) failed: ${String(error)}`,
+      };
+    }
+    // Read before the worker can promote the delta, which replaces its
+    // admission time with the time it became canonical.
+    try {
+      executed[executed.length - 1].admittedAt = await candidateAdmittedAt(session, proposal.nonce);
+    } catch (error) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `reading transfer ${index}'s delta (nonce ${proposal.nonce}) right after its execution failed: ${String(error)}`,
+      };
+    }
+  }
+
+  // The head of the chain is confirmed the way every other scenario confirms an
+  // execution: the chain holds its post-state, and GUARDIAN's canonical history
+  // carries it at its nonce.
+  const last = executed[executed.length - 1];
+  const completion = await waitForExecution(session, last.id, { kind: 'nonce', nonce: last.nonce });
+  if (completion.kind === 'discarded') {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `the last transfer (nonce ${last.nonce}) left the pending set without becoming canonical: ${completion.reason}`,
+    };
+  }
+  if (completion.kind === 'pending') {
+    return { kind: 'environment_blocked', reason: `the last transfer (nonce ${last.nonce}) was ${completion.reason}` };
+  }
+
+  // Every transfer before it is canonical too, at its own nonce, carrying the
+  // post-state its execution produced, and promoted no later than the one after
+  // it: GUARDIAN walked the chain in nonce order. A transfer whose delta was
+  // admitted before its predecessor became canonical was queued behind it.
+  let admittedBehindACandidate = 0;
+  try {
+    const history = await session.multisig.deltaHistory({ limit: 20 });
+    let promotedAt: string | undefined;
+    for (const [position, transfer] of executed.entries()) {
+      const entry = history.entries.find((candidate) => Number(candidate.nonce) === transfer.nonce);
+      if (!entry) {
+        return {
+          kind: 'failed',
+          classification: 'product',
+          reason: `transfer ${position + 1} (nonce ${transfer.nonce}) is not canonical although the chain moved past it`,
+        };
+      }
+      if (!entry.newCommitment || normalizeWord(entry.newCommitment) !== transfer.postState) {
+        return {
+          kind: 'failed',
+          classification: 'product',
+          reason: `transfer ${position + 1} (nonce ${transfer.nonce}) is canonical with commitment ${entry.newCommitment ?? 'none'}, but its execution produced ${transfer.postState}`,
+        };
+      }
+      if (promotedAt !== undefined && entry.timestamp < promotedAt) {
+        return {
+          kind: 'failed',
+          classification: 'product',
+          reason: `transfer ${position + 1} (nonce ${transfer.nonce}) was promoted at ${entry.timestamp}, before its predecessor at ${promotedAt}`,
+        };
+      }
+      if (
+        promotedAt !== undefined &&
+        transfer.admittedAt !== undefined &&
+        transfer.admittedAt < Date.parse(promotedAt)
+      ) {
+        admittedBehindACandidate += 1;
+      }
+      promotedAt = entry.timestamp;
+    }
+    await session.multisig.verifyStateCommitment();
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `checking the settled chain failed: ${String(error)}`,
+    };
+  }
+
+  if (admittedBehindACandidate === 0) {
+    return {
+      kind: 'environment_blocked',
+      reason: `each of the ${CHAINED_TRANSFERS} transfers' predecessors became canonical before its delta was admitted (or the admission was never observed), so no delta was queued behind a candidate and the queue was never exercised`,
+    };
+  }
+  return { kind: 'passed' };
+}
+
+/**
+ * When GUARDIAN admitted the delta at `nonce`, read as the first cosigner (the
+ * SDK reports where a delta is in the abandon lifecycle, not when it was
+ * admitted). Undefined once it is no longer a candidate, because the worker
+ * promoted it first, which is no evidence either way. The delta was just
+ * admitted, so a read that fails is a failure, not missing evidence.
+ */
+async function candidateAdmittedAt(session: LiveSession, nonce: number): Promise<number | undefined> {
+  const delta = await session.cosigners[0].multisigClient.guardianClient.getDelta(session.accountId!, nonce);
+  if (delta.status.status !== 'candidate') return undefined;
+  const admittedAt = Date.parse(delta.status.timestamp);
+  if (Number.isNaN(admittedAt)) {
+    throw new Error(`GUARDIAN reported an unreadable admission time ${delta.status.timestamp}`);
+  }
+  return admittedAt;
+}
+
+/** Whether `error` is GUARDIAN refusing with `conflict_pending_delta`. */
+function isPendingDeltaConflict(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'conflict_pending_delta';
+}
+
+/**
+ * While a stranded head holds the queue, a proposal built on the canonical
+ * state is refused at once, whatever it is labelled with.
+ *
+ * The head is the producer's prepared but never submitted transaction (the
+ * `custom-proposal-prepare` step): acknowledged, so queued, and never going to
+ * land. The account's local state never included it, so the next proposal is
+ * built on the canonical state and the SDK labels it with the account's next
+ * nonce, which is the head's own nonce (as on the Rust leg). Its delta could
+ * never be admitted, and on a queue with room it would otherwise have been
+ * stored for cosigners to sign, pinned behind the head. Mirrors
+ * `assert_stranded_head_blocks_proposal` in the Rust driver.
+ *
+ * This leg then labels a proposal with the head's nonce plus one explicitly, as
+ * an integration computing its own nonces might. The label extends the queue,
+ * but the SDK also names the state it built the summary on (`baseCommitment`,
+ * issue #517): the canonical state, which the head already claimed, so
+ * GUARDIAN refuses this one too, records nothing, and the account does not
+ * move. A server before 0.19.0 ignored the base and recorded it pinned to the
+ * head's post-state, where only the SDK's pin guard stopped its execution.
+ */
+export async function assertStrandedHeadBlocksProposal(
+  _context: ActionContext,
+  scenarioId: string,
+): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  if (session.customNonce === undefined) {
+    return { kind: 'failed', classification: 'setup', reason: 'no custom proposal was prepared in this scenario' };
+  }
+  if (!session.faucetId || !session.treasuryId) {
+    return { kind: 'failed', classification: 'setup', reason: 'the account was never funded, so it holds nothing to send' };
+  }
+  const head = session.customNonce;
+
+  try {
+    if ((await candidateAdmittedAt(session, head)) === undefined) {
+      return {
+        kind: 'failed',
+        classification: 'setup',
+        reason: `the prepared head at nonce ${head} is not a queued candidate`,
+      };
+    }
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `reading the head at nonce ${head} failed: ${String(error)}` };
+  }
+
+  try {
+    const proposal = await session.multisig.createP2idProposal(session.treasuryId, session.faucetId, P2ID_AMOUNT);
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `a proposal at nonce ${proposal.nonce} was accepted while the stranded head holds nonce ${head}; its delta could never be admitted`,
+    };
+  } catch (error) {
+    if (!isPendingDeltaConflict(error)) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the proposal behind the stranded head was refused, but not as a pending conflict: ${String(error)}`,
+      };
+    }
+  }
+
+  let base: string;
+  try {
+    base = normalizeWord((await session.multisig.getStoreAccount()).to_commitment().toHex());
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `reading the account failed: ${String(error)}` };
+  }
+  try {
+    const pastTheHead = await session.multisig.createP2idProposal(session.treasuryId, session.faucetId, P2ID_AMOUNT, {
+      nonce: head + 1,
+    });
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `a proposal labelled past the head (nonce ${pastTheHead.nonce}) was recorded behind the stranded head although it was built on ${base}, the state the head claimed`,
+    };
+  } catch (error) {
+    if (!isPendingDeltaConflict(error)) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the proposal labelled past the head, built on the state the head claimed, was refused, but not as a pending conflict: ${String(error)}`,
+      };
+    }
+  }
+  // Nothing recorded at its nonce, and the account did not move.
+  try {
+    const recorded = (
+      await session.cosigners[0].multisigClient.guardianClient.getDeltaProposals(session.accountId!)
+    ).filter((proposal) => proposal.nonce === head + 1);
+    if (recorded.length > 0) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `GUARDIAN holds ${recorded.length} proposal(s) at nonce ${head + 1}, although the proposal labelled past the head was refused`,
+      };
+    }
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `listing GUARDIAN's proposals failed: ${String(error)}`,
+    };
+  }
+  try {
+    const after = normalizeWord((await session.multisig.getStoreAccount()).to_commitment().toHex());
+    if (after !== base) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the refused proposal still moved the local account from ${base} to ${after}`,
+      };
+    }
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `reading the account back failed: ${String(error)}` };
+  }
+  return { kind: 'passed' };
+}
+
+/**
+ * Abandons the stranded head and shows the account recovers: once the abandon
+ * resolves, a fresh transfer built on the resynced state is accepted, lands,
+ * and is promoted. Mirrors `abandon_stranded_head_and_recover` in the Rust
+ * driver.
+ */
+export async function abandonStrandedHeadAndRecover(
+  _context: ActionContext,
+  scenarioId: string,
+): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  if (session.customNonce === undefined) {
+    return { kind: 'failed', classification: 'setup', reason: 'no custom proposal was prepared in this scenario' };
+  }
+  if (!session.faucetId || !session.treasuryId) {
+    return { kind: 'failed', classification: 'setup', reason: 'the account was never funded, so it holds nothing to send' };
+  }
+  if (!session.customProposalId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no custom proposal was prepared in this scenario' };
+  }
+  const head = session.customNonce;
+
+  let abandoned: string;
+  try {
+    abandoned = (await session.multisig.abandonCandidate(head, session.customProposalId)).commitment;
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `abandoning the stranded head at nonce ${head} failed: ${String(error)}`,
+    };
+  }
+  const abandonDeadline = Date.now() + ABANDON_DEADLINE_MS;
+  let wait = POLL_START_MS;
+  let state = 'never answered';
+  for (;;) {
+    try {
+      const status = await session.multisig.abandonStatus(head, abandoned);
+      if (status === 'abandoned') break;
+      if (status === 'landed') {
+        return {
+          kind: 'failed',
+          classification: 'product',
+          reason: 'the stranded head canonicalized although nothing ever submitted it',
+        };
+      }
+      state = status;
+    } catch (error) {
+      state = String(error);
+    }
+    if (Date.now() >= abandonDeadline) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the abandoned head at nonce ${head} was still ${state} after ${ABANDON_DEADLINE_MS / 1000}s`,
+      };
+    }
+    wait = await backoff(wait);
+  }
+
+  let proposal;
+  try {
+    await session.cosigners[0].midenClient.sync();
+    await session.multisig.syncState();
+    proposal = await session.multisig.createP2idProposal(session.treasuryId, session.faucetId, P2ID_AMOUNT);
+    await session.multisig.signProposal(proposal.id);
+    await session.multisig.executeProposal(proposal.id);
+    await session.multisig.syncState();
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `the account did not take a fresh transfer after the abandon resolved: ${String(error)}`,
+    };
+  }
+
+  const completion = await waitForExecution(session, proposal.id, { kind: 'nonce', nonce: proposal.nonce });
+  if (completion.kind === 'confirmed') return { kind: 'passed' };
+  if (completion.kind === 'discarded') {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `the fresh transfer left the pending set without becoming canonical: ${completion.reason}`,
+    };
+  }
+  return { kind: 'environment_blocked', reason: `the fresh transfer was ${completion.reason}` };
+}
+
+/**
+ * Assigns the stack's `qual-cap` module to the scenario's account with a cap
+ * of exactly what `asset-send` sends, and reads it back through the account's
+ * own policy listing. Mirrors `assign_cap` in the Rust driver.
+ */
+export async function assignModuleCap(context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  return assignToFundedAccount(context, scenarioId, CAP, (faucetId) => ({
+    max_per_transaction: { [faucetId]: P2ID_AMOUNT.toString() },
+  }));
+}
+
+/**
+ * Lowers the scenario account's cap to one unit below what `asset-send`
+ * proposed, after the proposal was created under the old cap. Mirrors
+ * `lower_cap` in the Rust driver.
+ */
+export async function lowerModuleCap(context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  return assignToFundedAccount(context, scenarioId, CAP, (faucetId) => ({
+    max_per_transaction: { [faucetId]: (P2ID_AMOUNT - 1n).toString() },
+  }));
+}
+
+/**
+ * The proposal `asset-send` created at the cap is refused when GUARDIAN is
+ * asked to sign it, once `module-cap-lower` lowered the cap below it:
+ * `before_transaction_approved` decides at execution whatever creation
+ * allowed. The refusal names the module and `amount_cap_exceeded`, and the
+ * account's nonce and balance on chain do not move. Mirrors
+ * `assert_ack_refused` in the Rust driver.
+ */
+export async function assertModuleAckRefused(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig || !session.proposalId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no proposal has been created in this scenario' };
+  }
+  if (!session.faucetId) {
+    return { kind: 'failed', classification: 'setup', reason: 'the account was never funded, so it holds nothing to send' };
+  }
+  const multisig = session.multisig;
+  const proposalId = session.proposalId;
+  const nonceBefore = await chainNonce(session);
+  const balanceBefore = await heldBalance(session);
+  if (nonceBefore === null) {
+    return { kind: 'failed', classification: 'product', reason: 'the account could not be read before executing' };
+  }
+
+  const refused = await expectDenied(
+    'executing a proposal over the lowered cap',
+    async () => {
+      await multisig.syncProposals();
+      await multisig.executeProposal(proposalId);
+    },
+    CAP,
+    'amount_cap_exceeded',
+  );
+  if (refused.kind !== 'passed') return refused;
+
+  const nonceAfter = await chainNonce(session);
+  const balanceAfter = await heldBalance(session);
+  if (nonceAfter !== nonceBefore || balanceAfter !== balanceBefore) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `the refused execution still moved the account: nonce ${nonceBefore} -> ${nonceAfter}, balance ${balanceBefore} -> ${balanceAfter}`,
+    };
+  }
+  return { kind: 'passed' };
+}
+
+/**
+ * Assigns the stack's `qual-recipient` module to the scenario's account with a
+ * denylist naming the funding faucet, an account the scenario never pays, and
+ * reads it back through the account's own policy listing. `deny_unknown` is
+ * left unset, so it is on. Mirrors `assign_recipient_denylist` in the Rust
+ * driver.
+ */
+export async function assignModuleRecipientDenylist(
+  context: ActionContext,
+  scenarioId: string,
+): Promise<ActionOutcome> {
+  return assignToFundedAccount(context, scenarioId, RECIPIENT, (faucetId) => ({ denylist: [faucetId] }));
+}
+
+async function assignToFundedAccount(
+  context: ActionContext,
+  scenarioId: string,
+  moduleId: string,
+  params: (faucetId: string) => Record<string, unknown>,
+): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig || !session.accountId) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  if (!session.faucetId) {
+    return {
+      kind: 'failed',
+      classification: 'setup',
+      reason: 'the account was never funded, so there is no asset to build the params from',
+    };
+  }
+  const assignedParams = params(session.faucetId);
+  const assigned = await setAccountModules(context, session.accountId, [{ moduleId, params: assignedParams }]);
+  if (assigned) return assigned;
+
+  try {
+    const policies = await session.multisig.getPolicies();
+    const policy = policies.find((entry) => entry.moduleId === moduleId);
+    if (!policy) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the account's policies do not list the ${moduleId} it was assigned: ${JSON.stringify(policies)}`,
+      };
+    }
+    const expected = JSON.stringify(assignedParams);
+    if (JSON.stringify(policy.params) !== expected && JSON.stringify(policy.accountLayer) !== expected) {
+      return {
+        kind: 'failed',
+        classification: 'product',
+        reason: `the account's policies list ${moduleId} without the params it was assigned: ${JSON.stringify(policy)}`,
+      };
+    }
+    return { kind: 'passed' };
+  } catch (error) {
+    return { kind: 'failed', classification: 'product', reason: `listing the account's policies failed: ${String(error)}` };
+  }
+}
+
+/**
+ * One unit over the cap is refused by the dry-run check and at creation,
+ * naming the module and `amount_cap_exceeded`; the capped amount itself passes
+ * the check. The transaction also pays the network fee, so the capped amount
+ * passing is what shows the fee note is not counted as a payment. Mirrors
+ * `assert_cap_refuses` in the Rust driver.
+ */
+export async function assertModuleCapRefuses(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  if (!session.faucetId || !session.treasuryId) {
+    return { kind: 'failed', classification: 'setup', reason: 'the account was never funded, so it holds nothing to send' };
+  }
+  const multisig = session.multisig;
+  const send = (amount: bigint) =>
+    ({ type: 'p2id', recipientId: session.treasuryId!, faucetId: session.faucetId!, amount }) as const;
+
+  const overCheck = await expectDenied(
+    'the check of a payment over the cap',
+    () => proposeWhenSettled(() => multisig.checkTransaction(send(P2ID_AMOUNT + 1n))),
+    CAP,
+    'amount_cap_exceeded',
+  );
+  if (overCheck.kind !== 'passed') return overCheck;
+  const over = await expectDenied(
+    'a payment over the cap',
+    () =>
+      proposeWhenSettled(() =>
+        multisig.createP2idProposal(session.treasuryId!, session.faucetId!, P2ID_AMOUNT + 1n),
+      ),
+    CAP,
+    'amount_cap_exceeded',
+  );
+  if (over.kind !== 'passed') return over;
+
+  try {
+    await proposeWhenSettled(() => multisig.checkTransaction(send(P2ID_AMOUNT)));
+    return { kind: 'passed' };
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason: `the check of a payment of exactly the cap was refused, so the fee may count as a payment: ${String(error)}`,
+    };
+  }
+}
+
+/**
+ * A payment to the blocked recipient is refused by the dry-run check and at
+ * creation, naming the module and `recipient_blocked`; a payment to the
+ * treasury, which the denylist does not name, passes the check. That
+ * transaction also carries the fee note, which has no recipient a denylist can
+ * check, so it passing shows the fee note is not read as a payment. Mirrors
+ * `assert_recipient_refuses` in the Rust driver.
+ */
+export async function assertModuleRecipientRefuses(_context: ActionContext, scenarioId: string): Promise<ActionOutcome> {
+  const session = sessions.get(scenarioId);
+  if (!session?.multisig) {
+    return { kind: 'failed', classification: 'setup', reason: 'no account has been created in this scenario' };
+  }
+  if (!session.faucetId || !session.treasuryId) {
+    return { kind: 'failed', classification: 'setup', reason: 'the account was never funded, so it holds nothing to send' };
+  }
+  const multisig = session.multisig;
+  const faucetId = session.faucetId;
+  const pay = (recipientId: string) =>
+    ({ type: 'p2id', recipientId, faucetId, amount: P2ID_AMOUNT }) as const;
+
+  const blockedCheck = await expectDenied(
+    'the check of a payment to the blocked recipient',
+    () => proposeWhenSettled(() => multisig.checkTransaction(pay(faucetId))),
+    RECIPIENT,
+    'recipient_blocked',
+  );
+  if (blockedCheck.kind !== 'passed') return blockedCheck;
+  const blocked = await expectDenied(
+    'a payment to the blocked recipient',
+    () => proposeWhenSettled(() => multisig.createP2idProposal(faucetId, faucetId, P2ID_AMOUNT)),
+    RECIPIENT,
+    'recipient_blocked',
+  );
+  if (blocked.kind !== 'passed') return blocked;
+
+  try {
+    await proposeWhenSettled(() => multisig.checkTransaction(pay(session.treasuryId!)));
+    return { kind: 'passed' };
+  } catch (error) {
+    return {
+      kind: 'failed',
+      classification: 'product',
+      reason:
+        'the check of a payment to a recipient the denylist does not name was refused, so the fee note may be ' +
+        `read as a payment to an unknown recipient: ${String(error)}`,
     };
   }
 }

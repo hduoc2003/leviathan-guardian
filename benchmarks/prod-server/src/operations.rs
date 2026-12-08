@@ -7,11 +7,12 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::{
     InputNotes, RawOutputNotes, TransactionSummary, TransactionSummaryUserParams,
 };
-use miden_protocol::{Felt, Word, ZERO};
+use miden_protocol::{Felt, ONE, Word, ZERO};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum OperationKind {
+    GetCanonicalNonce,
     GetState,
     PushDelta,
 }
@@ -19,22 +20,27 @@ pub enum OperationKind {
 impl OperationKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::GetCanonicalNonce => "get_canonical_nonce",
             Self::GetState => "get_state",
             Self::PushDelta => "push_delta",
         }
     }
 }
 
-pub fn create_delta_payload(account_id: &AccountId, nonce: u64) -> Result<Value> {
+/// An empty transaction's summary that leaves the account at `nonce`, one past the state it
+/// builds on: a transaction increments the nonce by one, and GUARDIAN refuses a delta labelled
+/// with any nonce but the one it leaves the account at (issue #518). The nonce is also the
+/// salt, so every push on an account has a summary, and a proposal, of its own.
+pub fn create_delta_summary(account_id: &AccountId, nonce: u64) -> Result<TransactionSummary> {
     let account_delta = AccountDelta::new(
         *account_id,
         AccountStoragePatch::default(),
         AccountVaultDelta::default(),
         AccountCodePatch::default(),
-        Felt::new_unchecked(nonce),
+        ONE,
     )
     .map_err(|error| anyhow!("failed to build account delta: {error}"))?;
-    let tx_summary = TransactionSummary::new(
+    Ok(TransactionSummary::new(
         account_delta,
         InputNotes::new(Vec::new())
             .map_err(|error| anyhow!("failed to build input notes: {error}"))?,
@@ -43,7 +49,30 @@ pub fn create_delta_payload(account_id: &AccountId, nonce: u64) -> Result<Value>
         BlockNumber::from(0),
         Word::from([ZERO; 4]),
         0,
-        TransactionSummaryUserParams::new([ZERO; 6]),
-    );
-    Ok(tx_summary.to_json())
+        TransactionSummaryUserParams::new([
+            ZERO,
+            ZERO,
+            Felt::new_unchecked(nonce),
+            ZERO,
+            ZERO,
+            ZERO,
+        ]),
+    ))
+}
+
+pub fn create_delta_payload(account_id: &AccountId, nonce: u64) -> Result<Value> {
+    Ok(create_delta_summary(account_id, nonce)?.to_json())
+}
+
+/// The proposal for a benchmark delta, as a client stores it before
+/// collecting approvals: a multisig push is admitted only against a pending
+/// proposal holding the threshold of verified approvals.
+pub fn proposal_payload(summary: &TransactionSummary) -> Value {
+    serde_json::json!({
+        "tx_summary": summary.to_json(),
+        "metadata": {
+            "proposal_type": "benchmark",
+            "bound_block_num": summary.block_number().as_u32(),
+        },
+    })
 }
