@@ -1,6 +1,6 @@
 {
   "name": "@openzeppelin/miden-multisig-client",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "TypeScript SDK for Miden multisig accounts with GUARDIAN integration",
   "repository": {
     "type": "git",
@@ -48,7 +48,7 @@
     "@openzeppelin/guardian-client": "file:../guardian-client"
   },
   "devDependencies": {
-    "@openzeppelin/guardian-operator-client": "^0.20.0",
+    "@openzeppelin/guardian-operator-client": "^0.21.0",
     "@playwright/test": "^1.60.0",
     "@types/node": "^24.13.5",
     "fake-indexeddb": "^6.2.5",
