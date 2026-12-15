@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Word } from '@miden-sdk/miden-sdk';
+import type { Word } from '@leviathan-sdk/leviathan-sdk';
 
 const {
   mockFungibleAssetConstructor,
@@ -55,7 +55,7 @@ const {
   };
 });
 
-vi.mock('@miden-sdk/miden-sdk', () => {
+vi.mock('@leviathan-sdk/leviathan-sdk', () => {
   class Felt {
     readonly value: bigint;
 
@@ -147,7 +147,7 @@ vi.mock('@miden-sdk/miden-sdk', () => {
     Felt,
     FeltArray,
     FungibleAsset,
-    MidenArrays: {
+    LeviathanArrays: {
       NoteArray,
     },
     Note,
@@ -187,11 +187,11 @@ vi.mock('../utils/random.js', () => ({
   randomWord: mockRandomWord,
 }));
 
-import { TransactionRequestBuilder } from '@miden-sdk/miden-sdk';
+import { TransactionRequestBuilder } from '@leviathan-sdk/leviathan-sdk';
 import { buildP2idTransactionRequest, parseP2idNoteType, p2idNoteTypeToMetadata } from './p2id.js';
 
 const client = { feeAwareTransactionRequestBuilder: mockFeeAwareBuilder } as never;
-import { NoteType } from '@miden-sdk/miden-sdk';
+import { NoteType } from '@leviathan-sdk/leviathan-sdk';
 
 const FAUCET_ID = '0x7bfb0f38b0fafa103f86a805594171';
 

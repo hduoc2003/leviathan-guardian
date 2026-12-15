@@ -713,7 +713,7 @@ core = false
 # where the SDK's responsibility ends: a custom proposal is deliberately not
 # executed by `execute_proposal` (the SDK cannot rebuild an arbitrary producer
 # transaction), so it hands back the cosigner signatures and GUARDIAN's
-# acknowledgement and the integration submits with its own Miden client.
+# acknowledgement and the integration submits with its own Leviathan client.
 # Preparing re-executes the producer's own bytes at the chain tip, bound to the
 # proposal's block, and refuses unless they reproduce the signed commitment, so reaching it
 # proves the label survived, the threshold was met, and the bytes still match

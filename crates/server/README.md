@@ -94,15 +94,15 @@ The JSON payload is a plain array of serialized Falcon public key hex strings:
 Local example:
 
 ```bash
-GUARDIAN_NETWORK_TYPE=MidenLocal \
+GUARDIAN_NETWORK_TYPE=LeviathanLocal \
 GUARDIAN_OPERATOR_PUBLIC_KEYS_FILE=/tmp/guardian-operator-public-keys.json \
 cargo run -p guardian-server --bin server
 ```
 
 `GUARDIAN_NETWORK_TYPE` pins network identity and the default node endpoint.
 To point at a node on another host or port without changing identity, set
-`GUARDIAN_MIDEN_RPC_ENDPOINT`; `GUARDIAN_MIDEN_RPC_TIMEOUT_MS` and
-`GUARDIAN_MIDEN_RPC_MAX_ATTEMPTS` tune the per-request deadline and the
+`GUARDIAN_LEVIATHAN_RPC_ENDPOINT`; `GUARDIAN_LEVIATHAN_RPC_TIMEOUT_MS` and
+`GUARDIAN_LEVIATHAN_RPC_MAX_ATTEMPTS` tune the per-request deadline and the
 opt-in read retry budget for eligible non-canonicalization reads
 (submissions are never retried, and canonicalization makes one attempt per
 node read — later passes provide recovery). Embedders using the
@@ -115,7 +115,7 @@ networks without reshaping the builder surface. See
 Deployed example:
 
 ```bash
-GUARDIAN_NETWORK_TYPE=MidenTestnet \
+GUARDIAN_NETWORK_TYPE=LeviathanTestnet \
 GUARDIAN_OPERATOR_PUBLIC_KEYS_SECRET_ID=arn:aws:secretsmanager:us-east-1:123456789012:secret:guardian/operators \
 cargo run -p guardian-server --bin server
 ```
@@ -138,7 +138,7 @@ with the `evm` feature for local EVM proposal coordination through
 `/evm/auth/*`, `/evm/accounts`, and `/evm/proposals*`:
 
 ```bash
-GUARDIAN_NETWORK_TYPE=MidenTestnet \
+GUARDIAN_NETWORK_TYPE=LeviathanTestnet \
 GUARDIAN_EVM_RPC_URLS=31337=http://127.0.0.1:8545 \
 GUARDIAN_EVM_ENTRYPOINT_ADDRESS=0x433709009b8330fda32311df1c2afa402ed8d009 \
 cargo run -p guardian-server --features evm --bin server

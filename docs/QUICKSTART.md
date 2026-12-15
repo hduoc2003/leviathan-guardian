@@ -12,14 +12,14 @@ The compose file sets the container paths it needs, but you must choose a
 network explicitly — `GUARDIAN_NETWORK_TYPE` has no default and the server
 refuses to start without it (there is no fallback network). Set it in a
 local `.env` file or export it in your shell; accepted values are
-`MidenLocal`, `MidenDevnet`, `MidenTestnet`, `MidenCedar`, and `MidenMainnet`. The same
+`LeviathanLocal`, `LeviathanDevnet`, `LeviathanTestnet`, `LeviathanCedar`, and `LeviathanMainnet`. The same
 requirement applies when you run the server directly with `cargo run`; see
 [`LOCAL_DEV.md`](./LOCAL_DEV.md#environment-file).
 
 ## Run
 
 ```bash
-echo "GUARDIAN_NETWORK_TYPE=MidenTestnet" > .env
+echo "GUARDIAN_NETWORK_TYPE=LeviathanTestnet" > .env
 docker compose up --build -d
 ```
 
@@ -58,10 +58,10 @@ This is enough to point an example SDK at:
 cd examples/demo && cargo run --release
 ```
 
-The demo also needs a Miden RPC endpoint running the Miden line this
+The demo also needs a Leviathan RPC endpoint running the Miden line this
 workspace pins. [`MIDEN_COMPATIBILITY.md`](./MIDEN_COMPATIBILITY.md#support-matrix)
 says which line that is and which public networks run it; when none does,
-run a local `miden-node` from that line and point the demo at it. If you upgraded from
+run a local `leviathan-node` from that line and point the demo at it. If you upgraded from
 an older checkout, wipe stale local state first (`store.sqlite3`,
 `~/.guardian`): state from a previous Miden line does not load (see
 [`MIDEN_COMPATIBILITY.md`](./MIDEN_COMPATIBILITY.md#data-resets)). See

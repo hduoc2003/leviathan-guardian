@@ -9,7 +9,7 @@
 - **get_canonical_nonce**: authenticates and returns the account nonce and commitment stored with the latest persisted account state, without loading the state blob, so a client can skip `get_state` when that nonce is below its local nonce, or equal to it at the same commitment (issue #191). A state stored before nonces were kept is decoded once, and its nonce is backfilled onto the row only while the row still holds that state.
 - **get_delta**: authenticates and returns a specific delta by nonce.
 - **get_delta_since**: authenticates, fetches deltas after a given nonce (excluding discarded), merges their payloads via the network client, and returns a single merged delta snapshot.
-- **push_delta_proposal**: creates a pending Miden proposal by validating `tx_summary` against the tail of the account's candidate queue (the canonical state when nothing is queued) and deriving IDs through the Miden network client. Its `nonce` must be the account's next nonce, the label its delta will carry: the newest queued candidate's plus one, or the canonical state's account nonce plus one when nothing is queued (issue #518). When its payload names `base_commitment`, the state the summary was built on (issue #517), that base is classified against the queue like a delta's `prev_commitment`: the tail is admitted, a base another queued candidate claimed is `409 conflict_pending_delta`, any other is `400 commitment_mismatch`, and a malformed one is `400 invalid_delta`. It is refused with `409 conflict_pending_delta` when its delta could not be admitted until the queue drains: while the queue is full, when its nonce is at or below the newest queued candidate's, or when the newest queued candidate changes the account's signer set, a signer's scheme, or the guardian key or its scheme; and with `400 invalid_delta` when its nonce is otherwise not the next nonce. The metadata is stored as sent apart from normalizing `proposal_type`, `description`, `amount` and `required_signatures`; client fields such as `bound_block_num` pass through unread.
+- **push_delta_proposal**: creates a pending Miden proposal by validating `tx_summary` against the tail of the account's candidate queue (the canonical state when nothing is queued) and deriving IDs through the Leviathan network client. Its `nonce` must be the account's next nonce, the label its delta will carry: the newest queued candidate's plus one, or the canonical state's account nonce plus one when nothing is queued (issue #518). When its payload names `base_commitment`, the state the summary was built on (issue #517), that base is classified against the queue like a delta's `prev_commitment`: the tail is admitted, a base another queued candidate claimed is `409 conflict_pending_delta`, any other is `400 commitment_mismatch`, and a malformed one is `400 invalid_delta`. It is refused with `409 conflict_pending_delta` when its delta could not be admitted until the queue drains: while the queue is full, when its nonce is at or below the newest queued candidate's, or when the newest queued candidate changes the account's signer set, a signer's scheme, or the guardian key or its scheme; and with `400 invalid_delta` when its nonce is otherwise not the next nonce. The metadata is stored as sent apart from normalizing `proposal_type`, `description`, `amount` and `required_signatures`; client fields such as `bound_block_num` pass through unread.
 - **sign_delta_proposal**: appends one signer signature to a pending Miden proposal. The signature must verify for one of the account's cosigners, under the scheme the account registers that cosigner with; otherwise it is refused with `invalid_proposal_signature`. The append commits only if the proposal is unchanged since it was read, and otherwise is applied again to the current proposal, so concurrent signings never drop each other's approval (the multisig push gate counts the stored approvals).
 - **evm_session**: issues an EIP-712 wallet challenge, recovers the EOA with `ecrecover`, consumes the nonce once, and creates a cookie-backed session.
 - **evm_accounts**: registers EVM smart accounts under `/evm/accounts` by validating the cookie session signer, server-owned chain config, ERC-7579 validator installation, and signer snapshot before storing account metadata without state or acknowledgement data.
@@ -795,7 +795,7 @@ sequenceDiagram
     participant C as Cosigner
     participant G as Guardian
     participant P as Remote prover
-    participant N as Miden node
+    participant N as Leviathan node
     C->>G: POST /delta/proposal/execution
     G-->>C: 202 pending
     G->>N: chain tip, chain view at R
@@ -891,7 +891,7 @@ proof.
   cooldown, so a stream still failing when retried goes back to polling
   at its first failure. `stream` and `poll`
   modes never switch. The node must answer a subscription within
-  `GUARDIAN_MIDEN_RPC_TIMEOUT_MS` or the open counts as a failure, and
+  `GUARDIAN_LEVIATHAN_RPC_TIMEOUT_MS` or the open counts as a failure, and
   losing the lease stops an open still waiting. A task of its own drains
   the stream into a local queue of 64 blocks, so a briefly slow consumer
   never backs the node's per-subscriber buffer up.

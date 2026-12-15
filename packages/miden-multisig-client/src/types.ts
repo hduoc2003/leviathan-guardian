@@ -1,4 +1,4 @@
-import type { Account } from '@miden-sdk/miden-sdk';
+import type { Account } from '@leviathan-sdk/leviathan-sdk';
 import type { SignatureScheme } from '@openzeppelin/guardian-client';
 import type { ProcedureName } from './procedures.js';
 import type { AccountState } from './multisig.js';

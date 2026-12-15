@@ -147,7 +147,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -174,7 +174,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -224,7 +224,7 @@ dependencies = [
  "futures",
  "futures-util",
  "serde_json",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -267,7 +267,7 @@ dependencies = [
  "alloy-rlp",
  "crc",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -292,7 +292,7 @@ dependencies = [
  "alloy-rlp",
  "borsh",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -306,7 +306,7 @@ dependencies = [
  "borsh",
  "once_cell",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -320,7 +320,7 @@ dependencies = [
  "borsh",
  "once_cell",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -380,7 +380,7 @@ dependencies = [
  "alloy-provider",
  "alloy-sol-types",
  "async-trait",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -421,7 +421,7 @@ dependencies = [
  "http 1.4.2",
  "serde",
  "serde_json",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -436,7 +436,7 @@ dependencies = [
  "http 1.4.2",
  "serde",
  "serde_json",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -463,7 +463,7 @@ dependencies = [
  "futures-utils-wasm",
  "serde",
  "serde_json",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -489,7 +489,7 @@ dependencies = [
  "futures-utils-wasm",
  "serde",
  "serde_json",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -579,7 +579,7 @@ dependencies = [
  "reqwest 0.13.4",
  "serde",
  "serde_json",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -687,7 +687,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -708,7 +708,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -745,7 +745,7 @@ dependencies = [
  "either",
  "elliptic-curve 0.13.8",
  "k256 0.13.4",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -760,7 +760,7 @@ dependencies = [
  "either",
  "elliptic-curve 0.13.8",
  "k256 0.13.4",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -776,7 +776,7 @@ dependencies = [
  "async-trait",
  "k256 0.13.4",
  "rand 0.8.7",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -792,7 +792,7 @@ dependencies = [
  "async-trait",
  "k256 0.13.4",
  "rand 0.8.7",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -883,7 +883,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tower",
  "tracing",
@@ -919,7 +919,7 @@ dependencies = [
  "nybbles",
  "serde",
  "smallvec",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -2222,7 +2222,7 @@ version = "3.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dee98b0db6a962de883bf5d20362dee4d7ca0d12fe39a7c6c73c844e1cd7c1f"
 dependencies = [
- "darling 0.20.11",
+ "darling 0.23.0",
  "ident_case",
  "prettyplease",
  "proc-macro2",
@@ -2974,7 +2974,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e"
 dependencies = [
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3470,7 +3470,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3943,7 +3943,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -3990,7 +3990,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tonic",
  "tonic-prost",
@@ -4050,7 +4050,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
  "tonic",
@@ -4138,7 +4138,7 @@ dependencies = [
  "static_assertions",
  "subtle",
  "tempfile",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
@@ -4287,11 +4287,11 @@ dependencies = [
 
 [[package]]
 name = "hashlink"
-version = "0.10.0"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -4887,7 +4887,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "walkdir",
  "windows-link",
 ]
@@ -5079,9 +5079,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.35.0"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -5308,7 +5308,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "quanta",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5346,20 +5346,20 @@ dependencies = [
 
 [[package]]
 name = "miden-ace-codegen"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-constraint-compiler",
  "miden-core",
  "miden-crypto",
  "miden-field",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-agglayer"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "alloy-sol-types",
  "fs-err",
@@ -5375,13 +5375,13 @@ dependencies = [
  "miden-utils-sync",
  "serde",
  "serde_json",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-air"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-ace-codegen",
  "miden-core",
@@ -5391,14 +5391,14 @@ dependencies = [
  "p3-security",
  "proptest",
  "rand 0.10.2",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "miden-assembly"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "env_logger",
  "log",
@@ -5409,13 +5409,13 @@ dependencies = [
  "miden-project",
  "proptest",
  "smallvec",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-assembly-syntax"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "env_logger",
  "log",
@@ -5431,13 +5431,13 @@ dependencies = [
  "semver 1.0.28",
  "serde",
  "smallvec",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-assembly-syntax-cst"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-debug-types",
  "miden-rowan",
@@ -5447,7 +5447,7 @@ dependencies = [
 [[package]]
 name = "miden-block-prover"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "miden-assembly",
  "miden-core",
@@ -5456,13 +5456,13 @@ dependencies = [
  "miden-processor",
  "miden-protocol",
  "miden-prover",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-client"
-version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/miden-client?rev=f04f63564d8c08e3db374d27718e55b01b6363ca#f04f63564d8c08e3db374d27718e55b01b6363ca"
+version = "0.19.1"
+source = "git+https://git.softly.com/leviathan/miden-client?rev=359d7a3bcff635a3d921a89406830244d255be5b#359d7a3bcff635a3d921a89406830244d255be5b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5489,7 +5489,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tonic",
  "tonic-health",
@@ -5502,8 +5502,8 @@ dependencies = [
 
 [[package]]
 name = "miden-client-proto"
-version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/miden-client?rev=f04f63564d8c08e3db374d27718e55b01b6363ca#f04f63564d8c08e3db374d27718e55b01b6363ca"
+version = "0.19.1"
+source = "git+https://git.softly.com/leviathan/miden-client?rev=359d7a3bcff635a3d921a89406830244d255be5b#359d7a3bcff635a3d921a89406830244d255be5b"
 dependencies = [
  "miden-client",
  "miden-objects",
@@ -5511,13 +5511,13 @@ dependencies = [
  "prost",
  "prost-build",
  "protox",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-client-sqlite-store"
-version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/miden-client?rev=f04f63564d8c08e3db374d27718e55b01b6363ca#f04f63564d8c08e3db374d27718e55b01b6363ca"
+version = "0.19.1"
+source = "git+https://git.softly.com/leviathan/miden-client?rev=359d7a3bcff635a3d921a89406830244d255be5b#359d7a3bcff635a3d921a89406830244d255be5b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5529,7 +5529,7 @@ dependencies = [
  "miden-protocol",
  "rusqlite",
  "rusqlite_migration",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -5558,8 +5558,8 @@ dependencies = [
 
 [[package]]
 name = "miden-constraint-compiler"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-core",
  "miden-crypto",
@@ -5567,8 +5567,8 @@ dependencies = [
 
 [[package]]
 name = "miden-core"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "derive_more",
  "log",
@@ -5580,13 +5580,13 @@ dependencies = [
  "miden-utils-indexing",
  "miden-utils-sync",
  "proptest",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-core-lib"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "env_logger",
  "fs-err",
@@ -5600,13 +5600,13 @@ dependencies = [
  "miden-precompiles",
  "miden-processor",
  "miden-utils-sync",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-core-lib-codegen"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-core",
  "miden-precompiles",
@@ -5615,8 +5615,8 @@ dependencies = [
 
 [[package]]
 name = "miden-crypto"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "blake3",
  "cc",
@@ -5651,15 +5651,15 @@ dependencies = [
  "sha2 0.11.0",
  "sha3 0.12.0",
  "subtle",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "twenty-first",
  "x25519-dalek",
 ]
 
 [[package]]
 name = "miden-crypto-derive"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -5667,8 +5667,8 @@ dependencies = [
 
 [[package]]
 name = "miden-debug-types"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "memchr",
  "miden-crypto",
@@ -5680,14 +5680,14 @@ dependencies = [
  "proptest",
  "serde",
  "serde_spanned 1.1.1",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "zerocopy",
 ]
 
 [[package]]
 name = "miden-field"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-serde-utils",
  "num-bigint 0.5.1",
@@ -5700,7 +5700,7 @@ dependencies = [
  "rand 0.10.2",
  "serde",
  "subtle",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5721,27 +5721,27 @@ dependencies = [
  "rand 0.10.2",
  "rand_chacha 0.10.0",
  "tempfile",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
 [[package]]
 name = "miden-lifted-air"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "p3-air",
  "p3-challenger",
  "p3-field",
  "p3-matrix",
  "p3-util",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-lifted-stark"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-lifted-air",
  "miden-stark-transcript",
@@ -5756,14 +5756,14 @@ dependencies = [
  "p3-util",
  "rand 0.10.2",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "miden-mast-package"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "hashbrown 0.17.1",
  "miden-assembly-syntax",
@@ -5772,7 +5772,7 @@ dependencies = [
  "miden-utils-indexing",
  "rustc-hash",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "zerocopy",
 ]
 
@@ -5796,7 +5796,7 @@ dependencies = [
  "strip-ansi-escapes",
  "syn 2.0.119",
  "textwrap",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "trybuild",
  "unicode-width 0.1.14",
 ]
@@ -5834,7 +5834,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tonic",
  "tracing",
@@ -5844,7 +5844,7 @@ dependencies = [
 [[package]]
 name = "miden-node-proto-build"
 version = "0.18.4"
-source = "git+https://git.softly.com/leviathan/node?rev=25d4d1ef6f25d74abb2679e1ba05e883ea13d270#25d4d1ef6f25d74abb2679e1ba05e883ea13d270"
+source = "git+https://git.softly.com/leviathan/node?rev=133cf42453d22f49fc5e55df7c78f6a5d4866359#133cf42453d22f49fc5e55df7c78f6a5d4866359"
 dependencies = [
  "build-rs",
  "codegen",
@@ -5858,7 +5858,7 @@ dependencies = [
 [[package]]
 name = "miden-objects"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "miden-protobuf",
  "miden-protocol",
@@ -5866,13 +5866,13 @@ dependencies = [
  "prost-build",
  "protox",
  "quote",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-package-registry"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-assembly-syntax",
  "miden-core",
@@ -5881,13 +5881,13 @@ dependencies = [
  "pubgrub",
  "serde",
  "smallvec",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-precompiles"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-core",
  "miden-crypto",
@@ -5896,8 +5896,8 @@ dependencies = [
 
 [[package]]
 name = "miden-precompiles-air"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-air",
  "miden-core",
@@ -5911,8 +5911,8 @@ dependencies = [
 
 [[package]]
 name = "miden-precompiles-prover"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-air",
  "miden-core",
@@ -5923,15 +5923,15 @@ dependencies = [
  "miden-precompiles-air",
  "serde",
  "serde-wincode",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
  "wincode",
 ]
 
 [[package]]
 name = "miden-precompiles-verifier"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-ace-codegen",
  "miden-core",
@@ -5942,14 +5942,14 @@ dependencies = [
  "miden-serde-utils",
  "serde",
  "serde-wincode",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "wincode",
 ]
 
 [[package]]
 name = "miden-processor"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "hashbrown 0.17.1",
  "itertools 0.15.0",
@@ -5962,14 +5962,14 @@ dependencies = [
  "miden-utils-indexing",
  "paste",
  "rayon",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "miden-project"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-assembly-syntax",
  "miden-core",
@@ -5979,14 +5979,14 @@ dependencies = [
  "proptest",
  "serde",
  "serde-untagged",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "toml 1.1.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "miden-protobuf"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "miden-protobuf-derive",
  "proc-macro-crate",
@@ -5998,7 +5998,7 @@ dependencies = [
 [[package]]
 name = "miden-protobuf-derive"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -6010,7 +6010,7 @@ dependencies = [
 [[package]]
 name = "miden-protocol"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "bech32",
  "fs-err",
@@ -6034,14 +6034,14 @@ dependencies = [
  "regex",
  "semver 1.0.28",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "toml 1.1.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "miden-protocol-build-utils"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "fs-err",
  "miden-assembly",
@@ -6055,8 +6055,8 @@ dependencies = [
 
 [[package]]
 name = "miden-prover"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-air",
  "miden-core",
@@ -6065,7 +6065,7 @@ dependencies = [
  "miden-processor",
  "serde",
  "serde-wincode",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -6090,7 +6090,7 @@ dependencies = [
  "miden-protocol",
  "prost",
  "rand 0.10.2",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tonic",
  "tonic-prost",
@@ -6099,8 +6099,8 @@ dependencies = [
 
 [[package]]
 name = "miden-serde-utils"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "p3-field",
  "p3-goldilocks",
@@ -6111,7 +6111,7 @@ dependencies = [
 [[package]]
 name = "miden-standards"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "bon",
  "miden-assembly",
@@ -6121,24 +6121,24 @@ dependencies = [
  "miden-protocol-build-utils",
  "primitive-types 0.14.0",
  "rand 0.10.2",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-stark-transcript"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "p3-challenger",
  "p3-field",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-stateful-hasher"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "p3-field",
  "p3-symmetric",
@@ -6147,7 +6147,7 @@ dependencies = [
 [[package]]
 name = "miden-testing"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "anyhow",
  "itertools 0.15.0",
@@ -6161,13 +6161,13 @@ dependencies = [
  "miden-tx-batch",
  "rand 0.10.2",
  "rand_chacha 0.10.0",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-tx"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "bon",
  "miden-agglayer",
@@ -6175,25 +6175,25 @@ dependencies = [
  "miden-protocol",
  "miden-prover",
  "miden-standards",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-tx-batch"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "miden-processor",
  "miden-protocol",
  "miden-prover",
  "miden-verifier",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-usdcx"
 version = "0.19.0"
-source = "git+https://git.softly.com/leviathan/protocol?rev=fe29043fe7ca872cdad9b460ed13a7d31ad8a07f#fe29043fe7ca872cdad9b460ed13a7d31ad8a07f"
+source = "git+https://git.softly.com/leviathan/protocol?rev=d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7#d02b2dddd79ffc3a5e7b5dbfa7b297ffaf6384c7"
 dependencies = [
  "bon",
  "miden-assembly",
@@ -6209,8 +6209,8 @@ dependencies = [
 
 [[package]]
 name = "miden-utils-core-derive"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6219,8 +6219,8 @@ dependencies = [
 
 [[package]]
 name = "miden-utils-diagnostics"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-debug-types",
  "miden-miette",
@@ -6229,18 +6229,18 @@ dependencies = [
 
 [[package]]
 name = "miden-utils-indexing"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-serde-utils",
  "proptest",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "miden-utils-sync"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "lock_api",
  "loom",
@@ -6250,8 +6250,8 @@ dependencies = [
 
 [[package]]
 name = "miden-verifier"
-version = "0.36.6"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+version = "0.36.7"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-air",
  "miden-core",
@@ -6261,18 +6261,18 @@ dependencies = [
  "miden-serde-utils",
  "serde",
  "serde-wincode",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "midenc-hir-type"
 version = "0.18.0"
-source = "git+https://git.softly.com/leviathan/miden-vm?rev=6181a66de484ba1f33df4f4ace8d734b3c221ecd#6181a66de484ba1f33df4f4ace8d734b3c221ecd"
+source = "git+https://git.softly.com/leviathan/miden-vm?rev=ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3#ac6c9eb57e8a83cd8dbde80e330fdc81e512a5c3"
 dependencies = [
  "miden-formatting",
  "miden-serde-utils",
  "smallvec",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6661,7 +6661,7 @@ dependencies = [
  "p3-field",
  "p3-matrix",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -6687,7 +6687,7 @@ dependencies = [
  "p3-maybe-rayon",
  "p3-symmetric",
  "p3-util",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -6703,7 +6703,7 @@ dependencies = [
  "p3-matrix",
  "p3-util",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6827,7 +6827,7 @@ dependencies = [
  "p3-symmetric",
  "p3-util",
  "rand 0.10.2",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6841,7 +6841,7 @@ dependencies = [
  "p3-commit",
  "p3-field",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6854,7 +6854,7 @@ dependencies = [
  "p3-field",
  "p3-util",
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7454,7 +7454,7 @@ dependencies = [
  "prost-reflect",
  "prost-types",
  "protox-parse",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7466,7 +7466,7 @@ dependencies = [
  "logos 0.15.1",
  "miette",
  "prost-types",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7485,7 +7485,7 @@ dependencies = [
  "log",
  "priority-queue",
  "rustc-hash",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "version-ranges",
 ]
 
@@ -7548,7 +7548,7 @@ dependencies = [
  "rustc-hash",
  "rustls 0.23.46",
  "socket2 0.6.5",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "web-time",
@@ -7571,7 +7571,7 @@ dependencies = [
  "rustls 0.23.46",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tinyvec",
  "tracing",
  "web-time",
@@ -7588,7 +7588,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.5",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8029,6 +8029,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsqlite-vfs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rstest"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8094,9 +8103,9 @@ checksum = "48fd7bd8a6377e15ad9d42a8ec25371b94ddc67abe7c8b9127bec79bebaaae18"
 
 [[package]]
 name = "rusqlite"
-version = "0.37.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "165ca6e57b20e1351573e3729b958bc62f0e48025386970b6e4d29e7a7e71f3f"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags 2.13.1",
  "fallible-iterator 0.3.0",
@@ -8104,13 +8113,14 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
+ "sqlite-wasm-rs",
 ]
 
 [[package]]
 name = "rusqlite_migration"
-version = "2.3.0"
+version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fc9767ae49274bafd3e55be9d30405a033b7a59548327d87fd4971fbb58e264"
+checksum = "7ebdcf690caa87fbe286387def857714dd5582121df5bc1e985cbc8bba3bbb7b"
 dependencies = [
  "log",
  "rusqlite",
@@ -8180,7 +8190,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8260,7 +8270,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8581,7 +8591,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9aa9d3a86c66cf10ce79df36f555a5a4c8d72a82515d9ea8ca420e02c925c30f"
 dependencies = [
  "serde",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "wincode",
 ]
 
@@ -8939,6 +8949,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
+name = "sqlite-wasm-rs"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
+dependencies = [
+ "cc",
+ "rsqlite-vfs",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9096,7 +9116,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9140,11 +9160,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.19"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09a43598840e33d5b0331f38c5e30d13bb11c11210a4b58f0d9b18a5a5eefcd9"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.19",
+ "thiserror-impl 2.0.21",
 ]
 
 [[package]]
@@ -9160,9 +9180,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.19"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43cbfe0cf76104d42a574802844187e84a305e531ed54455f11fbde0f10541cd"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9595,7 +9615,7 @@ dependencies = [
  "httparse",
  "js-sys",
  "pin-project",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "tonic",
  "tower-service",
  "wasm-bindgen",
@@ -9772,7 +9792,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "sha3 0.10.9",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
  "wasm-bindgen",
  "zeroize",
 ]
@@ -10230,7 +10250,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10248,7 +10268,7 @@ dependencies = [
  "pastey",
  "proc-macro2",
  "quote",
- "thiserror 2.0.19",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AuthSecretKey } from '@miden-sdk/miden-sdk';
+import { AuthSecretKey } from '@leviathan-sdk/leviathan-sdk';
 
 import { bytesToHex } from '../../src/utils/encoding.js';
 

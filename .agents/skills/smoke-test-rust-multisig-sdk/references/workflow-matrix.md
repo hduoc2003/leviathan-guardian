@@ -23,7 +23,7 @@ Default startup choices:
 
 - One GUARDIAN server tab (skip when targeting Staging or Production — see the Deployment Targets table in `SKILL.md`)
 - Three demo tabs running `cargo run -p guardian-demo` (or three runs of the scratch deployed-SDK binary when smoking the published crate)
-- GUARDIAN endpoint and Miden RPC matching the chosen Deployment Target:
+- GUARDIAN endpoint and Leviathan RPC matching the chosen Deployment Target:
   - Local dev: `http://localhost:50051` + local node or devnet
   - Staging (devnet): `https://guardian-devnet.openzeppelin.com` + `https://rpc.devnet.miden.io`
   - Production (testnet): `https://guardian-testnet.openzeppelin.com` + `https://rpc.testnet.miden.io`

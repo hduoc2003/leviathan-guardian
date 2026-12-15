@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeAll } from 'vitest';
 
-// Mock Miden SDK before importing transaction module
-vi.mock('@miden-sdk/miden-sdk', () => ({
+// Mock Leviathan SDK before importing transaction module
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   AccountId: { fromHex: vi.fn() },
   AdviceMap: vi.fn(),
   Felt: vi.fn().mockImplementation(function (v) {

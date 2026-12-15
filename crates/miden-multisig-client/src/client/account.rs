@@ -320,7 +320,7 @@ impl MultisigClient {
         )))
     }
 
-    /// Syncs state with the Miden network.
+    /// Syncs state with the Leviathan network.
     pub async fn sync(&mut self) -> Result<()> {
         self.sync_network_state().await?;
 
@@ -333,7 +333,7 @@ impl MultisigClient {
         self.refresh_cached_account_from_store().await
     }
 
-    /// Syncs only with the Miden network and refreshes local cached account state.
+    /// Syncs only with the Leviathan network and refreshes local cached account state.
     pub async fn sync_network_only(&mut self) -> Result<()> {
         self.sync_network_state().await?;
         self.refresh_cached_account_from_store().await

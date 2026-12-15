@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { AuthSecretKey, PublicKey, Signature, Word } from '@miden-sdk/miden-sdk';
+import { AuthSecretKey, PublicKey, Signature, Word } from '@leviathan-sdk/leviathan-sdk';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import type { SessionGrantFields } from '@openzeppelin/guardian-client';
@@ -9,7 +9,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { describe, expect, it } from 'vitest';
 
 import { LedgerSigner } from '../src/signers/ledger.js';
-import { MidenWalletSigner, type WalletSigningContext } from '../src/signers/miden-wallet.js';
+import { LeviathanWalletSigner, type WalletSigningContext } from '../src/signers/leviathan-wallet.js';
 import { ParaSigner, type ParaSigningContext } from '../src/signers/para.js';
 import { bytesToHex, hexToBytes } from '../src/utils/encoding.js';
 import { tryComputeEcdsaCommitmentHex } from '../src/utils/signature.js';
@@ -88,7 +88,7 @@ function midenVerifies(
   return publicKey.verify(Word.fromHex(wordHex), Signature.deserialize(tagged));
 }
 
-/** The Miden SDK's own ECDSA public key for `PUBLIC_KEY`. */
+/** The Leviathan SDK's own ECDSA public key for `PUBLIC_KEY`. */
 function midenEcdsaPublicKey(): PublicKey {
   const secret = AuthSecretKey.ecdsaWithRNG(new Uint8Array(32).fill(1));
   const tag = secret.publicKey().serialize()[0];
@@ -185,7 +185,7 @@ describe('ParaSigner (raw ECDSA) session signatures', () => {
   });
 });
 
-describe('MidenWalletSigner session signatures', () => {
+describe('LeviathanWalletSigner session signatures', () => {
   /** A wallet that signs the word it receives with `secret`, as the extension does. */
   function wallet(secret: AuthSecretKey): WalletSigningContext {
     return {
@@ -203,7 +203,7 @@ describe('MidenWalletSigner session signatures', () => {
     const secret = AuthSecretKey.rpoFalconWithRNG(new Uint8Array(32).fill(9));
     const falconTag = secret.sign(Word.fromHex('0x' + '00'.repeat(32))).serialize()[0];
     const commitment = secret.publicKey().toCommitment().toHex();
-    const signer = new MidenWalletSigner(wallet(secret), commitment, 'falcon');
+    const signer = new LeviathanWalletSigner(wallet(secret), commitment, 'falcon');
 
     for (const grant of grants) {
       const signature = await signer.signSessionGrant(grant.fields);
@@ -235,7 +235,7 @@ describe('MidenWalletSigner session signatures', () => {
     };
     const commitment = tryComputeEcdsaCommitmentHex(PUBLIC_KEY);
     expect(commitment).toBeTruthy();
-    const signer = new MidenWalletSigner(ecdsaWallet, commitment!, 'ecdsa', undefined, PUBLIC_KEY);
+    const signer = new LeviathanWalletSigner(ecdsaWallet, commitment!, 'ecdsa', undefined, PUBLIC_KEY);
     const publicKey = midenEcdsaPublicKey();
 
     for (const grant of grants) {

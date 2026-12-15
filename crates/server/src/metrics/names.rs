@@ -45,11 +45,11 @@ pub const DB_POOL_CONNECTIONS_AVAILABLE: &str = "guardian_db_pool_connections_av
 pub const DB_POOL_PENDING_ACQUIRES: &str = "guardian_db_pool_pending_acquires";
 pub const DB_POOL_ACQUIRE_DURATION_SECONDS: &str = "guardian_db_pool_acquire_duration_seconds";
 
-// --- Miden RPC (outbound calls to the chain node) -------------------------
+// --- Leviathan RPC (outbound calls to the chain node) -------------------------
 
-pub const MIDEN_RPC_REQUESTS_TOTAL: &str = "guardian_miden_rpc_requests_total";
-pub const MIDEN_RPC_DURATION_SECONDS: &str = "guardian_miden_rpc_duration_seconds";
-pub const MIDEN_RPC_RETRIES_TOTAL: &str = "guardian_miden_rpc_retries_total";
+pub const LEVIATHAN_RPC_REQUESTS_TOTAL: &str = "guardian_leviathan_rpc_requests_total";
+pub const LEVIATHAN_RPC_DURATION_SECONDS: &str = "guardian_leviathan_rpc_duration_seconds";
+pub const LEVIATHAN_RPC_RETRIES_TOTAL: &str = "guardian_leviathan_rpc_retries_total";
 
 // --- State reconstruction (CPU-bound delta application) ----------------
 
@@ -300,16 +300,16 @@ pub const REGISTRY: &[MetricDef] = &[
         help: "gRPC requests currently being served (response not yet complete).",
     },
     MetricDef {
-        name: MIDEN_RPC_REQUESTS_TOTAL,
+        name: LEVIATHAN_RPC_REQUESTS_TOTAL,
         kind: MetricKind::Counter,
         labels: &[LABEL_OPERATION, LABEL_OUTCOME],
-        help: "Outbound RPC calls to the Miden chain node, by operation and outcome.",
+        help: "Outbound RPC calls to the Leviathan chain node, by operation and outcome.",
     },
     MetricDef {
-        name: MIDEN_RPC_DURATION_SECONDS,
+        name: LEVIATHAN_RPC_DURATION_SECONDS,
         kind: MetricKind::Histogram,
         labels: &[LABEL_OPERATION],
-        help: "Outbound Miden chain-node RPC latency in seconds, by operation.",
+        help: "Outbound Leviathan chain-node RPC latency in seconds, by operation.",
     },
     MetricDef {
         name: STATE_RECONSTRUCTION_DURATION_SECONDS,
@@ -339,10 +339,10 @@ pub const REGISTRY: &[MetricDef] = &[
                (recorded, served, duplicate, stale, outside_window).",
     },
     MetricDef {
-        name: MIDEN_RPC_RETRIES_TOTAL,
+        name: LEVIATHAN_RPC_RETRIES_TOTAL,
         kind: MetricKind::Counter,
         labels: &[LABEL_OPERATION],
-        help: "Miden chain-node RPC retry attempts beyond the first, by operation. \
+        help: "Leviathan chain-node RPC retry attempts beyond the first, by operation. \
                Zero unless the configured read budget allows more than one attempt.",
     },
     MetricDef {

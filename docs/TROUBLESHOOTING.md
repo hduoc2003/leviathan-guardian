@@ -13,7 +13,7 @@ For local-dev setup see [`docs/LOCAL_DEV.md`](./LOCAL_DEV.md).
 
 A Guardian server or SDK rejects a node from a different Miden line (for
 example a 0.17 build against a 0.16 node, or the reverse) at the RPC
-boundary: the Miden client sends the genesis commitment with every request,
+boundary: the Leviathan client sends the genesis commitment with every request,
 so a version mismatch surfaces as a gRPC rejection when connecting or
 syncing, not as silent corruption. Point the client at a node running the
 line this build pins. Node 0.18 is the exception: it serves 0.17, 0.18 and
@@ -21,7 +21,7 @@ line this build pins. Node 0.18 is the exception: it serves 0.17, 0.18 and
 0.18), their TypeScript SDK (web SDK 0.17.8) and the Guardian 0.21.0 server
 and SDKs (Miden 0.19) all point at a node on 0.18. The
 [compatibility matrix](./MIDEN_COMPATIBILITY.md#support-matrix) lists that
-line and the public networks running it; a local `miden-node` from that
+line and the public networks running it; a local `leviathan-node` from that
 line is the fallback when none does.
 
 ### "does not contain a canonical TX_FEE output note" on submission
@@ -68,7 +68,7 @@ note arrives, and consume it; see
 
 ### "account data wasn't found" or "incomplete storage map" in a browser
 
-A browser `MidenClient` created with the default `useWorker: true` executes and
+A browser `LeviathanClient` created with the default `useWorker: true` executes and
 applies transactions in a Web Worker that never sees the account state the
 multisig SDK writes with `accounts.insert` when it loads or syncs an account
 from GUARDIAN. The device's local copy of the account then breaks in one of two
@@ -136,22 +136,22 @@ Most startup failures are environment misconfiguration. Check in order:
    `Failed to configure server: Failed to resolve network type: GUARDIAN_NETWORK_TYPE is not set; accepted values: ...`
    (or `contains non-Unicode data` / `has unrecognized value "..."` for
    malformed values and typos like `tesnet`). There is no fallback network.
-   Replace the variable with `MidenLocal`, `MidenDevnet`, `MidenTestnet`,
-   `MidenCedar`, or `MidenMainnet` (short forms
+   Replace the variable with `LeviathanLocal`, `LeviathanDevnet`, `LeviathanTestnet`,
+   `LeviathanCedar`, or `LeviathanMainnet` (short forms
    `local`/`devnet`/`testnet`/`cedar`/`mainnet` work,
    case-insensitive).
-2. **Miden node unreachable or Miden RPC settings invalid.** The initial
+2. **Leviathan node unreachable or Leviathan RPC settings invalid.** The initial
    node connection retries transient failures for ≈35 seconds (5 attempts
    with backoff) before failing startup with
-   `Failed to create network client: failed to connect to the Miden RPC endpoint` —
+   `Failed to create network client: failed to connect to the Leviathan RPC endpoint` -
    a brief node blip at boot no longer kills the server, but a genuinely
    down or wrong endpoint still does, as do TLS/certificate
    misconfigurations, which fail immediately without retrying. An invalid
-   `GUARDIAN_MIDEN_RPC_ENDPOINT` (not an origin-only `http(s)` URL in the
+   `GUARDIAN_LEVIATHAN_RPC_ENDPOINT` (not an origin-only `http(s)` URL in the
    form `scheme://host[:port]`) also fails immediately. Embedded credentials,
    paths, queries, and fragments are rejected because tonic does not send them
    as authentication. Note that
-   `GUARDIAN_MIDEN_RPC_MAX_ATTEMPTS` never affects canonicalization: those
+   `GUARDIAN_LEVIATHAN_RPC_MAX_ATTEMPTS` never affects canonicalization: those
    reads make one attempt per pass and transient failures are recovered by
    the next scheduled pass. See [CONFIGURATION.md](./CONFIGURATION.md).
 3. **`DATABASE_URL` missing under `--features postgres`.** The builder
@@ -384,7 +384,7 @@ promotes it via `PushDelta`. If it sits too long:
   Resolve or cancel some.
 - **Canonicalization backlog.** Promoting a proposal to canonical depends
   on the candidate's matching Miden update being observed. Check the
-  canonicalization worker logs and Miden RPC health.
+  canonicalization worker logs and Leviathan RPC health.
 - **Storage backend write failures.** A failing metadata backend will
   return `storage_error` on signing attempts. Check disk space (filesystem)
   or DB connectivity (Postgres).
@@ -440,7 +440,7 @@ and the worker cannot resolve it on its own, at any depth.
 Operator checks:
 - Canonicalization worker is running (look for `jobs::canonicalization`
   log lines).
-- Miden RPC endpoint reachable (`rpc_unavailable` in logs indicates it
+- Leviathan RPC endpoint reachable (`rpc_unavailable` in logs indicates it
   isn't).
 - No `network_error` storms.
 - `guardian_canonicalization_candidates_total{outcome=...}` breaks down
@@ -456,7 +456,7 @@ Operator checks:
   `reconciled` / `reconcile_deferred` / `reconcile_expired` are the
   reconcile pass resolving retained rows).
 - `guardian_canonicalization_candidate_age_seconds` growing without
-  bound means candidates are not converging — check Miden RPC health
+  bound means candidates are not converging - check Leviathan RPC health
   and the discard outcomes above.
 - `guardian_canonicalization_fast_runs_total{outcome=...}` and
   `guardian_canonicalization_fast_run_duration_seconds` expose failures and
@@ -547,7 +547,7 @@ Operator checks:
   - `block_watch_reconnect` (warn, with `reason`, `code`, `backoff_ms`,
     `from_block`): a source ended and is reopened from the cursor.
     `reason=timeout` means the node took the subscription and did not
-    answer it within `GUARDIAN_MIDEN_RPC_TIMEOUT_MS`.
+    answer it within `GUARDIAN_LEVIATHAN_RPC_TIMEOUT_MS`.
   - `block_watch_stall` (warn, with `last_block`, `chain_tip`,
     `idle_seconds`): no block within `GUARDIAN_BLOCK_WATCH_STALL_SECONDS`
     while the chain moved on.
@@ -652,7 +652,7 @@ Operator checks:
   `probe_failed`; so is a failed transaction-history search for a
   private account, while for a public one the visit falls through to the
   storage read and counts its outcome. Every sweep node call shows up in
-  `guardian_miden_rpc_requests_total` under `get_account_commitment`,
+  `guardian_leviathan_rpc_requests_total` under `get_account_commitment`,
   `get_account_with_details`, `get_chain_tip` and `sync_transactions`,
   failed history searches included.
 - `guardian_canonicalization_commitment_mismatches_total` counting up
@@ -721,7 +721,7 @@ stays at that state in the meantime. If the retry still gets
 `state_not_on_chain`, check that the transaction landed on chain. If it
 gets `commitment_mismatch`, sync the account and register again (see
 above). If it gets `rpc_unavailable`, the new Guardian could not read the
-chain to check the state; register again once its Miden node is
+chain to check the state; register again once its Leviathan node is
 reachable. The newer SDKs can also fail here with "has not reached the
 chain" when the transaction takes longer than their wait; register again
 the same way. Any other code is unrelated to the switch timing; look it
@@ -798,7 +798,7 @@ once come back synchronously and create nothing.
 - **`GUARDIAN_EXECUTION_CHAIN_BEHIND`.** The node's tip is below the block the proposal's summary
   binds. Retrying once the node catches up works; the proposal is untouched.
 - **`GUARDIAN_EXECUTION_NODE_UNAVAILABLE`.** Guardian could not read its configured node (the tip,
-  a header, or the chain view). Check that the node at `GUARDIAN_MIDEN_RPC_ENDPOINT` answers; the proposal is
+  a header, or the chain view). Check that the node at `GUARDIAN_LEVIATHAN_RPC_ENDPOINT` answers; the proposal is
   untouched, so a retry works once the node answers.
 - **`GUARDIAN_EXECUTION_CHAIN_INCONSISTENT`.** The node served chain data that does not verify
   against itself: an MMR path or delta, a header, or a `ProtocolConfig` that differs from the
@@ -1165,9 +1165,9 @@ Only on servers started with a module catalog. See
 
 | Code | HTTP | First check |
 |---|---|---|
-| `rpc_unavailable` | 502 | Miden RPC endpoint unreachable. Check the configured endpoint and Miden node health. |
-| `rpc_validation_failed` | 502 | Miden RPC returned an error during validation. |
-| `network_error` | 502 | Miden network call failed mid-flight. |
+| `rpc_unavailable` | 502 | Leviathan RPC endpoint unreachable. Check the configured endpoint and Leviathan node health. |
+| `rpc_validation_failed` | 502 | Leviathan RPC returned an error during validation. |
+| `network_error` | 502 | Leviathan network call failed mid-flight. |
 | `rate_limit_exceeded` | 429 | Backoff using the `Retry-After` header; tune `GUARDIAN_RATE_*` if legitimately needed. |
 | `data_unavailable` | 503 | Cross-account aggregate degraded (filesystem backend above `DEFAULT_FILESYSTEM_AGGREGATE_THRESHOLD`). Distinct from `account_data_unavailable`, which is account-scoped. |
 
@@ -1225,7 +1225,7 @@ network, and signers a process is actually running:
 ```
 ===== Guardian server configuration =====
 Guardian server starting version="0.1.0" git_sha="<sha>" profile="release"
-network network=MidenTestnet rpc_endpoint="https://rpc.testnet.miden.io"
+network network=LeviathanTestnet rpc_endpoint="https://rpc.testnet.miden.io"
 storage backend storage=Postgres
 ack signers falcon="enabled" falcon_commitment=0x… ecdsa_backend="aws-kms" ecdsa_commitment=0x…
 dashboard operators=0 cursor_secret="ephemeral"
@@ -1271,9 +1271,9 @@ ECS Exec requires the task role's `ssmmessages:*` actions
 - **`discarded` delta rate** — small numbers are normal (race conditions);
   spikes mean RPC trouble or wrong network targeting.
 - **`retained` delta count** — a persistently non-zero gauge means
-  give-ups are outpacing reconciliation; check Miden RPC health and the
+  give-ups are outpacing reconciliation; check Leviathan RPC health and the
   `reconcile_*` outcomes above.
-- **`rpc_unavailable` / `rpc_validation_failed` rates** — Miden node
+- **`rpc_unavailable` / `rpc_validation_failed` rates** - Leviathan node
   health.
 - **`storage_error` rate** — DB or filesystem trouble.
 - **`authentication_failed` rate** — sudden spike usually means a client
@@ -1307,7 +1307,7 @@ ECS Exec requires the task role's `ssmmessages:*` actions
   lag by thousands of blocks a period, which the lag alarm does not
   count; it fires while the lag shrinks by fewer than 100 blocks per
   5 minutes. Check the `block_watch_transport` / `block_watch_reconnect`
-  events and Miden RPC health. A feed stuck on `transport=poll` with
+  events and Leviathan RPC health. A feed stuck on `transport=poll` with
   `reason=status_resource_exhausted` repeating means this server keeps
   falling behind the stream: the store is slow
   (`guardian_block_watch_block_processing_seconds`) or the public node's

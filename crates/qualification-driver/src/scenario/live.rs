@@ -161,7 +161,7 @@ async fn build_cosigners(
         std::fs::create_dir_all(&dir)?;
 
         let builder = MultisigClient::builder()
-            .miden_endpoint(endpoint(context.network))
+            .leviathan_endpoint(endpoint(context.network))
             .guardian_endpoint(guardian_endpoint.to_string())
             .account_dir(&dir)
             .execution_mode(mode);
@@ -2389,7 +2389,7 @@ pub async fn assert_p2ide_timelocked(runner: &Runner) -> ActionOutcome {
 /// A custom proposal is deliberately not executed by `execute_proposal`: the
 /// SDK cannot rebuild an arbitrary producer transaction, so it hands back the
 /// cosigner signatures and GUARDIAN's acknowledgement, and the integration
-/// injects them into its own request and submits with its own Miden client.
+/// injects them into its own request and submits with its own Leviathan client.
 /// This scenario stops at that boundary rather than reimplementing an
 /// integration, and says so.
 ///

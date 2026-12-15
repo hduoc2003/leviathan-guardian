@@ -7,7 +7,7 @@ const { storageMaps, storageSlotMap } = vi.hoisted(() => {
   return { storageMaps, storageSlotMap };
 });
 
-vi.mock('@miden-sdk/miden-sdk', () => {
+vi.mock('@leviathan-sdk/leviathan-sdk', () => {
   class MockWord {
     data: BigUint64Array | string;
 

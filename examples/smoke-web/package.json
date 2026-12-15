@@ -1,10 +1,10 @@
 {
-  "name": "miden-multisig-smoke-web",
+  "name": "leviathan-multisig-smoke-web",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build:sdk": "npm --prefix ../../packages run build -w @openzeppelin/guardian-client && npm --prefix ../../packages run build -w @openzeppelin/miden-multisig-client",
+    "build:sdk": "npm --prefix ../../packages run build -w @openzeppelin/guardian-client && npm --prefix ../../packages run build -w @leviathan/multisig-client",
     "predev": "npm run build:sdk",
     "dev": "vite",
     "prebuild": "npm run build:sdk",
@@ -16,9 +16,9 @@
   "dependencies": {
     "@demox-labs/miden-wallet-adapter-base": "^0.10.0",
     "@demox-labs/miden-wallet-adapter-miden": "^0.10.0",
-    "@miden-sdk/miden-sdk": "0.19.0-node.dc5678a7",
+    "@leviathan-sdk/leviathan-sdk": "0.19.0-node.9e8be8fc",
     "@openzeppelin/guardian-client": "file:../../packages/guardian-client",
-    "@openzeppelin/miden-multisig-client": "file:../../packages/miden-multisig-client",
+    "@leviathan/multisig-client": "file:../../packages/miden-multisig-client",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

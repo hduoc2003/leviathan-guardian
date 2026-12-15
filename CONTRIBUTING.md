@@ -116,7 +116,7 @@ npm test -w @openzeppelin/guardian-client
 npm test -w @openzeppelin/guardian-evm-client
 npm test -w @openzeppelin/guardian-operator-client
 npm run build -w @openzeppelin/guardian-client
-npm test -w @openzeppelin/miden-multisig-client
+npm test -w @leviathan/multisig-client
 
 # Examples (manual)
 cd examples/demo && cargo run --release   # Rust TUI multisig flow

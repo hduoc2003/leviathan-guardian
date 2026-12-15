@@ -1,4 +1,4 @@
-import type { TransactionProposal, ConsumableNote } from '@openzeppelin/miden-multisig-client';
+import type { TransactionProposal, ConsumableNote } from '@leviathan/multisig-client';
 
 export interface ProposalView {
   id: string;

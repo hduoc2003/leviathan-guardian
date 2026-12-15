@@ -1,6 +1,6 @@
 //! Tells the network the suite runs over apart from the product it tests.
 //!
-//! The live profile drives a public Miden network and a remote prover. Neither
+//! The live profile drives a public Leviathan network and a remote prover. Neither
 //! is under this repository's control, and both fail in ways that look exactly
 //! like a scenario failing: a dropped connection mid-execution, a prover
 //! deadline, a node that stops answering. Reporting those as product defects is
@@ -83,7 +83,7 @@ pub fn is_environmental(reason: &str) -> bool {
 
 /// Renders an error together with everything that caused it.
 ///
-/// Several of the Miden client's errors print a summary and keep the cause on
+/// Several of the Leviathan client's errors print a summary and keep the cause on
 /// the source chain, so a reason built from `{error}` alone loses the very
 /// evidence [`is_environmental`] reads. A funding transfer that reported only
 /// `transaction proving failed` is the case this exists for.

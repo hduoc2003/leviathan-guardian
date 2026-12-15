@@ -34,7 +34,9 @@ fn miden_auth(cosigners: &[(&str, &str)], guardian_scheme: &str) -> AuthConfig {
 #[tokio::test]
 async fn grpc_configures_a_mixed_account_and_each_cosigner_authenticates() {
     let mut state = create_test_app_state().await;
-    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal));
+    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(
+        NetworkType::LeviathanLocal,
+    ));
     let ecdsa_ack_commitment = state.ack.commitment(&SignatureScheme::Ecdsa);
     let service = create_grpc_service(state);
 

@@ -55,7 +55,7 @@ client.setSigner(signer);
 
 When the Guardian advertises `sessions` on `getStatus()`, a wallet can sign one
 session grant and let a delegated signer (a P-256 key) sign the
-session-eligible requests. `@openzeppelin/miden-multisig-client` builds and
+session-eligible requests. `@leviathan/multisig-client` builds and
 signs the grant (`startGuardianSession`); this client only routes requests:
 
 ```typescript
@@ -262,7 +262,7 @@ The signer used here MUST implement `signLookupMessage`. Raw signers sign the
 domain-separated `LookupAuthMessage::to_word(timestampMs, keyCommitment)`
 digest; EIP-712 signers sign that hash as `GuardianLookup(bytes32 lookupHash)`
 and set `requestAuthFormat` to `eip712`. The canonical hash implementation lives in
-`@openzeppelin/miden-multisig-client` (which has access to the Miden SDK's
+`@leviathan/multisig-client` (which has access to the Leviathan SDK's
 RPO256); this package keeps the digest computation out of its zero-dependency
 surface.
 
@@ -282,7 +282,7 @@ if (result.accounts.length === 0) {
 ```
 
 For a higher-level helper that composes lookup + state fetch, see
-`recoverByKey` in `@openzeppelin/miden-multisig-client`.
+`recoverByKey` in `@leviathan/multisig-client`.
 
 #### Auth shape
 

@@ -7,7 +7,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Minimal Miden node RPC client for Guardian"
+description = "Minimal Leviathan node RPC client for Guardian"
 
 [dependencies]
 async-trait = "0.1"

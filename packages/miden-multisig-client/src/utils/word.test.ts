@@ -1,9 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import { wordElementToBigInt, wordToHex } from './word.js';
-import { Word } from '@miden-sdk/miden-sdk';
+import { Word } from '@leviathan-sdk/leviathan-sdk';
 
-// Mock the Miden SDK Word class
-vi.mock('@miden-sdk/miden-sdk', () => ({
+// Mock the Leviathan SDK Word class
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   Word: {
     fromHex: (hex: string): { toU64s: () => BigUint64Array; toHex: () => string } => {
       // Parse hex string (remove 0x prefix if present)

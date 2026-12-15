@@ -1,7 +1,7 @@
 /**
  * Multisig class representing a created or loaded multisig account.
  *
- * This class wraps a Miden SDK Account and provides GUARDIAN integration
+ * This class wraps a Leviathan SDK Account and provides GUARDIAN integration
  * for proposal management.
  */
 
@@ -29,7 +29,7 @@ import {
   type ExecutionWaitOptions,
 } from './multisig/guardianExecution.js';
 import type { ProcedureName } from './procedures.js';
-import type { MidenClient, OutputNoteRecord } from '@miden-sdk/miden-sdk';
+import type { LeviathanClient, OutputNoteRecord } from '@leviathan-sdk/leviathan-sdk';
 import {
   Account,
   AccountId,
@@ -48,7 +48,7 @@ import {
   TransactionRequest,
   TransactionSummary,
   Word,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import {
   executeForSummaryAtTip,
   isStaleChainError,
@@ -140,7 +140,7 @@ import {
   type NoteRecoverySteps,
   type RecoverNotesOptions,
 } from './recovery/recoverNotes.js';
-import { requireMidenRpcEndpoint } from './config.js';
+import { requireLeviathanRpcEndpoint } from './config.js';
 import {
   resolveProverConfig,
   type ResolvedProverConfig,
@@ -547,11 +547,11 @@ export class Multisig {
 
   private guardian: GuardianHttpClient;
   private readonly signer: Signer;
-  private readonly midenClient: MidenClient;
+  private readonly midenClient: LeviathanClient;
   private readonly proverWorkflow: ProverWorkflow;
   private readonly rpcConfig: ResolvedRpcConfig;
   private readonly _accountId: string;
-  private readonly midenRpcEndpoint: string;
+  private readonly leviathanRpcEndpoint: string;
   private proposals: Map<string, Proposal> = new Map();
   /** Ids GUARDIAN returned on the most recent sync; these prune immediately when dropped. */
   private lastReportedProposalIds: Set<string> = new Set();
@@ -580,9 +580,9 @@ export class Multisig {
     config: MultisigConfig,
     guardian: GuardianHttpClient,
     signer: Signer,
-    midenClient: MidenClient,
+    midenClient: LeviathanClient,
     accountId: string | undefined,
-    midenRpcEndpoint: string,
+    leviathanRpcEndpoint: string,
     proverConfig?: ResolvedProverConfig,
     rpcConfig?: ResolvedRpcConfig,
     executionMode: ProposalExecutionMode = 'self_executed',
@@ -604,7 +604,7 @@ export class Multisig {
     this.signer = signer;
     this.midenClient = midenClient;
     this._accountId = accountId ?? (account ? accountIdToHex(account) : '');
-    this.midenRpcEndpoint = requireMidenRpcEndpoint(midenRpcEndpoint);
+    this.leviathanRpcEndpoint = requireLeviathanRpcEndpoint(leviathanRpcEndpoint);
     this.proverWorkflow = new ProverWorkflow(
       this.midenClient,
       proverConfig ?? resolveProverConfig(undefined, midenClient.defaultProver),
@@ -612,8 +612,8 @@ export class Multisig {
     this.rpcConfig = rpcConfig ?? resolveRpcConfig(undefined);
   }
 
-  private getMidenRpcEndpoint(): string {
-    return this.midenRpcEndpoint;
+  private getLeviathanRpcEndpoint(): string {
+    return this.leviathanRpcEndpoint;
   }
 
   private proposalFactory(): ProposalFactory {
@@ -654,7 +654,7 @@ export class Multisig {
   }
 
   /**
-   * Resolve the account from the Miden client's store, falling back to the
+   * Resolve the account from the Leviathan client's store, falling back to the
    * `account` snapshot when the store has no record.
    *
    * Transaction execution reads the store, and other flows (e.g. consume-notes
@@ -985,7 +985,7 @@ export class Multisig {
   }
 
   /**
-   * Sync account state from GUARDIAN into the local Miden client store.
+   * Sync account state from GUARDIAN into the local Leviathan client store.
    *
    * Starts with the canonical-nonce pre-check (OpenZeppelin/guardian#191):
    * GUARDIAN reports the nonce and commitment of its canonical state, and
@@ -1143,11 +1143,11 @@ export class Multisig {
   }
 
   private async getOnChainCommitment(accountId: AccountId): Promise<string | null> {
-    return readOnChainCommitment(this.getMidenRpcEndpoint(), accountId, this.rpcConfig);
+    return readOnChainCommitment(this.getLeviathanRpcEndpoint(), accountId, this.rpcConfig);
   }
 
   /**
-   * Sync the local store with the Miden node, then reload the cached account
+   * Sync the local store with the Leviathan node, then reload the cached account
    * and multisig config from it (mirrors the Rust `sync_network_only`).
    * Without the refresh, a summary would be built against the freshly synced
    * store while readiness thresholds and signature validation still read the
@@ -1280,7 +1280,7 @@ export class Multisig {
    * and the outcome is recorded in {@link Proposal.verification}. One that
    * fails is still cached and returned, so a single stale or corrupt
    * proposal cannot hide the others (issue #462). Verification re-executes
-   * each proposal at the chain tip, so the Miden client is synced once first.
+   * each proposal at the chain tip, so the Leviathan client is synced once first.
    * `failed` with `retryable: true` means a transient node error or chain
    * state this client had not caught up with, worth syncing again;
    * `retryable: false` means the proposal cannot be reproduced and must be
@@ -1329,7 +1329,7 @@ export class Multisig {
       // tip once for the whole listing. Best effort: a node outage then shows
       // up on each proposal as a retryable failure instead of failing the sync.
       await this.syncChain().catch((error) =>
-        console.warn('Could not sync the Miden client before verifying proposals', error),
+        console.warn('Could not sync the Leviathan client before verifying proposals', error),
       );
       await this.refreshConfigFromStore();
     }
@@ -2072,7 +2072,7 @@ export class Multisig {
   ): Promise<ExportedProposal> {
     assertProposalOptionsBag('createSwitchGuardianProposalOffline', options);
 
-    // Sync with the Miden node and refresh the cached account/config before
+    // Sync with the Leviathan node and refresh the cached account/config before
     // building (mirrors the Rust `sync_network_only`): with no GUARDIAN push
     // to reject a stale delta at creation, a summary built from stale local
     // state — or a readiness threshold read from stale config — would only
@@ -2262,7 +2262,7 @@ export class Multisig {
   /**
    * Get notes that can be consumed by this multisig account.
    *
-   * Returns the notes the Miden client's last sync screened as consumable by
+   * Returns the notes the Leviathan client's last sync screened as consumable by
    * this account right now; block-locked notes are left out.
    */
   async getConsumableNotes(): Promise<ConsumableNote[]> {
@@ -2362,7 +2362,7 @@ export class Multisig {
    * Import a note file received out-of-band so the note can be
    * consumed by this multisig account.
    *
-   * Sync the Miden client with the network afterwards so the note's on-chain
+   * Sync the Leviathan client with the network afterwards so the note's on-chain
    * commitment is tracked and the note shows up in {@link getConsumableNotes};
    * it can then be consumed via {@link createConsumeNotesProposal}.
    *
@@ -2396,17 +2396,17 @@ export class Multisig {
   /**
    * Proposal-import strategy of {@link recoverNotes}: import the notes
    * embedded in the given v2 consume-notes proposals into the local Miden
-   * store, reusing this client's Miden RPC endpoint and retry
+   * store, reusing this client's Leviathan RPC endpoint and retry
    * configuration.
    */
   /**
    * Puts the local store in the canonical (authenticated) consumption mode
-   * for `notes`, fetching missing inclusion proofs from this client's Miden
+   * for `notes`, fetching missing inclusion proofs from this client's Leviathan
    * node; see {@link ensureNotesAuthenticated}.
    */
   private async ensureNotesAuthenticated(notes: readonly Note[]): Promise<void> {
     await ensureNotesAuthenticated(this.midenClient, notes, {
-      midenRpcEndpoint: this.getMidenRpcEndpoint(),
+      leviathanRpcEndpoint: this.getLeviathanRpcEndpoint(),
       rpc: { retry: { maxAttempts: this.rpcConfig.maxAttempts } },
     });
   }
@@ -2416,7 +2416,7 @@ export class Multisig {
     cancelled?: () => boolean,
   ): Promise<NoteImportOutcome[]> {
     return importNotesFromProposalsStandalone(this.midenClient, proposals, {
-      midenRpcEndpoint: this.getMidenRpcEndpoint(),
+      leviathanRpcEndpoint: this.getLeviathanRpcEndpoint(),
       rpc: { retry: { maxAttempts: this.rpcConfig.maxAttempts } },
       cancelled,
     });
@@ -2426,14 +2426,14 @@ export class Multisig {
    * Public-backfill strategy of {@link recoverNotes}: scan a historical
    * block range for public notes addressed at this account's standard note
    * tag and import them with their on-chain inclusion proofs, reusing this
-   * client's Miden RPC endpoint and retry configuration.
+   * client's Leviathan RPC endpoint and retry configuration.
    */
   private async backfillPublicNotesByTag(
     options: { fromBlock?: number; toBlock?: number } = {},
   ): Promise<PublicBackfillReport> {
     return backfillPublicNotesByTagStandalone(this.midenClient, {
       accountId: this._accountId,
-      midenRpcEndpoint: this.getMidenRpcEndpoint(),
+      leviathanRpcEndpoint: this.getLeviathanRpcEndpoint(),
       rpc: { retry: { maxAttempts: this.rpcConfig.maxAttempts } },
       ...(options.fromBlock !== undefined ? { fromBlock: options.fromBlock } : {}),
       ...(options.toBlock !== undefined ? { toBlock: options.toBlock } : {}),
@@ -2515,7 +2515,7 @@ export class Multisig {
       },
       sync: async () => {
         // Parity with the Rust flow's `sync()`: the transport fetch plus the
-        // chain sync (`MidenClient.sync()` runs both, fail-fast), then the
+        // chain sync (`LeviathanClient.sync()` runs both, fail-fast), then the
         // GUARDIAN state sync.
         await this.midenClient.sync();
         await this.syncState();
@@ -2666,7 +2666,7 @@ export class Multisig {
       );
     }
 
-    const rpcClient = new RpcClient(new Endpoint(this.getMidenRpcEndpoint()));
+    const rpcClient = new RpcClient(new Endpoint(this.getLeviathanRpcEndpoint()));
     const [fetched] = await retryRpcRead(() => rpcClient.getNotesById([note.id()]), this.rpcConfig);
     const noteFile = fetched
       ? NoteFile.fromInputNote(InputNote.authenticated(note, fetched.inclusionProof))
@@ -2999,7 +2999,7 @@ export class Multisig {
   }
 
   /**
-   * Brings the Miden client to the chain tip before a proposal is re-executed:
+   * Brings the Leviathan client to the chain tip before a proposal is re-executed:
    * an execution loads foreign accounts, the fee faucet among them, at the
    * store's sync height, which a node prunes about 50 blocks later.
    */

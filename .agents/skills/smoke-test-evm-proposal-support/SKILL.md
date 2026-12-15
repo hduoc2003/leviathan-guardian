@@ -44,7 +44,7 @@ anvil --host 127.0.0.1 --port 8545
 cast chain-id --rpc-url http://127.0.0.1:8545
 ```
 
-Start Guardian with the EVM feature and isolated runtime state. Set `GUARDIAN_NETWORK_TYPE=MidenTestnet` when no local Miden node is running; the EVM smoke still targets `EVM_CHAIN_ID`, but Guardian initializes its default Miden client at startup and `MidenLocal` requires a node at `http://localhost:57291`.
+Start Guardian with the EVM feature and isolated runtime state. Set `GUARDIAN_NETWORK_TYPE=LeviathanTestnet` when no local Leviathan node is running; the EVM smoke still targets `EVM_CHAIN_ID`, but Guardian initializes its default Leviathan client at startup and `LeviathanLocal` requires a node at `http://localhost:57291`.
 
 ```bash
 SMOKE_DIR=$(mktemp -d /tmp/guardian-evm-smoke.XXXXXX)
@@ -53,7 +53,7 @@ mkdir -p "$SMOKE_DIR/storage" "$SMOKE_DIR/metadata" "$SMOKE_DIR/keystore"
 GUARDIAN_STORAGE_PATH="$SMOKE_DIR/storage" \
 GUARDIAN_METADATA_PATH="$SMOKE_DIR/metadata" \
 GUARDIAN_KEYSTORE_PATH="$SMOKE_DIR/keystore" \
-GUARDIAN_NETWORK_TYPE=MidenTestnet \
+GUARDIAN_NETWORK_TYPE=LeviathanTestnet \
 GUARDIAN_EVM_RPC_URLS=31337=http://127.0.0.1:8545 \
 GUARDIAN_EVM_ENTRYPOINT_ADDRESS=0x433709009b8330fda32311df1c2afa402ed8d009 \
 RUST_LOG=info \
@@ -175,7 +175,7 @@ Mark the smoke passed only when all relevant assertions hold:
 
 - `404` on `/evm/*`: Guardian is running without the `evm` feature or the stale server process is still bound to port `3000`.
 - `unsupported_evm_chain`: set `GUARDIAN_EVM_RPC_URLS` for the target chain ID and `GUARDIAN_EVM_ENTRYPOINT_ADDRESS` to the EntryPoint v0.9 address.
-- `Failed to connect to http://localhost:57291`: the server was started with `GUARDIAN_NETWORK_TYPE=MidenLocal` without a local Miden node. Use `MidenTestnet` for the EVM smoke unless the local node is intentionally part of the run.
+- `Failed to connect to http://localhost:57291`: the server was started with `GUARDIAN_NETWORK_TYPE=LeviathanLocal` without a local Leviathan node. Use `LeviathanTestnet` for the EVM smoke unless the local node is intentionally part of the run.
 - `SignerNotAuthorized`: compare the session wallet, proposal signer, and validator signer snapshot; normalize all EVM addresses.
 - RPC validation failures during create usually mean the smart account, validator, or EntryPoint address is wrong, the validator is not installed, the ABI does not match, or `getSigners` is not returning 20-byte EOA signer bytes.
 - EIP-712 session recovery failures usually mean the wallet rejected or altered the challenge typed data.

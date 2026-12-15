@@ -1,4 +1,4 @@
-import { MidenClient, TransactionRequest, Word } from '@miden-sdk/miden-sdk';
+import { LeviathanClient, TransactionRequest, Word } from '@leviathan-sdk/leviathan-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createMultisigAccount } from '../src/account/builder.js';
@@ -23,11 +23,11 @@ const SIGNER_COMMITMENT = '0x260a375ca01f1f05cd7bf22298b40c47290fc09f209011d3904
 const GUARDIAN_COMMITMENT = '0xc35d79423c41d46b5289aafef48be2364e9ea494c6b14d6aefad10f1a46e6d7c';
 const SALT_HEX = '0x' + '11'.repeat(32);
 
-let client: MidenClient;
+let client: LeviathanClient;
 let accountId: string;
 
 beforeAll(async () => {
-  client = await MidenClient.createMock();
+  client = await LeviathanClient.createMock();
   const { account } = await createMultisigAccount(client, {
     threshold: 1,
     signerCommitments: [SIGNER_COMMITMENT],

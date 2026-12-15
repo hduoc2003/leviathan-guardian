@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { NetworkId } from '@miden-sdk/miden-sdk';
+import { NetworkId } from '@leviathan-sdk/leviathan-sdk';
 
 import { networkIdFromPrefix, parseAccountAddress, toAccountAddress } from './address.js';
 

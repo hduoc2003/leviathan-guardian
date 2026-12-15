@@ -9,6 +9,6 @@ export function requireConfigValue(field: string, value?: unknown): string {
   return normalizedValue;
 }
 
-export function requireMidenRpcEndpoint(endpoint?: string): string {
-  return requireConfigValue('midenRpcEndpoint', endpoint);
+export function requireLeviathanRpcEndpoint(endpoint?: string): string {
+  return requireConfigValue('leviathanRpcEndpoint', endpoint);
 }

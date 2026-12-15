@@ -8,7 +8,7 @@ import {
   type SessionOperation,
   type SessionRequestSigner,
 } from '@openzeppelin/guardian-client';
-import type { Word } from '@miden-sdk/miden-sdk';
+import type { Word } from '@leviathan-sdk/leviathan-sdk';
 import { AuthDigest } from '../utils/digest.js';
 import { EcdsaFormat } from '../utils/ecdsa.js';
 import { bytesToHex } from '../utils/encoding.js';

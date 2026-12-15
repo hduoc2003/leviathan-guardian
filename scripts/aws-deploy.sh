@@ -34,7 +34,7 @@ set -euo pipefail
 #   ACM_CERTIFICATE_ARN   - ACM certificate ARN for HTTPS
 #   ALIAS_SUBDOMAIN       - Migration-only legacy subdomain under DOMAIN_NAME
 #   ALIAS_ACM_CERTIFICATE_ARN - Migration-only legacy hostname certificate for SNI
-#   GUARDIAN_NETWORK_TYPE      - Runtime Miden network for the server (default: MidenTestnet)
+#   GUARDIAN_NETWORK_TYPE      - Runtime Leviathan network for the server (default: testnet)
 #   GUARDIAN_SERVER_FEATURES   - Cargo features for guardian-server Docker build (default: postgres)
 #   GUARDIAN_CORS_ALLOWED_ORIGINS - Comma-separated explicit HTTP origins allowed by credentialed CORS (optional)
 #   GUARDIAN_ALLOWED_ACCOUNT_SCHEMES - Comma-separated signature schemes new accounts may register with: falcon, ecdsa (optional; default every scheme)
@@ -66,7 +66,7 @@ CLOUDFLARE_PROXIED="${CLOUDFLARE_PROXIED:-true}"
 ACM_CERTIFICATE_ARN="${ACM_CERTIFICATE_ARN-}"
 ALIAS_SUBDOMAIN="${ALIAS_SUBDOMAIN-}"
 ALIAS_ACM_CERTIFICATE_ARN="${ALIAS_ACM_CERTIFICATE_ARN-}"
-GUARDIAN_NETWORK_TYPE="${GUARDIAN_NETWORK_TYPE:-MidenTestnet}"
+GUARDIAN_NETWORK_TYPE="${GUARDIAN_NETWORK_TYPE:-testnet}"
 GUARDIAN_SERVER_FEATURES="${GUARDIAN_SERVER_FEATURES:-postgres}"
 GUARDIAN_CORS_ALLOWED_ORIGINS="${GUARDIAN_CORS_ALLOWED_ORIGINS:-${TF_VAR_guardian_cors_allowed_origins:-}}"
 GUARDIAN_ALLOWED_ACCOUNT_SCHEMES="${GUARDIAN_ALLOWED_ACCOUNT_SCHEMES:-${TF_VAR_guardian_allowed_account_schemes:-}}"
@@ -1053,7 +1053,7 @@ case "${COMMAND:-}" in
     echo "  DOMAIN_NAME/SUBDOMAIN= Canonical public hostname"
     echo "  ALIAS_SUBDOMAIN= Migration-only legacy subdomain under DOMAIN_NAME"
     echo "  ALIAS_ACM_CERTIFICATE_ARN= Migration-only legacy certificate attached through SNI"
-    echo "  GUARDIAN_NETWORK_TYPE= Runtime Miden network for the server (default: MidenTestnet)"
+    echo "  GUARDIAN_NETWORK_TYPE= Runtime Leviathan network for the server (default: testnet)"
     echo "  GUARDIAN_SERVER_FEATURES= Cargo features for guardian-server Docker build (default: postgres)"
     echo "  GUARDIAN_CORS_ALLOWED_ORIGINS= Comma-separated explicit HTTP origins allowed by credentialed CORS"
     echo "  GUARDIAN_EVM_CHAIN_CONFIG_FILE= JSON file for EVM chain IDs, RPC URLs, and EntryPoint address"

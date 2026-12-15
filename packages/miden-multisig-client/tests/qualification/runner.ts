@@ -20,7 +20,7 @@ import type { Classification, Runtime, Scenario, ScenarioResult } from './types.
 export interface LiveContext {
   readonly network: 'devnet' | 'testnet';
   readonly guardianEndpoint: string;
-  readonly midenRpcEndpoint: string;
+  readonly leviathanRpcEndpoint: string;
   /** A second GUARDIAN deployment, required only by the migration scenario. */
   readonly migrationEndpoint?: string;
   /**

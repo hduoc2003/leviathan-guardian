@@ -25,7 +25,7 @@ use crate::MidenSdkClient;
 use crate::client::MultisigClient;
 use crate::error::{MultisigError, Result};
 use crate::keystore::{EcdsaGuardianKeyStore, GuardianKeyStore, KeyManager};
-use crate::networks::MidenCedar;
+use crate::networks::LeviathanCedar;
 use crate::prover::{ProverConfig, ProverSelection, RetryingTransactionProver};
 use crate::rpc::{
     RetryingNodeRpcClient, RpcConfig, RpcSelection, configured_note_transport_client,
@@ -76,8 +76,8 @@ fn preset_note_transport_endpoint(endpoint: &Endpoint) -> Option<&'static str> {
         Some(NOTE_TRANSPORT_DEVNET_ENDPOINT)
     } else if endpoint == &Endpoint::testnet() {
         Some(NOTE_TRANSPORT_TESTNET_ENDPOINT)
-    } else if MidenCedar::matches(endpoint) {
-        Some(MidenCedar::NOTE_TRANSPORT_ENDPOINT)
+    } else if LeviathanCedar::matches(endpoint) {
+        Some(LeviathanCedar::NOTE_TRANSPORT_ENDPOINT)
     } else if endpoint == &Endpoint::mainnet() {
         Some(NOTE_TRANSPORT_MAINNET_ENDPOINT)
     } else {
@@ -145,8 +145,8 @@ fn configured_client_builder(
         Some(DEVNET_PROVER_ENDPOINT)
     } else if endpoint == &Endpoint::testnet() {
         Some(TESTNET_PROVER_ENDPOINT)
-    } else if MidenCedar::matches(endpoint) {
-        Some(MidenCedar::PROVER_ENDPOINT)
+    } else if LeviathanCedar::matches(endpoint) {
+        Some(LeviathanCedar::PROVER_ENDPOINT)
     } else if endpoint == &Endpoint::mainnet() {
         Some(MAINNET_PROVER_ENDPOINT)
     } else {
@@ -175,7 +175,7 @@ fn configured_client_builder(
 /// use miden_client::rpc::Endpoint;
 ///
 /// let client = MultisigClient::builder()
-///     .miden_endpoint(Endpoint::new("http://localhost:57291"))
+///     .leviathan_endpoint(Endpoint::new("http://localhost:57291"))
 ///     .guardian_endpoint("http://localhost:50051")
 ///     .account_dir("/tmp/multisig-client")
 ///     .prover_config(
@@ -188,7 +188,7 @@ fn configured_client_builder(
 ///     .await?;
 /// ```
 pub struct MultisigClientBuilder {
-    miden_endpoint: Option<Endpoint>,
+    leviathan_endpoint: Option<Endpoint>,
     note_transport_endpoint: Option<String>,
     guardian_endpoint: Option<String>,
     account_dir: Option<PathBuf>,
@@ -208,7 +208,7 @@ impl MultisigClientBuilder {
     /// Creates a new builder with default settings.
     pub fn new() -> Self {
         Self {
-            miden_endpoint: None,
+            leviathan_endpoint: None,
             note_transport_endpoint: None,
             guardian_endpoint: None,
             account_dir: None,
@@ -226,17 +226,17 @@ impl MultisigClientBuilder {
         self
     }
 
-    /// Sets the Miden node RPC endpoint.
-    pub fn miden_endpoint(mut self, endpoint: Endpoint) -> Self {
-        self.miden_endpoint = Some(endpoint);
+    /// Sets the Leviathan node RPC endpoint.
+    pub fn leviathan_endpoint(mut self, endpoint: Endpoint) -> Self {
+        self.leviathan_endpoint = Some(endpoint);
         self
     }
 
     /// Sets the note transport service endpoint used for private note relay.
     ///
-    /// Overrides the default derived from the Miden endpoint (the public
+    /// Overrides the default derived from the Leviathan endpoint (the public
     /// transport services for the devnet, testnet, Cedar and mainnet presets). A custom
-    /// Miden node endpoint has no derivable transport service, so this is
+    /// Leviathan node endpoint has no derivable transport service, so this is
     /// the only way to enable note transport there.
     pub fn note_transport_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.note_transport_endpoint = Some(endpoint.into());
@@ -255,7 +255,7 @@ impl MultisigClientBuilder {
         self
     }
 
-    /// Configures the Miden node RPC timeout and idempotent-read retry policy.
+    /// Configures the Leviathan node RPC timeout and idempotent-read retry policy.
     pub fn rpc_config(mut self, rpc_config: RpcConfig) -> Self {
         self.rpc_config = rpc_config;
         self
@@ -301,9 +301,9 @@ impl MultisigClientBuilder {
 
     /// Builds the MultisigClient.
     pub async fn build(self) -> Result<MultisigClient> {
-        let miden_endpoint = self
-            .miden_endpoint
-            .ok_or_else(|| MultisigError::MissingConfig("miden_endpoint".to_string()))?;
+        let leviathan_endpoint = self
+            .leviathan_endpoint
+            .ok_or_else(|| MultisigError::MissingConfig("leviathan_endpoint".to_string()))?;
 
         let note_transport_endpoint = match self.note_transport_endpoint {
             Some(endpoint) => {
@@ -335,8 +335,8 @@ impl MultisigClientBuilder {
 
         let (miden_client, miden_store, miden_store_path) = create_miden_client(
             &account_dir,
-            &miden_endpoint,
-            configured_node_rpc_client(&miden_endpoint, &self.rpc_config),
+            &leviathan_endpoint,
+            configured_node_rpc_client(&leviathan_endpoint, &self.rpc_config),
             note_transport_endpoint.as_deref(),
             &self.prover_config,
             &self.rpc_config,
@@ -350,7 +350,7 @@ impl MultisigClientBuilder {
             key_manager,
             guardian_endpoint,
             account_dir,
-            miden_endpoint,
+            leviathan_endpoint,
             note_transport_endpoint,
             self.prover_config,
             self.rpc_config,
@@ -399,7 +399,7 @@ pub(crate) async fn create_miden_client(
     .max_block_number_delta(256)
     .build()
     .await
-    .map_err(|e| MultisigError::MidenClient(format!("failed to create miden client: {}", e)))?;
+    .map_err(|e| MultisigError::MidenClient(format!("failed to create Leviathan client: {}", e)))?;
     Ok((client, store, store_path))
 }
 
@@ -431,8 +431,8 @@ mod tests {
             Some(NOTE_TRANSPORT_TESTNET_ENDPOINT)
         );
         assert_eq!(
-            preset_note_transport_endpoint(&MidenCedar::endpoint()),
-            Some(MidenCedar::NOTE_TRANSPORT_ENDPOINT)
+            preset_note_transport_endpoint(&LeviathanCedar::endpoint()),
+            Some(LeviathanCedar::NOTE_TRANSPORT_ENDPOINT)
         );
         assert_eq!(
             preset_note_transport_endpoint(&Endpoint::mainnet()),
@@ -492,11 +492,11 @@ mod tests {
         for rpc_config in [RpcConfig::new(), single_attempt_config()] {
             assert_eq!(
                 resolved_note_transport_endpoint(
-                    &MidenCedar::endpoint(),
+                    &LeviathanCedar::endpoint(),
                     None,
                     &selection(&rpc_config)
                 ),
-                Some(MidenCedar::NOTE_TRANSPORT_ENDPOINT.to_string())
+                Some(LeviathanCedar::NOTE_TRANSPORT_ENDPOINT.to_string())
             );
         }
     }

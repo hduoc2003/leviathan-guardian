@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { Word } from '@miden-sdk/miden-sdk';
+import type { Word } from '@leviathan-sdk/leviathan-sdk';
 
 const { mockHashElements, seedFelts } = vi.hoisted(() => {
   const seedFelts = [
@@ -15,7 +15,7 @@ const { mockHashElements, seedFelts } = vi.hoisted(() => {
   };
 });
 
-vi.mock('@miden-sdk/miden-sdk', () => {
+vi.mock('@leviathan-sdk/leviathan-sdk', () => {
   class Felt {
     readonly value: bigint;
 

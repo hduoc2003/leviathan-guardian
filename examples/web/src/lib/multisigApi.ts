@@ -12,12 +12,12 @@ import {
   MultisigClient as MultisigClientClass,
   FalconSigner,
   EcdsaSigner,
-  MidenWalletSigner,
+  LeviathanWalletSigner,
   type WalletSigningContext,
   AccountInspector,
   type DetectedMultisigConfig,
-} from '@openzeppelin/miden-multisig-client';
-import type { MidenClient, NoteType } from '@miden-sdk/miden-sdk';
+} from '@leviathan/multisig-client';
+import type { LeviathanClient, NoteType } from '@leviathan-sdk/leviathan-sdk';
 import type { SignerInfo } from '@/types';
 import type { WalletSource } from '@/wallets/types';
 
@@ -65,7 +65,7 @@ export function resolveMidenWalletSigner({
   return {
     commitment,
     signatureScheme: scheme,
-    signerInstance: new MidenWalletSigner(wallet, commitment, scheme, undefined, publicKey),
+    signerInstance: new LeviathanWalletSigner(wallet, commitment, scheme, undefined, publicKey),
     walletSource: 'miden-wallet',
   };
 }
@@ -152,15 +152,15 @@ async function createProposalResult(
  * Initialize MultisigClient and get GUARDIAN pubkey.
  */
 export async function initMultisigClient(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   guardianEndpoint: string,
-  midenRpcEndpoint: string,
-  prover?: import('@openzeppelin/miden-multisig-client').ProverConfig,
-  rpc?: import('@openzeppelin/miden-multisig-client').RpcConfig,
+  leviathanRpcEndpoint: string,
+  prover?: import('@leviathan/multisig-client').ProverConfig,
+  rpc?: import('@leviathan/multisig-client').RpcConfig,
 ): Promise<{ client: MultisigClient; guardianPubkey: string }> {
   const client = new MultisigClientClass(midenClient, {
     guardianEndpoint,
-    midenRpcEndpoint,
+    leviathanRpcEndpoint,
     prover,
     rpc,
   });

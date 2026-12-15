@@ -16,7 +16,7 @@ import type {
   VaultBalance,
   ProcedureName,
   SignatureScheme,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 import { USER_PROCEDURES } from '@/lib/procedures';
 import { displayAccountId } from '@/lib/accountAddress';
 import { LEVIATHAN_NETWORK_PREFIX } from '@/config';

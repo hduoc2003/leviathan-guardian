@@ -1,12 +1,12 @@
-import type { Account } from '@miden-sdk/miden-sdk';
+import type { Account } from '@leviathan-sdk/leviathan-sdk';
 import {
   AdviceMap,
   FeltArray,
-  MidenClient,
+  LeviathanClient,
   Signature,
   TransactionRequestBuilder,
   Word,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import type {
@@ -55,11 +55,11 @@ const NEW_SIGNER_COMMITMENT = '0x' + '11'.repeat(31) + '00';
 const GUARDIAN_COMMITMENT = '0xc35d79423c41d46b5289aafef48be2364e9ea494c6b14d6aefad10f1a46e6d7c';
 const SALT_HEX = '0x' + '22'.repeat(32);
 
-let client: MidenClient;
+let client: LeviathanClient;
 let accountId: string;
 
 beforeAll(async () => {
-  client = await MidenClient.createMock();
+  client = await LeviathanClient.createMock();
   const { account } = await createMultisigAccount(client, {
     threshold: 1,
     signerCommitments: [SIGNER_COMMITMENT],
@@ -93,7 +93,7 @@ describe('guarded multisig auth procedure on the mock chain', () => {
       throw new Error('Could not derive ECDSA commitments');
     }
     const [rawCommitment, eip712Commitment, guardianCommitment] = commitments as string[];
-    const mockClient = await MidenClient.createMock();
+    const mockClient = await LeviathanClient.createMock();
     try {
       const { account } = await createMultisigAccount(mockClient, {
         threshold: 2,
@@ -266,7 +266,7 @@ describe('guarded multisig auth procedure on the mock chain', () => {
  * GUARDIAN stand-in that answers a push with what was pushed (issue #538).
  */
 describe('proposals name the block their summary binds', () => {
-  let chain: MidenClient;
+  let chain: LeviathanClient;
   let chainAccount: Account;
   let chainAccountId: string;
 

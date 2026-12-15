@@ -59,7 +59,7 @@ Clients pin Guardian's pubkey via `GetPubkey` on first contact and verify
 every response thereafter — **stable identity matters**. Treat ACK key
 replacement as a Guardian identity change, not a routine secret rotation.
 
-For Miden multisig accounts, the Guardian commitment is also stored in
+For Leviathan multisig accounts, the Guardian commitment is also stored in
 account state. Proposal execution checks the live server commitment
 against that stored account commitment before using a new ACK signature.
 If the Secrets Manager ACK values are replaced without moving accounts to

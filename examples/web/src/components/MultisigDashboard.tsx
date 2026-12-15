@@ -18,7 +18,7 @@ import type {
   VaultBalance,
   ProcedureName,
   SignatureScheme,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 import type { WalletSource } from '@/wallets/types';
 
 interface MultisigDashboardProps {

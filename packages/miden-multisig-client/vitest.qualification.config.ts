@@ -8,12 +8,12 @@ import { defineConfig } from 'vitest/config';
 // initialization are shared with vitest.config.ts, because the driver has the
 // same module-resolution problem every consumer of this package has in Node.
 const require = createRequire(import.meta.url);
-const midenSdkRoot = dirname(require.resolve('@miden-sdk/miden-sdk/package.json'));
+const midenSdkRoot = dirname(require.resolve('@leviathan-sdk/leviathan-sdk/package.json'));
 const midenWasmEntry = join(midenSdkRoot, 'dist/st/index.js');
 
 export default defineConfig({
   resolve: {
-    alias: [{ find: /^@miden-sdk\/miden-sdk$/, replacement: midenWasmEntry }],
+    alias: [{ find: /^@leviathan-sdk\/leviathan-sdk$/, replacement: midenWasmEntry }],
   },
   test: {
     globals: true,

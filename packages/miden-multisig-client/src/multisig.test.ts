@@ -101,8 +101,8 @@ const {
   };
 });
 
-// Mock the Miden SDK
-vi.mock('@miden-sdk/miden-sdk', () => ({
+// Mock the Leviathan SDK
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   // A tripwire: the SDK must never open a second client over the caller's store.
   WasmWebClient: {
     createClient: mockCreateClient,
@@ -310,7 +310,7 @@ vi.mock('./inspector.js', async (importOriginal) => {
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
-const MIDEN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
+const LEVIATHAN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
 
 // The commitment of the default account snapshot: the state an execution
 // runs on when the store holds no newer record, and the base the fixtures
@@ -424,7 +424,7 @@ describe('Multisig', () => {
       signer,
       mockWebClient,
       accountId,
-      MIDEN_RPC_ENDPOINT,
+      LEVIATHAN_RPC_ENDPOINT,
       proverConfig,
     );
   }
@@ -486,7 +486,7 @@ describe('Multisig', () => {
       nonce: () => ({ asInt: () => BigInt(0) }),
     };
 
-    // The `MidenClient` surface the SDK is allowed to reach. The four
+    // The `LeviathanClient` surface the SDK is allowed to reach. The four
     // pipeline stages below only back `transactions.executeRequest`'s handle.
     mockWebClient = {
       getSyncHeight: vi.fn().mockResolvedValue(0),
@@ -569,7 +569,7 @@ describe('Multisig', () => {
       expect(multisig.accountId).toBe(accountId);
     });
 
-    it('should reject a missing Miden RPC endpoint immediately', () => {
+    it('should reject a missing Leviathan RPC endpoint immediately', () => {
       const config = {
         threshold: 2,
         signerCommitments: ['0x' + 'a'.repeat(64), '0x' + 'b'.repeat(64)],
@@ -586,7 +586,7 @@ describe('Multisig', () => {
           undefined,
           undefined as unknown as string
         )
-      ).toThrow('missing required configuration: midenRpcEndpoint');
+      ).toThrow('missing required configuration: leviathanRpcEndpoint');
     });
   });
 
@@ -682,7 +682,7 @@ describe('Multisig', () => {
 
       expect(proposalsSpy).toHaveBeenCalledWith('0x' + 'a'.repeat(30));
       expect(mockImportNotesFromProposals).toHaveBeenCalledWith(mockWebClient, [], {
-        midenRpcEndpoint: MIDEN_RPC_ENDPOINT,
+        leviathanRpcEndpoint: LEVIATHAN_RPC_ENDPOINT,
         // Reuses the client's resolved retry budget (default: 2 attempts).
         rpc: { retry: { maxAttempts: 2 } },
       });
@@ -691,7 +691,7 @@ describe('Multisig', () => {
       expect(mockWebClient.syncChain).toHaveBeenCalled();
       expect(mockBackfillPublicNotesByTag).toHaveBeenCalledWith(mockWebClient, {
         accountId: '0x' + 'a'.repeat(30),
-        midenRpcEndpoint: MIDEN_RPC_ENDPOINT,
+        leviathanRpcEndpoint: LEVIATHAN_RPC_ENDPOINT,
         rpc: { retry: { maxAttempts: 2 } },
         fromBlock: 5,
         toBlock: 9,
@@ -736,7 +736,7 @@ describe('Multisig', () => {
         mockSigner,
         mockWebClient,
         undefined,
-        MIDEN_RPC_ENDPOINT,
+        LEVIATHAN_RPC_ENDPOINT,
       );
       (multisig as any).proposals.set(cachedId, {
         id: cachedId,
@@ -789,7 +789,7 @@ describe('Multisig', () => {
             metadata: expect.objectContaining({ proposalType: 'switch_guardian' }),
           }),
         ],
-        expect.objectContaining({ midenRpcEndpoint: MIDEN_RPC_ENDPOINT }),
+        expect.objectContaining({ leviathanRpcEndpoint: LEVIATHAN_RPC_ENDPOINT }),
       );
     });
 
@@ -816,7 +816,7 @@ describe('Multisig', () => {
       expect(mockImportNotesFromProposals).toHaveBeenCalledWith(
         mockWebClient,
         [],
-        expect.objectContaining({ midenRpcEndpoint: MIDEN_RPC_ENDPOINT }),
+        expect.objectContaining({ leviathanRpcEndpoint: LEVIATHAN_RPC_ENDPOINT }),
       );
     });
   });
@@ -982,7 +982,7 @@ describe('Multisig', () => {
     });
   });
 
-  describe('the supplied Miden client (issue #481)', () => {
+  describe('the supplied Leviathan client (issue #481)', () => {
     const config = {
       threshold: 1,
       signerCommitments: ['0x' + 'a'.repeat(64)],
@@ -1739,7 +1739,7 @@ describe('Multisig', () => {
         mockSigner,
         mockWebClient,
         '0x' + 'e'.repeat(30),
-        MIDEN_RPC_ENDPOINT,
+        LEVIATHAN_RPC_ENDPOINT,
       );
 
       mockFetch.mockResolvedValueOnce({
@@ -3427,10 +3427,10 @@ describe('Multisig', () => {
       const [, notes, options] = mockEnsureNotesAuthenticated.mock.calls[0] as unknown as [
         unknown,
         unknown[],
-        { midenRpcEndpoint: string },
+        { leviathanRpcEndpoint: string },
       ];
       expect(notes).toEqual([embeddedNote]);
-      expect(options.midenRpcEndpoint).toEqual(expect.any(String));
+      expect(options.leviathanRpcEndpoint).toEqual(expect.any(String));
       expect(order).toEqual(['authenticate', 're-execute']);
     });
 
@@ -3689,7 +3689,7 @@ describe('Multisig', () => {
         mockSigner,
         mockWebClient,
         undefined,
-        MIDEN_RPC_ENDPOINT,
+        LEVIATHAN_RPC_ENDPOINT,
         undefined,
         undefined,
         'guardian_executable',
@@ -4010,7 +4010,7 @@ describe('Multisig', () => {
           mockSigner,
           mockWebClient,
           undefined,
-          MIDEN_RPC_ENDPOINT,
+          LEVIATHAN_RPC_ENDPOINT,
           undefined,
           undefined,
           mode,
@@ -4088,7 +4088,7 @@ describe('Multisig', () => {
 
     it('threads a private noteType into the request and wire metadata (issue #322)', async () => {
       const { buildP2idTransactionRequest } = await import('./transaction.js');
-      const { NoteType } = await import('@miden-sdk/miden-sdk');
+      const { NoteType } = await import('@leviathan-sdk/leviathan-sdk');
 
       const config = {
         threshold: 1,
@@ -4446,7 +4446,7 @@ describe('Multisig', () => {
       fetched: unknown[] | null,
       committedTo: string = p2idProposal.id,
     ) {
-      const { TransactionSummary, RpcClient, NoteFile, InputNote } = await import('@miden-sdk/miden-sdk');
+      const { TransactionSummary, RpcClient, NoteFile, InputNote } = await import('@leviathan-sdk/leviathan-sdk');
       const { buildP2idNoteFromMetadata } = await import('./transaction.js');
       vi.mocked(buildP2idNoteFromMetadata).mockReturnValue(note as any);
       const summary = {
@@ -6389,7 +6389,7 @@ it('completes a switch when the GUARDIAN it leaves cannot log the session out', 
         mockSigner,
         mockWebClient,
         undefined,
-        MIDEN_RPC_ENDPOINT,
+        LEVIATHAN_RPC_ENDPOINT,
         undefined,
         undefined,
         'guardian_executable',
@@ -8042,7 +8042,7 @@ it('completes a switch when the GUARDIAN it leaves cannot log the session out', 
 
     it('should build a fresh tx commitment word for each advice entry during request creation', async () => {
       const { buildSignatureAdviceEntry } = await import('./utils/signature.js');
-      const { Word } = await import('@miden-sdk/miden-sdk');
+      const { Word } = await import('@leviathan-sdk/leviathan-sdk');
 
       const originalAdviceImpl = vi.mocked(buildSignatureAdviceEntry).getMockImplementation();
       const originalWordFromHexImpl = vi.mocked(Word.fromHex).getMockImplementation();
@@ -9656,7 +9656,7 @@ it('completes a switch when the GUARDIAN it leaves cannot log the session out', 
               }),
             }),
           ],
-          expect.objectContaining({ midenRpcEndpoint: MIDEN_RPC_ENDPOINT }),
+          expect.objectContaining({ leviathanRpcEndpoint: LEVIATHAN_RPC_ENDPOINT }),
         );
         // The embedded notes were in the local store before the switch
         // transaction executed, and long before the client repointed and

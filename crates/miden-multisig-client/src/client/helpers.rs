@@ -689,7 +689,7 @@ impl MultisigClient {
     )> {
         create_miden_client(
             &self.account_dir,
-            &self.miden_endpoint,
+            &self.leviathan_endpoint,
             self.node_rpc_client(),
             self.note_transport_endpoint.as_deref(),
             &self.prover_config,

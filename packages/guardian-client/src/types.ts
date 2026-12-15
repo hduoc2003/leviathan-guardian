@@ -25,8 +25,8 @@ export interface Signer {
    * Raw signers sign `LookupAuthMessage::to_word(timestamp_ms, key_commitment)`;
    * EIP-712 signers sign that hash as `GuardianLookup(bytes32 lookupHash)`.
    * Both are domain-separated from `AuthRequestMessage`. The canonical implementation
-   * lives in `@openzeppelin/miden-multisig-client/lookupAuth.ts`; this
-   * zero-dependency package does not pull in the Miden SDK to compute it.
+   * lives in `@leviathan/multisig-client/lookupAuth.ts`; this
+   * zero-dependency package does not pull in the Leviathan SDK to compute it.
    *
    * Optional: signers that do not implement it cause the HTTP client to
    * throw a clear error rather than send a signature the server will reject.
@@ -40,7 +40,7 @@ export interface Signer {
    * Sign a session grant once, authorizing a delegated signer to sign
    * per-account requests. Raw signers sign the grant's RPO digest; EIP-712
    * signers sign readable `GuardianSession` typed data. The canonical
-   * implementation lives in `@openzeppelin/miden-multisig-client`.
+   * implementation lives in `@leviathan/multisig-client`.
    */
   signSessionGrant?(grant: SessionGrantFields): Promise<string> | string;
 

@@ -2,13 +2,13 @@ import {
   AdviceMap,
   Felt,
   FeltArray,
-  type MidenClient,
+  type LeviathanClient,
   Poseidon2,
   TransactionRequest,
   TransactionScript,
   Word,
   Word as WordType,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import { normalizeHexWord } from '../utils/encoding.js';
 import { authSchemeId } from '../utils/signature.js';
 import { buildMultisigRequest, multisigRequestBuilder } from './authArgs.js';
@@ -60,7 +60,7 @@ export function buildMultisigConfigAdvice(
 }
 
 export async function buildUpdateSignersScript(
-  client: MidenClient,
+  client: LeviathanClient,
   transactionExpirationDelta: number | undefined,
 ): Promise<TransactionScript> {
   const scriptSource = `
@@ -76,7 +76,7 @@ end
 }
 
 export async function buildUpdateSignersTransactionRequest(
-  client: MidenClient,
+  client: LeviathanClient,
   threshold: number,
   signerCommitments: readonly SignerInput[],
   options: MultisigRequestOptions,

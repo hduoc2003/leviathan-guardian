@@ -3,6 +3,6 @@
  * from that entry's type declarations, so Node consumers who initialize the
  * WASM module by hand have nothing to import.
  */
-declare module '@miden-sdk/miden-sdk/lazy' {
+declare module '@leviathan-sdk/leviathan-sdk/lazy' {
   export function initSync(options: { module: BufferSource }): unknown;
 }

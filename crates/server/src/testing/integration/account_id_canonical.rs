@@ -26,7 +26,9 @@ use tower::Service;
 
 async fn test_state() -> AppState {
     let mut state = create_test_app_state().await;
-    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal));
+    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(
+        NetworkType::LeviathanLocal,
+    ));
     state
 }
 

@@ -16,7 +16,7 @@ import {
   NoteAssets,
   NoteAttachment,
   NoteType,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 
 import { screenNoteForAccount } from '../src/recovery/publicNoteBackfill.js';
 

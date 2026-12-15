@@ -1,11 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { MidenClient } from '@miden-sdk/miden-sdk';
+import type { LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
 import { freshDeviceStore as freshDevice } from '../testing/fake-indexeddb-device.js';
 import { drainPrivateNoteBacklog } from './transportDrain.js';
 
 /**
  * Classification tests use hand-rolled stub clients — the primitive takes the
- * `MidenClient` as an argument, so no module mocking is needed. Behavioral
+ * `LeviathanClient` as an argument, so no module mocking is needed. Behavioral
  * tests (further down) run against the real WASM mock client.
  */
 function stubClient(options: {
@@ -16,7 +16,7 @@ function stubClient(options: {
   counts: number[];
   fetchPrivate: () => Promise<void>;
 }): {
-  client: MidenClient;
+  client: LeviathanClient;
   fetchPrivate: ReturnType<typeof vi.fn>;
   list: ReturnType<typeof vi.fn>;
 } {
@@ -29,7 +29,7 @@ function stubClient(options: {
   });
   const client = {
     notes: { list, fetchPrivate },
-  } as unknown as MidenClient;
+  } as unknown as LeviathanClient;
   return { client, fetchPrivate, list };
 }
 
@@ -215,7 +215,7 @@ describe('drainPrivateNoteBacklog', () => {
         }),
         fetchPrivate: vi.fn(),
       },
-    } as unknown as MidenClient;
+    } as unknown as LeviathanClient;
 
     await expect(drainPrivateNoteBacklog(client)).rejects.toThrow('store is corrupted');
   });
@@ -283,13 +283,13 @@ describe('drainPrivateNoteBacklog', () => {
  */
 describe('drainPrivateNoteBacklog (wasm mock client)', () => {
   it('recovers a transport-delivered private note into a fresh store, idempotently and tag-scoped', async () => {
-    const { MidenClient, Account, createP2IDNote, NoteVisibility, NoteInclusionProof } =
-      await import('@miden-sdk/miden-sdk');
+    const { LeviathanClient, Account, createP2IDNote, NoteVisibility, NoteInclusionProof } =
+      await import('@leviathan-sdk/leviathan-sdk');
 
     // Device A: create the account and relay a private self-addressed note
     // via the (mock) transport.
     freshDevice();
-    const deviceA = await MidenClient.createMock();
+    const deviceA = await LeviathanClient.createMock();
     const account = await deviceA.accounts.create();
     const accountBytes = account.serialize();
     // miden-sdk 0.16 requires at least one asset on a P2ID note. The token
@@ -318,7 +318,7 @@ describe('drainPrivateNoteBacklog (wasm mock client)', () => {
     // transport backlog. Inserting the recovered account tracks its note tag
     // (the store invariant the drain depends on).
     freshDevice();
-    const deviceB = await MidenClient.createMock({ serializedNoteTransport: transportState });
+    const deviceB = await LeviathanClient.createMock({ serializedNoteTransport: transportState });
     expect(await deviceB.notes.list()).toHaveLength(0);
     await deviceB.accounts.insert({ account: Account.deserialize(accountBytes), overwrite: true });
 
@@ -341,7 +341,7 @@ describe('drainPrivateNoteBacklog (wasm mock client)', () => {
     // drains nothing from the same backlog.
     await deviceB[Symbol.asyncDispose]();
     freshDevice();
-    const blindDevice = await MidenClient.createMock({ serializedNoteTransport: transportState });
+    const blindDevice = await LeviathanClient.createMock({ serializedNoteTransport: transportState });
     const blind = await drainPrivateNoteBacklog(blindDevice);
     expect(blind.status).toBe('completed');
     expect(blind.imported).toBe(0);
@@ -349,17 +349,17 @@ describe('drainPrivateNoteBacklog (wasm mock client)', () => {
   }, 120_000);
 
   it('tracks the standard note tag when a recovered account is inserted', async () => {
-    const { MidenClient, Account, NoteTag, AccountId } = await import('@miden-sdk/miden-sdk');
+    const { LeviathanClient, Account, NoteTag, AccountId } = await import('@leviathan-sdk/leviathan-sdk');
 
     freshDevice();
-    const deviceA = await MidenClient.createMock();
+    const deviceA = await LeviathanClient.createMock();
     const account = await deviceA.accounts.create();
     const accountBytes = account.serialize();
     const accountIdHex = account.id().toString();
     await deviceA[Symbol.asyncDispose]();
 
     freshDevice();
-    const deviceB = await MidenClient.createMock();
+    const deviceB = await LeviathanClient.createMock();
     const expectedTag = NoteTag.withAccountTarget(AccountId.fromHex(accountIdHex)).asU32();
     expect(await deviceB.tags.list()).not.toContain(expectedTag);
 

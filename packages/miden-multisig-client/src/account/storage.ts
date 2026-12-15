@@ -1,5 +1,5 @@
 import type { MultisigConfig, SignatureScheme } from '../types.js';
-import { StorageSlot, StorageMap, Word } from '@miden-sdk/miden-sdk';
+import { StorageSlot, StorageMap, Word } from '@leviathan-sdk/leviathan-sdk';
 import { getProcedureRoot } from '../procedures.js';
 import { authSchemeId, normalizeSignerCommitment } from '../utils/signature.js';
 import { MULTISIG_SLOT_NAMES, GUARDIAN_SLOT_NAMES } from './layout.js';

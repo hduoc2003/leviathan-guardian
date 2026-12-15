@@ -1,4 +1,4 @@
-import { AdviceMap, Felt, FeltArray, Poseidon2, Word } from '@miden-sdk/miden-sdk';
+import { AdviceMap, Felt, FeltArray, Poseidon2, Word } from '@leviathan-sdk/leviathan-sdk';
 import { describe, expect, it } from 'vitest';
 
 import { buildMultisigConfigAdvice } from '../src/transaction/updateSigners.js';

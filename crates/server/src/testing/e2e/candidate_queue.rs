@@ -330,7 +330,7 @@ async fn queue_setup(max_pending_candidates: usize) -> QueueSetup {
         .collect();
 
     let mut integration_client = IntegrationMockNetworkClient::new(
-        MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal),
+        MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal),
     );
     integration_client.register_account(account_id.clone(), initial_commitment.clone());
     let chain = Arc::new(integration_client);

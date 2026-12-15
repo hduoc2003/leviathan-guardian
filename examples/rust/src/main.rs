@@ -120,7 +120,7 @@ async fn create_miden_client(
         .max_block_number_delta(256)
         .build()
         .await
-        .map_err(|err| format!("Failed to create Miden client: {err}"))
+        .map_err(|err| format!("Failed to create Leviathan client: {err}"))
 }
 
 // The Err variant is upstream's `miden_client::ClientError`, propagated verbatim.
@@ -155,17 +155,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  ✓ Client 2 commitment: {client2_commitment_hex}...");
     println!();
 
-    let miden_endpoint = match args.network {
+    let leviathan_endpoint = match args.network {
         Network::Local => {
-            println!("Step 1: Connect to GUARDIAN and Miden node (local)...");
+            println!("Step 1: Connect to GUARDIAN and Leviathan node (local)...");
             Endpoint::new("http".to_string(), "localhost".to_string(), Some(57291))
         }
         Network::Devnet => {
-            println!("Step 1: Connect to GUARDIAN and Miden node (devnet)...");
+            println!("Step 1: Connect to GUARDIAN and Leviathan node (devnet)...");
             Endpoint::new("https".to_string(), "rpc.devnet.miden.io".to_string(), None)
         }
         Network::Testnet => {
-            println!("Step 1: Connect to GUARDIAN and Miden node (testnet)...");
+            println!("Step 1: Connect to GUARDIAN and Leviathan node (testnet)...");
             Endpoint::new(
                 "https".to_string(),
                 "rpc.testnet.miden.io".to_string(),
@@ -173,11 +173,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         }
         Network::Cedar => {
-            println!("Step 1: Connect to GUARDIAN and Miden node (cedar)...");
+            println!("Step 1: Connect to GUARDIAN and Leviathan node (cedar)...");
             cedar_endpoint()
         }
         Network::Mainnet => {
-            println!("Step 1: Connect to GUARDIAN and Miden node (mainnet)...");
+            println!("Step 1: Connect to GUARDIAN and Leviathan node (mainnet)...");
             Endpoint::mainnet()
         }
     };
@@ -206,15 +206,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let mut miden_client = match create_miden_client(temp_dir.path(), &miden_endpoint).await {
+    let mut miden_client = match create_miden_client(temp_dir.path(), &leviathan_endpoint).await {
         Ok(client) => {
-            println!("  ✓ Connected to Miden node");
+            println!("  ✓ Connected to Leviathan node");
             client
         }
         Err(e) => {
-            println!("  ✗ Failed to create Miden client: {}", e);
+            println!("  ✗ Failed to create Leviathan client: {}", e);
             if matches!(args.network, Network::Local) {
-                println!("  Hint: Start Miden node on port 57291");
+                println!("  Hint: Start Leviathan node on port 57291");
             }
             return Ok(());
         }
@@ -241,10 +241,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  ✓ Multisig: 2-of-2 with GUARDIAN");
 
     if let Err(e) = add_account_and_sync(&mut miden_client, &account).await {
-        println!("  ✗ Failed to add account to Miden client: {}", e);
+        println!("  ✗ Failed to add account to Leviathan client: {}", e);
         return Ok(());
     }
-    println!("  ✓ Account synced with Miden node");
+    println!("  ✓ Account synced with Leviathan node");
     println!(
         "  ! On a chain with a non-zero verification_base_fee, fund this account with the \
          native fee asset before the first execute below: the guarded auth procedure pays \

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { EcdsaSigner } from './ecdsa.js';
 
-vi.mock('@miden-sdk/miden-sdk', () => {
+vi.mock('@leviathan-sdk/leviathan-sdk', () => {
   const mockSignature = {
     serialize: () => new Uint8Array([0, 1, 2, 3, 4, 5]),
   };
@@ -72,7 +72,7 @@ describe('EcdsaSigner', () => {
   });
 
   it('signs request-bound auth messages for ECDSA', async () => {
-    const { Rpo256 } = await import('@miden-sdk/miden-sdk');
+    const { Rpo256 } = await import('@leviathan-sdk/leviathan-sdk');
 
     const signature = await signer.signRequest(
       '0x' + 'a'.repeat(30),

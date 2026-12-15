@@ -9,7 +9,7 @@ Scope:
 
 ## Prerequisites
 
-- Miden node already running on `localhost:57291`.
+- Leviathan node already running on `localhost:57291`.
 - Rust toolchain and `cargo`.
 - Docker (required for Postgres benchmark path).
 - Optional: `k6` (HTTP checks) and `jq` (summary formatting).
@@ -113,13 +113,13 @@ Run both:
 
 `crates/server/src/main.rs` defaults to:
 
-- `NetworkType::MidenDevnet`
+- `NetworkType::LeviathanDevnet`
 - `Some(CanonicalizationConfig::new(10, 24))`
 
 If you want benchmark scripts to drive network/canonicalization through environment variables, change:
 
 ```rust
-.network(NetworkType::MidenDevnet)
+.network(NetworkType::LeviathanDevnet)
 .with_canonicalization(Some(CanonicalizationConfig::new(10, 24)))
 ```
 
@@ -176,7 +176,7 @@ Main knobs are in `config/common.env`:
 - `BENCH_CANONICALIZATION_TIMEOUT_SECS`
 
 Server knobs used for all benchmark runs:
-- `GUARDIAN_NETWORK_TYPE=MidenLocal`
+- `GUARDIAN_NETWORK_TYPE=LeviathanLocal`
 - `GUARDIAN_RATE_BURST_PER_SEC`
 - `GUARDIAN_RATE_PER_MIN`
 - `GUARDIAN_MAX_REQUEST_BYTES`

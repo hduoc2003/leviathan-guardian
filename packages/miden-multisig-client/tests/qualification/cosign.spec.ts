@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 import { describe, expect, it } from 'vitest';
-import { AuthSecretKey, MidenClient } from '@miden-sdk/miden-sdk';
+import { AuthSecretKey, LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
 
 import { MultisigClient } from '../../src/client.js';
 import { EcdsaSigner } from '../../src/signers/ecdsa.js';
@@ -29,8 +29,8 @@ describe('cross-SDK cosigner', () => {
     const secretKey = AuthSecretKey.deserialize(hexToBytes(keyHex));
     const signer = scheme === 'falcon' ? new FalconSigner(secretKey) : new EcdsaSigner(secretKey);
 
-    const midenClient = await MidenClient.create({
-      rpcUrl: required('QUAL_MIDEN_RPC_ENDPOINT'),
+    const midenClient = await LeviathanClient.create({
+      rpcUrl: required('QUAL_LEVIATHAN_RPC_ENDPOINT'),
       proverUrl: process.env.QUAL_TS_PROVER ?? required('QUAL_NETWORK'),
       storeName: `qual-cosign-${Date.now()}`,
       autoSync: false,
@@ -38,7 +38,7 @@ describe('cross-SDK cosigner', () => {
 
     const multisigClient = new MultisigClient(midenClient, {
       guardianEndpoint: required('QUAL_HTTP_ENDPOINT'),
-      midenRpcEndpoint: required('QUAL_MIDEN_RPC_ENDPOINT'),
+      leviathanRpcEndpoint: required('QUAL_LEVIATHAN_RPC_ENDPOINT'),
     });
 
     const multisig = await multisigClient.load(accountId, signer);

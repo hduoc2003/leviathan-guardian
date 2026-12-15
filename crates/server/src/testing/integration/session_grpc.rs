@@ -148,7 +148,7 @@ async fn configured_account() -> (
 ) {
     let mut state = with_max_ttl(create_test_app_state().await);
     state.network_client = Arc::new(IntegrationMockNetworkClient::new(
-        MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal),
+        MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal),
     ));
     let service = create_grpc_service(state.clone());
 

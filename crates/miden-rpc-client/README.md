@@ -1,6 +1,6 @@
 # miden-rpc-client
 
-Minimal Miden RPC client with full API access using tonic-generated code from miden-node proto definitions.
+Minimal Leviathan RPC client with full API access using tonic-generated code from miden-node proto definitions.
 
 ## Available RPC Methods
 

@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { MidenWalletSigner } from './miden-wallet.js';
-import type { WalletSigningContext } from './miden-wallet.js';
+import { LeviathanWalletSigner } from './leviathan-wallet.js';
+import type { WalletSigningContext } from './leviathan-wallet.js';
 import type { Signer } from '../types.js';
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   Word: {
     fromHex: vi.fn((hex: string) => ({
       toHex: () => hex,
@@ -40,7 +40,7 @@ vi.mock('@miden-sdk/miden-sdk', () => ({
   },
 }));
 
-describe('MidenWalletSigner', () => {
+describe('LeviathanWalletSigner', () => {
   let mockWallet: WalletSigningContext;
 
   beforeEach(() => {
@@ -52,7 +52,7 @@ describe('MidenWalletSigner', () => {
 
   describe('constructor', () => {
     it('should set commitment, scheme, and publicKey', () => {
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'falcon');
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'falcon');
       expect(signer.commitment).toBe('0xcommitment');
       expect(signer.scheme).toBe('falcon');
       expect(signer.publicKey).toBe('0xcommitment');
@@ -60,18 +60,18 @@ describe('MidenWalletSigner', () => {
 
     it('throws on an invalid explicit ECDSA publicKey instead of falling back to the commitment', () => {
       expect(
-        () => new MidenWalletSigner(mockWallet, '0xcommitment', 'ecdsa', undefined, '0xwalletpubkey'),
+        () => new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa', undefined, '0xwalletpubkey'),
       ).toThrow(/invalid ECDSA public key/);
     });
 
     it('does not fall back to the commitment for an ECDSA signer with no key (throws until a signature exists)', () => {
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'ecdsa');
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa');
       expect(() => signer.publicKey).toThrow(/not available yet/);
     });
 
     // ECDSA publicKey resolution against a real commitment (explicit key and
     // localAuthSigner, match and mismatch) needs real Poseidon2 and is covered in
-    // miden-wallet.ecdsa-recovery.test.ts, which runs the WASM SDK.
+    // leviathan-wallet.ecdsa-recovery.test.ts, which runs the WASM SDK.
   });
 
   describe('requestAuthFormat', () => {
@@ -85,12 +85,12 @@ describe('MidenWalletSigner', () => {
         signCommitment: vi.fn(),
       });
 
-      expect(new MidenWalletSigner(mockWallet, '0xc', 'falcon').requestAuthFormat).toBeUndefined();
+      expect(new LeviathanWalletSigner(mockWallet, '0xc', 'falcon').requestAuthFormat).toBeUndefined();
       expect(
-        new MidenWalletSigner(mockWallet, '0xc', 'falcon', delegate()).requestAuthFormat,
+        new LeviathanWalletSigner(mockWallet, '0xc', 'falcon', delegate()).requestAuthFormat,
       ).toBeUndefined();
       expect(
-        new MidenWalletSigner(mockWallet, '0xc', 'falcon', delegate('eip712')).requestAuthFormat,
+        new LeviathanWalletSigner(mockWallet, '0xc', 'falcon', delegate('eip712')).requestAuthFormat,
       ).toBe('eip712');
     });
   });
@@ -104,7 +104,7 @@ describe('MidenWalletSigner', () => {
         signAccountIdWithTimestamp: vi.fn().mockResolvedValue('0xlocalsig'),
         signCommitment: vi.fn(),
       };
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
       const result = await signer.signAccountIdWithTimestamp('0x' + 'aa'.repeat(15), 1700000000);
       expect(result).toBe('0xlocalsig');
       expect(localSigner.signAccountIdWithTimestamp).toHaveBeenCalledWith('0x' + 'aa'.repeat(15), 1700000000);
@@ -112,7 +112,7 @@ describe('MidenWalletSigner', () => {
     });
 
     it('should use wallet signing when no localAuthSigner', async () => {
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'falcon');
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'falcon');
       const result = await signer.signAccountIdWithTimestamp('0x' + 'aa'.repeat(15), 1700000000);
       expect(mockWallet.signBytes).toHaveBeenCalled();
       expect(result).toMatch(/^0x/);
@@ -128,7 +128,7 @@ describe('MidenWalletSigner', () => {
         signAccountIdWithTimestamp: vi.fn(),
         signCommitment: vi.fn(),
       };
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
       await signer.signCommitment('0x' + 'cc'.repeat(32));
       expect(mockWallet.signBytes).toHaveBeenCalled();
     });
@@ -144,7 +144,7 @@ describe('MidenWalletSigner', () => {
         signRequest: vi.fn().mockResolvedValue('0xlocalsig'),
         signCommitment: vi.fn(),
       };
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
 
       const result = await signer.signRequest(
         '0x' + 'aa'.repeat(15),
@@ -158,7 +158,7 @@ describe('MidenWalletSigner', () => {
     });
 
     it('uses request-bound auth digest for wallet-backed ECDSA signing', async () => {
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'ecdsa');
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa');
 
       await signer.signRequest(
         '0x' + 'aa'.repeat(15),
@@ -180,7 +180,7 @@ describe('MidenWalletSigner', () => {
         signCommitment: vi.fn(),
         signLookupMessage: vi.fn().mockResolvedValue('0xlocallookupsig'),
       };
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
 
       const result = await signer.signLookupMessage('0x' + 'cc'.repeat(32), 1700000000);
 
@@ -193,7 +193,7 @@ describe('MidenWalletSigner', () => {
     });
 
     it('uses wallet signing over the LookupAuthMessage digest when no localAuthSigner', async () => {
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'falcon');
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'falcon');
 
       const result = await signer.signLookupMessage('0x' + 'cc'.repeat(32), 1700000000);
 
@@ -210,7 +210,7 @@ describe('MidenWalletSigner', () => {
         signAccountIdWithTimestamp: vi.fn(),
         signCommitment: vi.fn(),
       };
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
 
       await signer.signLookupMessage('0x' + 'cc'.repeat(32), 1700000000);
 
@@ -223,7 +223,7 @@ describe('MidenWalletSigner', () => {
       (mockWallet.signBytes as ReturnType<typeof vi.fn>).mockResolvedValue(
         new Uint8Array([0x00, 0xaa, 0xbb, 0xcc]),
       );
-      const signer = new MidenWalletSigner(mockWallet, '0xcommitment', 'falcon');
+      const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'falcon');
       const result = await signer.signCommitment('0x' + 'cc'.repeat(32));
       expect(result).toBe('0xaabbcc');
     });
@@ -234,7 +234,7 @@ describe('MidenWalletSigner', () => {
       (mockWallet.signBytes as ReturnType<typeof vi.fn>).mockResolvedValue(
         new Uint8Array([tag, 0xaa, 0xbb]),
       );
-      return new MidenWalletSigner(mockWallet, '0xcommitment', scheme).signCommitment(
+      return new LeviathanWalletSigner(mockWallet, '0xcommitment', scheme).signCommitment(
         '0x' + 'cc'.repeat(32),
       );
     };

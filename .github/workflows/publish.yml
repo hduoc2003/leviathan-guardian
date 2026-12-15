@@ -31,7 +31,7 @@ on:
         required: false
         default: false
       miden-multisig-client:
-        description: "Publish @openzeppelin/miden-multisig-client"
+        description: "Publish @leviathan/multisig-client"
         type: boolean
         required: false
         default: false
@@ -214,8 +214,8 @@ jobs:
           for index in "${!packages[@]}"; do
             package="${packages[${index}]}"
             package_dir="${package}"
-            workspace_name="@openzeppelin/${package}"
             package_name=$(jq -r '.name' "${package_dir}/package.json")
+            workspace_name="${package_name}"
             package_version=$(jq -r '.version' "${package_dir}/package.json")
             next_index=$((index + 1))
 

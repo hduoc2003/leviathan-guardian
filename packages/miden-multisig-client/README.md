@@ -1,4 +1,4 @@
-# @openzeppelin/miden-multisig-client
+# @leviathan/multisig-client
 
 TypeScript SDK for private multisignature workflows on Miden. This package wraps the on-chain multisig contracts plus Guardian coordination so you can:
 
@@ -8,7 +8,7 @@ TypeScript SDK for private multisignature workflows on Miden. This package wraps
 
 ## How Private Multisigs & GUARDIAN Work
 
-Miden multisig accounts store their authentication logic on-chain, but **their state (signers, metadata, proposals)** is kept private. GUARDIAN acts as a coordination server:
+Leviathan multisig accounts store their authentication logic on-chain, but **their state (signers, metadata, proposals)** is kept private. GUARDIAN acts as a coordination server:
 
 1. A proposer pushes a delta (transaction plan) to Guardian. GUARDIAN tracks who signed and emits an ack signature once the threshold is met.
 2. Cosigners fetch pending deltas, verify details locally, sign the transaction summary, and push signatures back to GUARDIAN.
@@ -17,7 +17,8 @@ Miden multisig accounts store their authentication logic on-chain, but **their s
 ## Installation
 
 ```bash
-npm install @openzeppelin/miden-multisig-client@0.21.0 @miden-sdk/miden-sdk@0.19.0
+echo '@leviathan-sdk:registry=https://git.softly.com/api/packages/leviathan/npm/' >> .npmrc
+npm install /path/to/guardian/packages/miden-multisig-client @leviathan-sdk/leviathan-sdk@0.19.0-node.9e8be8fc
 ```
 
 A browser store written by `@miden-sdk/miden-sdk` 0.17.8 (this package through
@@ -25,19 +26,19 @@ A browser store written by `@miden-sdk/miden-sdk` 0.17.8 (this package through
 notes are kept. The migration is one way: an earlier SDK refuses the store
 afterwards, and a new store does not hold the private notes the account has not
 consumed yet, so consume them before going back. A store created under Miden 0.16 does not open: pass a fresh
-`storeName` when creating the `MidenClient`, or delete the existing IndexedDB
+`storeName` when creating the `LeviathanClient`, or delete the existing IndexedDB
 database first. Accounts and pending proposals from the 0.16 line do not carry
 over. See the compatibility document below.
 
 > **Why the peer version is exact**: the transaction-summary layout and the
 > guarded-multisig procedure roots are only byte-compatible between one
-> `@miden-sdk/miden-sdk` build and the `miden-standards` version its WASM
+> `@leviathan-sdk/leviathan-sdk` build and the `miden-standards` version its WASM
 > embeds, so the SDK pins the exact version the Rust SDK was built against.
 
 ## Miden compatibility
 
 This package's version and Miden's are **not** aligned. Pick the release that
-matches your Miden node:
+matches your Leviathan node:
 
 | This package | Miden protocol |
 |---|---|
@@ -48,7 +49,7 @@ matches your Miden node:
 | 0.16.x | 0.15.x |
 | 0.15.x | 0.15.x |
 
-Releases from 0.19.x on run against a Miden node on 0.18. Adopting a new Miden
+Releases from 0.19.x on run against a Leviathan node on 0.18. Adopting a new Miden
 line has twice required an irreversible reset of Guardian-stored account data,
 so an upgrade is not a drop-in. Full matrix, the
 breaking changes per line, and what each upgrade does to stored data:
@@ -57,21 +58,21 @@ breaking changes per line, and what each upgrade does to stored data:
 ## Setup
 
 ```typescript
-import { MultisigClient, FalconSigner } from '@openzeppelin/miden-multisig-client';
-import { AuthSecretKey, MidenClient } from '@miden-sdk/miden-sdk';
+import { MultisigClient, FalconSigner } from '@leviathan/multisig-client';
+import { AuthSecretKey, LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
 
-const midenClient = await MidenClient.createDevnet({ useWorker: false });
+const midenClient = await LeviathanClient.createDevnet({ useWorker: false });
 
 // Create a signer from your secret key
 const secretKey = AuthSecretKey.rpoFalconWithRNG(undefined);
 const signer = new FalconSigner(secretKey);
 
 // Create MultisigClient. Both endpoints are required; construction throws
-// when either is omitted. midenRpcEndpoint must point at the same network as
-// the injected MidenClient.
+// when either is omitted. leviathanRpcEndpoint must point at the same network as
+// the injected LeviathanClient.
 const client = new MultisigClient(midenClient, {
   guardianEndpoint: 'http://localhost:3000',
-  midenRpcEndpoint: 'https://rpc.devnet.miden.io',
+  leviathanRpcEndpoint: 'https://rpc.devnet.miden.io',
   prover: {
     url: 'https://prover.example',
     retry: { maxAttempts: 4 },
@@ -83,12 +84,12 @@ const client = new MultisigClient(midenClient, {
 ```
 
 The SDK does all of its local work (account reads and writes, note imports and
-exports, chain syncs, proposal previews) through the `MidenClient` you pass in,
+exports, chain syncs, proposal previews) through the `LeviathanClient` you pass in,
 and never opens a second client on that client's store. Pass the client your
 application executes transactions with: miden-client keeps account state in
 memory per client, so two live clients writing one store can leave either of
 them persisting a storage root computed from state it never saw.
-`midenRpcEndpoint` serves only the SDK's direct node reads (on-chain
+`leviathanRpcEndpoint` serves only the SDK's direct node reads (on-chain
 commitments and note inclusion proofs).
 
 In a browser, create that client with `useWorker: false`, which runs its WASM
@@ -103,11 +104,11 @@ Node.js has no worker and is unaffected.
 
 ### Cedar
 
-`@miden-sdk/miden-sdk` 0.19.0 has no Cedar preset and no `'cedar'` shorthand,
+`@leviathan-sdk/leviathan-sdk` 0.19.0 has no Cedar preset and no `'cedar'` shorthand,
 so a Cedar client names its endpoints explicitly:
 
 ```typescript
-const midenClient = await MidenClient.create({
+const midenClient = await LeviathanClient.create({
   rpcUrl: 'https://rpc.cedar.miden.io',
   proverUrl: 'https://tx-prover.cedar.miden.io',
   noteTransportUrl: 'https://transport.cedar.miden.io',
@@ -117,21 +118,21 @@ const midenClient = await MidenClient.create({
 
 const client = new MultisigClient(midenClient, {
   guardianEndpoint: 'https://your-guardian-host',
-  midenRpcEndpoint: 'https://rpc.cedar.miden.io',
+  leviathanRpcEndpoint: 'https://rpc.cedar.miden.io',
 });
 ```
 
 Cedar addresses use the `mm` prefix, today the same as mainnet's. In Rust,
-`MidenCedar::endpoint()` selects the Cedar prover and note transport automatically.
+`LeviathanCedar::endpoint()` selects the Cedar prover and note transport automatically.
 
 ### Mainnet
 
-`@miden-sdk/miden-sdk` 0.19.0 has a `createMainnet()` preset and a `'mainnet'`
+`@leviathan-sdk/leviathan-sdk` 0.19.0 has a `createMainnet()` preset and a `'mainnet'`
 shorthand for `rpcUrl`, `proverUrl`, and `noteTransportUrl`. A client that names
 its endpoints, as for Cedar, works the same way:
 
 ```typescript
-const midenClient = await MidenClient.create({
+const midenClient = await LeviathanClient.create({
   rpcUrl: 'https://rpc.mainnet.miden.io',
   proverUrl: 'https://tx-prover.mainnet.miden.io',
   noteTransportUrl: 'https://transport.mainnet.miden.io',
@@ -141,7 +142,7 @@ const midenClient = await MidenClient.create({
 
 const client = new MultisigClient(midenClient, {
   guardianEndpoint: 'https://your-guardian-host',
-  midenRpcEndpoint: 'https://rpc.mainnet.miden.io',
+  leviathanRpcEndpoint: 'https://rpc.mainnet.miden.io',
   prover: {
     retry: { maxAttempts: 4 },
   },
@@ -152,7 +153,7 @@ const client = new MultisigClient(midenClient, {
 `autoSync`, so the explicit Cedar and mainnet forms are equivalent. Without
 `noteTransportUrl`, private notes cannot be relayed between cosigners. Leave
 `prover.url` unset so the SDK keeps the Cedar or mainnet prover injected into
-the `MidenClient`; a `url` there overrides it.
+the `LeviathanClient`; a `url` there overrides it.
 
 For an ECDSA cosigner using an EIP-1193 wallet (including Ledger), call
 `Eip712Signer.connect(provider)` once to select the Ethereum address and
@@ -176,7 +177,7 @@ For example, a Ledger-backed proposer follows the same proposal lifecycle as a
 raw signer:
 
 ```typescript
-import { Eip712Signer } from '@openzeppelin/miden-multisig-client';
+import { Eip712Signer } from '@leviathan/multisig-client';
 
 const signer = await Eip712Signer.connect(provider); // key-discovery prompt
 const multisig = await client.load(accountId, signer); // authenticated reads may prompt
@@ -190,7 +191,7 @@ EIP-712 digest derived from that commitment, so the digest displayed by the
 wallet need not equal the proposal ID. The approval signature and the
 Guardian request-authentication signature are separate.
 
-For a Miden Wallet, use `MidenWalletSigner`. Some Miden wallets expose only a
+For a Leviathan Wallet, use `LeviathanWalletSigner`. Some wallets expose only a
 32-byte key commitment, which does not reveal the signature scheme: the older
 Miden Wallet extension signs with Falcon and the Bread wallet with ECDSA.
 `PublicKeyFormat.parse` returns `scheme: null` for such an input, so the
@@ -198,12 +199,12 @@ application must choose the scheme, for example by letting the user select
 it. Pass that scheme to the signer and omit `publicKey`:
 
 ```typescript
-import { MidenWalletSigner, PublicKeyFormat } from '@openzeppelin/miden-multisig-client';
+import { LeviathanWalletSigner, PublicKeyFormat } from '@leviathan/multisig-client';
 
 const { scheme, publicKeyHex, commitment } = PublicKeyFormat.parse(walletPublicKey);
 const signer = scheme
-  ? new MidenWalletSigner(wallet, commitment!, scheme, undefined, publicKeyHex)
-  : new MidenWalletSigner(wallet, commitment!, selectedScheme);
+  ? new LeviathanWalletSigner(wallet, commitment!, scheme, undefined, publicKeyHex)
+  : new LeviathanWalletSigner(wallet, commitment!, selectedScheme);
 ```
 
 Do not pass the commitment as `publicKey`: it is not a public key, and an
@@ -214,7 +215,7 @@ select (for example `select falcon`). Through 0.18.3, `PublicKeyFormat.parse`
 labelled every 32-byte input `falcon`; callers that read its `scheme` must now
 handle `null`.
 
-The nested `prover` configuration is optional. Without it, the injected Miden
+The nested `prover` configuration is optional. Without it, the injected Leviathan
 client's prover is preserved. By default, cloneable remote provers get two total
 attempts; endpoint-less injected provers, including local and callback provers,
 run once. A custom URL must be absolute HTTP(S), overrides the injected prover,
@@ -223,11 +224,11 @@ proof failures; transaction execution, submission, local state application, and
 GUARDIAN calls are not retried.
 
 An optional `rpc` configuration (`rpc: { retry: { maxAttempts: 3 } }`) tunes
-retries for the idempotent Miden node reads this SDK issues — on-chain
+retries for the idempotent Leviathan node reads this SDK issues - on-chain
 account lookups, state-commitment verification, and the guardian-switch node
 sync — against transient failures such as rate limiting. The default is two
 total attempts (one retry); an explicit `maxAttempts` of 1 opts out. Syncs
-performed directly on the injected Miden client are owned by the
+performed directly on the injected Leviathan client are owned by the
 application. Transaction submission is never retried under any
 configuration: a submission whose outcome is unknown could execute twice if
 re-sent. There is no timeout setting: the browser WASM RPC client cannot
@@ -237,7 +238,7 @@ call whose side effects may still land.
 ### Note transport endpoint
 
 Private notes are relayed through a note transport service that is separate
-from the node RPC. The injected Miden client owns note relay, so the endpoint
+from the node RPC. The injected Leviathan client owns note relay, so the endpoint
 is set when constructing it rather than on `MultisigClientConfig`. The
 `createDevnet` / `createTestnet` helpers wire the matching public transport
 service automatically; a custom node endpoint has no derivable transport
@@ -245,7 +246,7 @@ service, so private-note relay stays disabled until `noteTransportUrl` is set
 explicitly.
 
 ```typescript
-const midenClient = await MidenClient.create({
+const midenClient = await LeviathanClient.create({
   rpcUrl: 'https://my-node.internal:57291',
   noteTransportUrl: 'https://my-transport.internal',
   useWorker: false,
@@ -253,7 +254,7 @@ const midenClient = await MidenClient.create({
 
 const client = new MultisigClient(midenClient, {
   guardianEndpoint: 'http://localhost:3000',
-  midenRpcEndpoint: 'https://my-node.internal:57291',
+  leviathanRpcEndpoint: 'https://my-node.internal:57291',
 });
 ```
 
@@ -308,7 +309,7 @@ approver its scheme with a `SignerSpec`; a bare commitment keeps using
 scheme:
 
 ```typescript
-import { createMultisigAccount, type MultisigConfig } from '@openzeppelin/miden-multisig-client';
+import { createMultisigAccount, type MultisigConfig } from '@leviathan/multisig-client';
 
 const config: MultisigConfig = {
   threshold: 2,
@@ -386,7 +387,7 @@ signer, signs reads and proposal requests until the session ends:
 import {
   IndexedDbSessionKeyStore,
   describeSessionGrant,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 
 const store = new IndexedDbSessionKeyStore(); // optional: survive reloads
 // 'expired', 'revoked' or 'rejected': requests are wallet-signed again, so
@@ -469,7 +470,7 @@ const multisig = await client.loadFromAccount(account, signer);
 
 ### Read Signer Public-Key Commitments
 
-Since accounts use the upstream `AuthGuardedMultisig` component, the Miden
+Since accounts use the upstream `AuthGuardedMultisig` component, the Leviathan
 SDK's `Account.getPublicKeyCommitments()` returns the approver commitments
 natively. The `AccountInspector` accessors are the strict, layout-insulated
 alternative (issue #306): they validate the complete set against the
@@ -477,10 +478,10 @@ configured signer count and throw instead of silently omitting unreadable
 entries, and they shield consumers from storage-layout changes across
 contract versions.
 
-Holding only a fetched Miden SDK `Account` (e.g. a wallet or dApp):
+Holding only a fetched Leviathan SDK `Account` (e.g. a wallet or dApp):
 
 ```typescript
-import { AccountInspector } from '@openzeppelin/miden-multisig-client';
+import { AccountInspector } from '@leviathan/multisig-client';
 
 const commitments = AccountInspector.getSignerPublicKeyCommitments(account);
 const guardianKey = AccountInspector.getGuardianPublicKeyCommitment(account);
@@ -503,7 +504,7 @@ includes a guardian). Both are gated on this SDK's pinned contract version
 and reject accounts built from a different miden-standards release.
 
 The `Account` passed to `AccountInspector` must come from the same copy of
-`@miden-sdk/miden-sdk` that this package links. An application bundling its
+`@leviathan-sdk/leviathan-sdk` that this package links. An application bundling its
 own SDK copy (common in wallets) will get a descriptive error from the SDK's
 instance checks; construct the account with this package's SDK instance
 instead.
@@ -637,7 +638,7 @@ A refusal, from a check, at creation or at approval, is a `GuardianHttpError`
 with a typed refusal:
 
 ```typescript
-import { GuardianHttpError } from '@openzeppelin/miden-multisig-client';
+import { GuardianHttpError } from '@leviathan/multisig-client';
 
 try {
   await multisig.createP2idProposal(recipientId, faucetId, 1_000n);
@@ -773,7 +774,7 @@ on and throw the real error. A payload that does not parse at all still
 rejects, so malformed GUARDIAN data is never silently dropped.
 
 ```typescript
-import { isProposalActionable } from '@openzeppelin/miden-multisig-client';
+import { isProposalActionable } from '@leviathan/multisig-client';
 
 for (const p of await multisig.syncProposals()) {
   if (p.verification.status === 'failed') {
@@ -788,7 +789,7 @@ for (const p of await multisig.syncProposals()) {
 Verification and execution run at the chain tip. Since Miden 0.17 a
 multisig summary binds the block its auth args name (the bound block), and
 every request the SDK builds declares that block (`withBlockNumbers`), so the
-summary reproduces at any later tip. An execution runs at the Miden client's
+summary reproduces at any later tip. An execution runs at the Leviathan client's
 sync height, so `syncProposals`, `signProposal`, `executeProposal`,
 `createTransactionProposalRequest` and the custom and offline paths sync the
 client first. Foreign accounts, the fee faucet among them, load at the tip, so
@@ -955,11 +956,11 @@ exported/imported through the normal flow, but the SDK cannot build its on-chain
 transaction — the integration owns that recipe and submits it itself.
 
 ```typescript
-import { buildP2idTransactionRequest } from '@openzeppelin/miden-multisig-client';
+import { buildP2idTransactionRequest } from '@leviathan/multisig-client';
 
 // Producer: build a transaction and propose it under a custom label.
 // The options object accepts `noteType` (`NoteType.Public` (default) or
-// `NoteType.Private`, from `@miden-sdk/miden-sdk`); a private note publishes
+// `NoteType.Private`, from `@leviathan-sdk/leviathan-sdk`); a private note publishes
 // only its hash on chain, so the recipient needs the note shared out-of-band.
 // It also accepts `reclaimHeight`/`timelockHeight` (absolute block heights,
 // issue #366); presence of either builds a P2IDE note instead of plain P2ID.
@@ -967,7 +968,7 @@ import { buildP2idTransactionRequest } from '@openzeppelin/miden-multisig-client
 // { nonce, noteType, reclaimHeight, timelockHeight })`, which persists the
 // choices in signed metadata.
 //
-// The builder takes the Miden client because the executing account decides
+// The builder takes the Leviathan client because the executing account decides
 // the auth args the request has to carry (see below).
 const { request, salt } = await buildP2idTransactionRequest(
   midenClient, senderId, recipientId, faucetId, amount,
@@ -1030,8 +1031,8 @@ import {
   summaryApprovalExpirationBlockNum,
   summaryBoundBlockNum,
   summarySalt,
-} from '@openzeppelin/miden-multisig-client';
-import { TransactionSummary } from '@miden-sdk/miden-sdk';
+} from '@leviathan/multisig-client';
+import { TransactionSummary } from '@leviathan-sdk/leviathan-sdk';
 
 const summary = TransactionSummary.deserialize(bytes);
 const salt = summarySalt(summary);
@@ -1174,7 +1175,7 @@ import {
   hexToUint8Array,
   signatureHexToBytes,
   buildSignatureAdviceEntry,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 
 // Normalize hex for Word.fromHex (pads to 64 chars)
 const normalized = normalizeHexWord('abc123');
@@ -1219,7 +1220,7 @@ discriminator.
   is the canonical mode, so before every rebuild (`syncProposals`,
   `signProposal`, `executeProposal`) the verifier authenticates the
   embedded notes: notes already authenticated locally are left alone,
-  the rest get their inclusion proofs from the Miden node in one round
+  the rest get their inclusion proofs from the Leviathan node in one round
   trip and are imported into the local store as committed (with one
   `syncState` if the store is behind the note's block). Verification
   therefore reads and writes the local store and contacts the node.
@@ -1243,7 +1244,7 @@ import {
   NoteBindingMismatchError,
   UnsupportedMetadataVersionError,
   isConsumeNotesV2,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 ```
 
 ### Error taxonomy

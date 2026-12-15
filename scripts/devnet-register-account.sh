@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Registers an undeployed account with a Miden node so the node's funding
+# Registers an undeployed account with a Leviathan node so the node's funding
 # service pays it a public P2ID note in the fee asset (0.01 USDCx on devnet).
 #
 # The miden-client wrapper (Client::register_account) skips the RPC when the
@@ -8,7 +8,7 @@
 # directly instead.
 #
 # Usage: scripts/devnet-register-account.sh <account-id-hex | bech32-address> [invitation-code]
-# Env:   MIDEN_RPC (default rpc.devnet.miden.io:443)
+# Env:   LEVIATHAN_RPC (default leviathandev.neptune.io:443)
 #
 # Write RPCs require an accept header naming the node's genesis commitment;
 # the script reads it (and the node version) from the node's Status RPC.
@@ -25,7 +25,7 @@ fi
 
 command -v grpcurl >/dev/null || { echo "grpcurl is required (brew install grpcurl)" >&2; exit 69; }
 
-rpc="${MIDEN_RPC:-rpc.devnet.miden.io:443}"
+rpc="${LEVIATHAN_RPC:-leviathandev.neptune.io:443}"
 code="${2:-guardian}"
 
 read -r id_hex prefix suffix <<<"$(python3 - "$1" <<'PY'
@@ -61,19 +61,19 @@ PY
 
 account="{\"v1\":{\"prefix\":{\"value\":\"${prefix}\"},\"suffix\":{\"value\":\"${suffix}\"}}}"
 
-read -r version genesis <<<"$(grpcurl -max-time 30 -d '{}' "${rpc}" miden.node.v1.NodeService/Status | python3 -c '
+read -r version genesis <<<"$(grpcurl -max-time 30 -d '{}' "${rpc}" leviathan.node.v1.NodeService/Status | python3 -c '
 import base64, json, sys
 status = json.load(sys.stdin)
 print(status["version"], "0x" + base64.b64decode(status["genesisCommitment"]["encoded"]).hex())
 ')"
 [[ -n "${genesis:-}" ]] || { echo "could not read the node status" >&2; exit 69; }
-accept="accept: application/vnd.miden; version=${version}; genesis=${genesis}"
+accept="accept: application/vnd.leviathan; version=${version}; genesis=${genesis}"
 
 echo "node:    ${rpc} (${version}, genesis ${genesis})"
 echo "account: 0x${id_hex}"
 
 echo "allowed before:"
-grpcurl -max-time 30 -d "{\"account_id\":${account}}" "${rpc}" miden.node.v1.NodeService/IsAccountAllowed
+grpcurl -max-time 30 -d "{\"account_id\":${account}}" "${rpc}" leviathan.node.v1.NodeService/IsAccountAllowed
 
 echo "register:"
-grpcurl -max-time 60 -H "${accept}" -d "{\"invitation_code\":\"${code}\",\"account_id\":${account}}" "${rpc}" miden.node.v1.NodeService/RegisterAccount
+grpcurl -max-time 60 -H "${accept}" -d "{\"invitation_code\":\"${code}\",\"account_id\":${account}}" "${rpc}" leviathan.node.v1.NodeService/RegisterAccount

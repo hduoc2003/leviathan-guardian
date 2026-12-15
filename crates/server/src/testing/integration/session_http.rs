@@ -46,7 +46,7 @@ async fn configured_account_with(
     mut state: AppState,
 ) -> (axum::Router, AppState, TestSigner, String) {
     state.network_client = Arc::new(IntegrationMockNetworkClient::new(
-        MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal),
+        MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal),
     ));
     let app = create_router(state.clone());
 

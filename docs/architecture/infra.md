@@ -252,7 +252,7 @@ server SG ─┬─→ postgres SG (5432)            (dev path)
 ```
 
 Egress is wide-open from the server SG so the task can pull images, talk to
-Secrets Manager, talk to Miden RPC, and emit CloudWatch logs.
+Secrets Manager, talk to Leviathan RPC, and emit CloudWatch logs.
 
 ## Deploy lifecycle
 

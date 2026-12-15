@@ -1,17 +1,17 @@
 ---
 name: smoke-test-ts-multisig-sdk
-description: Drive manual smoke testing of the TypeScript `@openzeppelin/miden-multisig-client` SDK in this repository through the browser-only `examples/smoke-web` harness and targeted TypeScript checks. Use when Codex needs to verify browser multisig account creation, cosigner sync, proposal creation/sign/execute, offline export/import, state verification, or local/Miden Wallet behavior after changes in `packages/miden-multisig-client`, `packages/guardian-client`, `examples/_shared/multisig-browser`, `examples/smoke-web`, or `examples/web`.
+description: Drive manual smoke testing of the TypeScript `@leviathan/multisig-client` SDK in this repository through the browser-only `examples/smoke-web` harness and targeted TypeScript checks. Use when Codex needs to verify browser multisig account creation, cosigner sync, proposal creation/sign/execute, offline export/import, state verification, or local/Miden Wallet behavior after changes in `packages/miden-multisig-client`, `packages/guardian-client`, `examples/_shared/multisig-browser`, `examples/smoke-web`, or `examples/web`.
 ---
 
 # Smoke Test TS Multisig SDK
 
-Use `examples/smoke-web` as the primary smoke surface for `@openzeppelin/miden-multisig-client`. Treat `examples/web` as the parity target for the shared browser orchestration layer, not as the main canary surface.
+Use `examples/smoke-web` as the primary smoke surface for `@leviathan/multisig-client`. Treat `examples/web` as the parity target for the shared browser orchestration layer, not as the main canary surface.
 
 ## Deployment Targets
 
 Pick the target before picking a workflow. All three are valid smoke targets — the choice depends on what's being verified.
 
-| Target | GUARDIAN endpoint | Miden RPC | When to use |
+| Target | GUARDIAN endpoint | Leviathan RPC | When to use |
 | --- | --- | --- | --- |
 | **Local dev** | `http://localhost:3000` | `https://rpc.devnet.miden.io` or local `http://localhost:57291` | default for in-repo changes not yet released |
 | **Staging (devnet)** | `https://guardian-devnet.openzeppelin.com` | `https://rpc.devnet.miden.io` | verify a candidate before release; mirrors prod topology on devnet |
@@ -29,7 +29,7 @@ If the commitment does not round-trip into `status().multisig.guardianPubkey` af
 
 ## Testing Deployed SDKs
 
-`examples/smoke-web/package.json` pins `@openzeppelin/miden-multisig-client` and `@openzeppelin/guardian-client` to `file:../../packages/...`, so `npm run dev` smokes the **workspace source**, not the npm release. When the user asks to smoke "the deployed SDK" or "the released version":
+`examples/smoke-web/package.json` pins `@leviathan/multisig-client` and `@openzeppelin/guardian-client` to `file:../../packages/...`, so `npm run dev` smokes the **workspace source**, not the npm release. When the user asks to smoke "the deployed SDK" or "the released version":
 
 1. Create a scratch Vite (or equivalent) project outside the workspace (e.g. `/tmp/guardian-ts-smoke-<version>`).
 2. Declare the published packages pinned to the release under test:
@@ -77,7 +77,7 @@ When reporting, capture the concrete tool invocation path used (Chrome MCP vs Cl
      cd packages
      npm ci
      npm run build -w @openzeppelin/guardian-client
-     npm test -w @openzeppelin/miden-multisig-client
+     npm test -w @leviathan/multisig-client
    )
    (cd examples/smoke-web && npm run typecheck && npm run build)
    (cd examples/web && npm run build)
@@ -108,7 +108,7 @@ Use this as the default setup unless the prompt explicitly asks for something el
 - one `examples/smoke-web` dev server (or the scratch deployed-SDK project when smoking the published npm package)
 - one browser or browser profile per cosigner session
 - GUARDIAN endpoint matching the chosen target from the Deployment Targets table
-- Miden RPC endpoint matching the chosen target
+- Leviathan RPC endpoint matching the chosen target
 - signer source: `local`
 - signature scheme: `falcon`
 
@@ -189,7 +189,7 @@ Treat each browser or browser profile as one cosigner. Prefer distinct browser b
 - Verify Miden Wallet sessions expose commitment, public key, and connected state after connect.
 - Verify `Switch GUARDIAN` proves real post-switch behavior, not just local proposal mutation.
 - For a 2-of-2 offline `Switch GUARDIAN` run, verify both cosigners have offline-signed before execute. The proven sequence is: A exports, B imports and offline-signs, A imports B's signed JSON, A offline-signs, A imports the fully-signed JSON, then A executes.
-- Verify `recoverByKey` returns the just-created `accountId` when called from the same browser session that created the account, **after `registerOnGuardian` succeeded** — `createAccount` in the browser harness only builds the account and submits to Miden RPC; GUARDIAN registration is a separate explicit step (see the canary in `references/workflow-matrix.md`). The harness regenerates local signers per page load, so the canary asserts the SDK round-trip, not seed-derivation. Verify the recovered account loads + syncs to the same `state_commitment`.
+- Verify `recoverByKey` returns the just-created `accountId` when called from the same browser session that created the account, **after `registerOnGuardian` succeeded** - `createAccount` in the browser harness only builds the account and submits to Leviathan RPC; GUARDIAN registration is a separate explicit step (see the canary in `references/workflow-matrix.md`). The harness regenerates local signers per page load, so the canary asserts the SDK round-trip, not seed-derivation. Verify the recovered account loads + syncs to the same `state_commitment`.
 
 ## Canary Failure Policy
 

@@ -141,7 +141,9 @@ async fn get_state_as_ecdsa(
 /// GUARDIAN binding (key and scheme) and the signer set are really checked.
 async fn configured_mixed_account() -> MixedAccount {
     let mut state = with_max_ttl(create_test_app_state().await);
-    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal));
+    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(
+        NetworkType::LeviathanLocal,
+    ));
     let app = create_router(state.clone());
 
     let falcon = TestSigner::new();
@@ -250,7 +252,9 @@ async fn each_cosigner_authenticates_under_its_own_scheme() {
 async fn single_scheme_declaration_of_a_mixed_state_is_refused() {
     let state = create_test_app_state().await;
     let mut state = state;
-    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal));
+    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(
+        NetworkType::LeviathanLocal,
+    ));
     let app = create_router(state.clone());
     let falcon = TestSigner::new();
     let ecdsa = TestEcdsaSigner::new();

@@ -11,7 +11,7 @@ const { mockGetNotesById, mockEndpoint } = vi.hoisted(() => ({
   }),
 }));
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   Note: { deserialize: vi.fn() },
   InputNoteState: { Expected: 0, Unverified: 1, Committed: 2, Invalid: 3, ConsumedExternal: 8 },
   NoteFile: {
@@ -33,7 +33,7 @@ vi.mock('@miden-sdk/miden-sdk', () => ({
 
 const NOTE_A = `0x${'aa'.repeat(32)}`;
 const NOTE_B = `0x${'bb'.repeat(32)}`;
-const MIDEN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
+const LEVIATHAN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
 
 function makeNote(idHex: string) {
   return { id: () => ({ toString: () => idHex }) };
@@ -72,7 +72,7 @@ describe('ensureNotesAuthenticated (issue #409)', () => {
 
   function run(notes: ReturnType<typeof makeNote>[]) {
     return ensureNotesAuthenticated(midenClient as never, notes as never, {
-      midenRpcEndpoint: MIDEN_RPC_ENDPOINT,
+      leviathanRpcEndpoint: LEVIATHAN_RPC_ENDPOINT,
     });
   }
 
@@ -86,17 +86,17 @@ describe('ensureNotesAuthenticated (issue #409)', () => {
   it('fetches inclusion proofs from the configured RPC endpoint', async () => {
     mockGetNotesById.mockResolvedValue([makeFetched(NOTE_A)]);
     await ensureNotesAuthenticated(midenClient as never, [makeNote(NOTE_A)] as never, {
-      midenRpcEndpoint: `  ${MIDEN_RPC_ENDPOINT}\n`,
+      leviathanRpcEndpoint: `  ${LEVIATHAN_RPC_ENDPOINT}\n`,
     });
-    expect(mockEndpoint).toHaveBeenCalledWith(MIDEN_RPC_ENDPOINT);
+    expect(mockEndpoint).toHaveBeenCalledWith(LEVIATHAN_RPC_ENDPOINT);
   });
 
   it.each(['', '   '])('rejects a missing RPC endpoint %j before reading the store', async (endpoint) => {
     await expect(
       ensureNotesAuthenticated(midenClient as never, [makeNote(NOTE_A)] as never, {
-        midenRpcEndpoint: endpoint,
+        leviathanRpcEndpoint: endpoint,
       }),
-    ).rejects.toThrow('missing required configuration: midenRpcEndpoint');
+    ).rejects.toThrow('missing required configuration: leviathanRpcEndpoint');
     expect(midenClient.notes.get).not.toHaveBeenCalled();
   });
 

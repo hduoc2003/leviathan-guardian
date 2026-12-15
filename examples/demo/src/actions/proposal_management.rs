@@ -219,12 +219,14 @@ fn is_recency_condition_error(error: &str) -> bool {
 }
 
 async fn sync_network_only_for_retry(state: &mut SessionState) -> Result<(), String> {
-    print_info("  Client is behind the chain tip. Syncing with the Miden network and retrying...");
+    print_info(
+        "  Client is behind the chain tip. Syncing with the Leviathan network and retrying...",
+    );
     let client = state.get_client_mut()?;
     client
         .sync_network_only()
         .await
-        .map_err(|e| format!("Failed to sync with Miden network: {}", e))
+        .map_err(|e| format!("Failed to sync with Leviathan network: {}", e))
 }
 
 async fn retry_on_recency_condition<T, F>(

@@ -75,7 +75,7 @@ const {
   };
 });
 
-vi.mock("@miden-sdk/miden-sdk", () => ({
+vi.mock("@leviathan-sdk/leviathan-sdk", () => ({
   AccountBuilder: MockAccountBuilder,
   AuthGuardedMultisigConfig: MockAuthGuardedMultisigConfig,
   AuthScheme: { AuthEcdsaK256Keccak: 1, AuthRpoFalcon512: 2 },
@@ -114,7 +114,7 @@ describe("createMultisigAccount", () => {
     return { webClient };
   }
 
-  it("inserts the new account through the supplied MidenClient without overwriting", async () => {
+  it("inserts the new account through the supplied LeviathanClient without overwriting", async () => {
     const { webClient } = makeClient();
 
     const { account } = await createMultisigAccount(webClient as never, {

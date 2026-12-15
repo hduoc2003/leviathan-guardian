@@ -1,4 +1,4 @@
-//! Miden Multisig Client SDK
+//! Leviathan Multisig Client SDK
 //!
 //! A high-level SDK for interacting with multisig accounts on Miden,
 //! coordinated through Guardian servers.
@@ -13,7 +13,7 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // Create a client with auto-generated keys
 //!     let mut client = MultisigClient::builder()
-//!         .miden_endpoint(Endpoint::new("http://localhost:57291"))
+//!         .leviathan_endpoint(Endpoint::new("http://localhost:57291"))
 //!         .guardian_endpoint("http://localhost:50051")
 //!         .account_dir("/tmp/multisig-client")
 //!         .prover_config(
@@ -102,7 +102,7 @@ pub use keystore::{
 // Proposals
 pub use execution::{SignatureAdvice, build_transfer_asset};
 pub use miden_standards::account::auth::MultisigAuthArgs;
-pub use networks::MidenCedar;
+pub use networks::LeviathanCedar;
 pub use payload::{ProposalMetadataPayload, ProposalPayload};
 pub use proposal::{
     CONSUME_NOTES_METADATA_VERSION_V2, MAX_CONSUME_NOTES_METADATA_BYTES, P2ideHeights, Proposal,

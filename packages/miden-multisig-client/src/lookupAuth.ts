@@ -1,4 +1,4 @@
-import { FeltArray, Rpo256, Word } from '@miden-sdk/miden-sdk';
+import { FeltArray, Rpo256, Word } from '@leviathan-sdk/leviathan-sdk';
 import { domainTagWord, feltFromU64Reduced } from './utils/felt.js';
 
 /**

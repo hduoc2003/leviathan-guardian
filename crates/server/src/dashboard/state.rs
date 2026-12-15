@@ -543,7 +543,7 @@ impl DashboardState {
         self.config.environment()
     }
 
-    /// The Miden network this server is configured against
+    /// The Leviathan network this server is configured against
     /// (`GUARDIAN_NETWORK_TYPE`). Network-dependent rendering such as
     /// bech32 address HRPs must derive from this, not from per-account
     /// metadata.
@@ -757,7 +757,7 @@ mod tests {
             EnvVarGuard::set(ENV_OPERATOR_PUBLIC_KEYS_FILE, path.display().to_string());
         let _operator_public_keys_secret = EnvVarGuard::remove(ENV_OPERATOR_PUBLIC_KEYS_SECRET_ID);
 
-        let state = DashboardState::from_env_for_network(NetworkType::MidenDevnet)
+        let state = DashboardState::from_env_for_network(NetworkType::LeviathanDevnet)
             .await
             .expect("dashboard state should load");
         let now = Utc::now();
@@ -805,7 +805,7 @@ mod tests {
             EnvVarGuard::set(ENV_OPERATOR_PUBLIC_KEYS_FILE, path.display().to_string());
         let _operator_public_keys_secret = EnvVarGuard::remove(ENV_OPERATOR_PUBLIC_KEYS_SECRET_ID);
 
-        let state = DashboardState::from_env_for_network(NetworkType::MidenDevnet)
+        let state = DashboardState::from_env_for_network(NetworkType::LeviathanDevnet)
             .await
             .expect("dashboard state should load");
         let now = Utc::now();
@@ -864,7 +864,7 @@ mod tests {
             EnvVarGuard::set(ENV_OPERATOR_PUBLIC_KEYS_FILE, path.display().to_string());
         let _operator_public_keys_secret = EnvVarGuard::remove(ENV_OPERATOR_PUBLIC_KEYS_SECRET_ID);
 
-        let state = DashboardState::from_env_for_network(NetworkType::MidenDevnet)
+        let state = DashboardState::from_env_for_network(NetworkType::LeviathanDevnet)
             .await
             .expect("dashboard state should load");
 

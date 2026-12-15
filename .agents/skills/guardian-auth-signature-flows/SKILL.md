@@ -70,7 +70,7 @@ npm test -w @openzeppelin/guardian-client
 Expand when the auth or signature change crosses into multisig execution:
 
 - `cargo test -p miden-multisig-client`
-- `cd packages && npm run build -w @openzeppelin/guardian-client && npm test -w @openzeppelin/miden-multisig-client`
+- `cd packages && npm run build -w @openzeppelin/guardian-client && npm test -w @leviathan/multisig-client`
 - `smoke-test-rust-multisig-sdk`
 - `smoke-test-ts-multisig-sdk`
 

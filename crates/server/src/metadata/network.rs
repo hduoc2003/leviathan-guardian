@@ -63,7 +63,7 @@ impl MidenNetworkType {
 impl NetworkConfig {
     pub fn miden_default() -> Self {
         Self::Miden {
-            network_type: MidenNetworkType::from(NetworkType::MidenLocal),
+            network_type: MidenNetworkType::from(NetworkType::LeviathanLocal),
         }
     }
 
@@ -131,11 +131,11 @@ impl NetworkConfig {
 impl From<NetworkType> for MidenNetworkType {
     fn from(value: NetworkType) -> Self {
         match value {
-            NetworkType::MidenLocal => Self::Local,
-            NetworkType::MidenDevnet => Self::Devnet,
-            NetworkType::MidenTestnet => Self::Testnet,
-            NetworkType::MidenCedar => Self::Cedar,
-            NetworkType::MidenMainnet => Self::Mainnet,
+            NetworkType::LeviathanLocal => Self::Local,
+            NetworkType::LeviathanDevnet => Self::Devnet,
+            NetworkType::LeviathanTestnet => Self::Testnet,
+            NetworkType::LeviathanCedar => Self::Cedar,
+            NetworkType::LeviathanMainnet => Self::Mainnet,
         }
     }
 }
@@ -143,11 +143,11 @@ impl From<NetworkType> for MidenNetworkType {
 impl From<MidenNetworkType> for NetworkType {
     fn from(value: MidenNetworkType) -> Self {
         match value {
-            MidenNetworkType::Local => Self::MidenLocal,
-            MidenNetworkType::Devnet => Self::MidenDevnet,
-            MidenNetworkType::Testnet => Self::MidenTestnet,
-            MidenNetworkType::Cedar => Self::MidenCedar,
-            MidenNetworkType::Mainnet => Self::MidenMainnet,
+            MidenNetworkType::Local => Self::LeviathanLocal,
+            MidenNetworkType::Devnet => Self::LeviathanDevnet,
+            MidenNetworkType::Testnet => Self::LeviathanTestnet,
+            MidenNetworkType::Cedar => Self::LeviathanCedar,
+            MidenNetworkType::Mainnet => Self::LeviathanMainnet,
         }
     }
 }
@@ -171,11 +171,11 @@ impl TryFrom<guardian::NetworkConfig> for NetworkConfig {
         match config.network_type {
             Some(network_config::NetworkType::Miden(miden)) => {
                 let network_type = match miden.network_type.to_ascii_lowercase().as_str() {
-                    "local" | "midenlocal" => MidenNetworkType::Local,
-                    "devnet" | "midendevnet" => MidenNetworkType::Devnet,
-                    "testnet" | "midentestnet" => MidenNetworkType::Testnet,
-                    "cedar" | "midencedar" => MidenNetworkType::Cedar,
-                    "mainnet" | "midenmainnet" => MidenNetworkType::Mainnet,
+                    "local" | "leviathanlocal" => MidenNetworkType::Local,
+                    "devnet" | "leviathandevnet" => MidenNetworkType::Devnet,
+                    "testnet" | "leviathantestnet" => MidenNetworkType::Testnet,
+                    "cedar" | "leviathancedar" => MidenNetworkType::Cedar,
+                    "mainnet" | "leviathanmainnet" => MidenNetworkType::Mainnet,
                     other => return Err(format!("unsupported Miden network_type: {other}")),
                 };
                 Ok(Self::Miden { network_type })

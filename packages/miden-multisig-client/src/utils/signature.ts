@@ -1,5 +1,5 @@
-import { AdviceMap, Felt, FeltArray, Poseidon2, Signature, Word } from '@miden-sdk/miden-sdk';
-import * as midenSdk from '@miden-sdk/miden-sdk';
+import { AdviceMap, Felt, FeltArray, Poseidon2, Signature, Word } from '@leviathan-sdk/leviathan-sdk';
+import * as midenSdk from '@leviathan-sdk/leviathan-sdk';
 import { EcdsaFormat } from './ecdsa.js';
 import { midenTransactionTypedData, typedDataDigest } from './eip712.js';
 import { hexToBytes, normalizeHexWord } from './encoding.js';

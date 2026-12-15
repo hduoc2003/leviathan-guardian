@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn captures_postgres_kms_and_canonicalization_config() {
         let info = StartupInfo::new(
-            NetworkType::MidenDevnet,
+            NetworkType::LeviathanDevnet,
             "https://rpc.devnet.miden.io".to_string(),
             StorageType::Postgres,
             "shared",
@@ -259,7 +259,7 @@ mod tests {
             Some("127.0.0.1:9464".parse().unwrap()),
         );
 
-        assert_eq!(info.network, NetworkType::MidenDevnet);
+        assert_eq!(info.network, NetworkType::LeviathanDevnet);
         assert_eq!(info.storage, StorageType::Postgres);
         assert_eq!(info.coordination_mode, "shared");
         assert_eq!(info.ecdsa_backend, "aws-kms");
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn optimistic_mode_and_disabled_listeners_are_none() {
         let info = StartupInfo::new(
-            NetworkType::MidenLocal,
+            NetworkType::LeviathanLocal,
             "https://rpc.example".to_string(),
             StorageType::Filesystem,
             "single-process",
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn coordination_mode_label_is_logged_as_resolved() {
         let info = StartupInfo::new(
-            NetworkType::MidenDevnet,
+            NetworkType::LeviathanDevnet,
             "https://rpc.devnet.miden.io".to_string(),
             StorageType::Postgres,
             "single-process",

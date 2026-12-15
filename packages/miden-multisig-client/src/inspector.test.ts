@@ -2,8 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AccountInspector, assertCompleteDetectedConfig } from './inspector.js';
 import type { DetectedMultisigConfig } from './inspector.js';
 
-// Mock the Miden SDK
-vi.mock('@miden-sdk/miden-sdk', () => {
+// Mock the Leviathan SDK
+vi.mock('@leviathan-sdk/leviathan-sdk', () => {
   const createMockWord = (values: bigint[]) => ({
     toU64s: () => values,
     toHex: () => '0x' + values.map(v => v.toString(16).padStart(16, '0')).join(''),
@@ -124,7 +124,7 @@ describe('AccountInspector', () => {
 
   describe('fromAccount', () => {
     it('extracts threshold from slot 0', async () => {
-      const { Account } = await import('@miden-sdk/miden-sdk');
+      const { Account } = await import('@leviathan-sdk/leviathan-sdk');
       const account = Account.deserialize(new Uint8Array([1, 2, 3]));
       const config = AccountInspector.fromAccount(account);
 
@@ -132,7 +132,7 @@ describe('AccountInspector', () => {
     });
 
     it('extracts numSigners from slot 0', async () => {
-      const { Account } = await import('@miden-sdk/miden-sdk');
+      const { Account } = await import('@leviathan-sdk/leviathan-sdk');
       const account = Account.deserialize(new Uint8Array([1, 2, 3]));
       const config = AccountInspector.fromAccount(account);
 
@@ -140,7 +140,7 @@ describe('AccountInspector', () => {
     });
 
     it('rejects accounts built from a different contract version', async () => {
-      const { Account } = await import('@miden-sdk/miden-sdk');
+      const { Account } = await import('@leviathan-sdk/leviathan-sdk');
       const account = Account.deserialize(new Uint8Array([1, 2, 3]));
       // Same account shape, but its code lacks the pinned auth procedure —
       // root-keyed reads against it would silently miss its stored overrides.
@@ -162,7 +162,7 @@ describe('AccountInspector edge cases', () => {
   });
 
   it('returns a null GUARDIAN commitment when the guardian pub_key slot is absent', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     // Override mock for this test: no guardian pub_key entry present.
     vi.mocked(Account.deserialize).mockReturnValueOnce({
@@ -194,7 +194,7 @@ describe('AccountInspector edge cases', () => {
   });
 
   it('handles account with empty vault', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     vi.mocked(Account.deserialize).mockReturnValueOnce({
       code: () => ({ hasProcedure: () => true }),
@@ -216,7 +216,7 @@ describe('AccountInspector edge cases', () => {
   });
 
   it('handles missing signer map entries gracefully', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     vi.mocked(Account.deserialize).mockReturnValueOnce({
       code: () => ({ hasProcedure: () => true }),
@@ -243,7 +243,7 @@ describe('AccountInspector edge cases', () => {
   });
 
   it('handles vault access error gracefully', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     vi.mocked(Account.deserialize).mockReturnValueOnce({
       code: () => ({ hasProcedure: () => true }),
@@ -271,7 +271,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
   });
 
   it('returns all signer commitments ordered by signer index', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
     const account = Account.deserialize(new Uint8Array([1, 2, 3]));
 
     const commitments = AccountInspector.getSignerPublicKeyCommitments(account);
@@ -284,7 +284,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
   });
 
   it('rejects accounts built from a different contract version', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
     const account = Account.deserialize(new Uint8Array([1, 2, 3]));
     const foreign = {
       ...account,
@@ -297,7 +297,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
   });
 
   it('throws when a signer map entry is the empty word instead of truncating', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     // Real SDK semantics: entries 0 and 1 exist, entries 2..4 come back as
     // the empty word (StorageMap::get is unwrap_or_default) — NOT undefined
@@ -329,7 +329,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
   });
 
   it('throws when the signer map slot itself is absent', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     vi.mocked(Account.deserialize).mockReturnValueOnce({
       code: () => ({ hasProcedure: () => true }),
@@ -350,7 +350,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
   });
 
   it('throws when the threshold config slot is absent', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     vi.mocked(Account.deserialize).mockReturnValueOnce({
       code: () => ({ hasProcedure: () => true }),
@@ -368,7 +368,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
   });
 
   it('throws when the threshold config reports zero signers', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     vi.mocked(Account.deserialize).mockReturnValueOnce({
       code: () => ({ hasProcedure: () => true }),
@@ -390,7 +390,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
   it.each([4294967295n, 2n ** 53n])(
     'throws on an absurd signer count (%s) instead of looping',
     async (count) => {
-      const { Account } = await import('@miden-sdk/miden-sdk');
+      const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
       vi.mocked(Account.deserialize).mockReturnValueOnce({
         code: () => ({ hasProcedure: () => true }),
@@ -409,7 +409,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
   );
 
   it('surfaces a descriptive error for an account from a different SDK copy', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     // wasm-bindgen's _assertClass rejects Word instances from another
     // bundled SDK copy with this exact message.
@@ -429,7 +429,7 @@ describe('AccountInspector.getSignerPublicKeyCommitments', () => {
     const account = Account.deserialize(new Uint8Array([1, 2, 3]));
 
     expect(() => AccountInspector.getSignerPublicKeyCommitments(account)).toThrow(
-      /different copy of @miden-sdk\/miden-sdk/
+      /different copy of @leviathan-sdk\/leviathan-sdk/
     );
   });
 });
@@ -440,7 +440,7 @@ describe('AccountInspector.getGuardianPublicKeyCommitment', () => {
   });
 
   it('returns the guardian commitment', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
     const account = Account.deserialize(new Uint8Array([1, 2, 3]));
 
     const commitment = AccountInspector.getGuardianPublicKeyCommitment(account);
@@ -449,7 +449,7 @@ describe('AccountInspector.getGuardianPublicKeyCommitment', () => {
   });
 
   it('rejects accounts built from a different contract version', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
     const account = Account.deserialize(new Uint8Array([1, 2, 3]));
     const foreign = {
       ...account,
@@ -462,7 +462,7 @@ describe('AccountInspector.getGuardianPublicKeyCommitment', () => {
   });
 
   it('throws when the guardian key entry is the empty word', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     vi.mocked(Account.deserialize).mockReturnValueOnce({
       code: () => ({ hasProcedure: () => true }),
@@ -480,7 +480,7 @@ describe('AccountInspector.getGuardianPublicKeyCommitment', () => {
   });
 
   it('propagates genuine storage read failures', async () => {
-    const { Account } = await import('@miden-sdk/miden-sdk');
+    const { Account } = await import('@leviathan-sdk/leviathan-sdk');
 
     vi.mocked(Account.deserialize).mockReturnValueOnce({
       code: () => ({ hasProcedure: () => true }),

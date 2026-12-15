@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { requireConfigValue, requireMidenRpcEndpoint } from './config.js';
+import { requireConfigValue, requireLeviathanRpcEndpoint } from './config.js';
 
 describe('config', () => {
   it.each([undefined, null, 42, {}, []])(
@@ -18,9 +18,9 @@ describe('config', () => {
     );
   });
 
-  it.each([undefined, '', '   '])('rejects a missing Miden RPC endpoint %j', (endpoint) => {
-    expect(() => requireMidenRpcEndpoint(endpoint)).toThrow(
-      'missing required configuration: midenRpcEndpoint',
+  it.each([undefined, '', '   '])('rejects a missing Leviathan RPC endpoint %j', (endpoint) => {
+    expect(() => requireLeviathanRpcEndpoint(endpoint)).toThrow(
+      'missing required configuration: leviathanRpcEndpoint',
     );
   });
 });

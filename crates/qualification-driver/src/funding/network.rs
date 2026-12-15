@@ -51,7 +51,7 @@ pub async fn connect(
         .map_err(|error| anyhow!("cannot open the local keystore: {error}"))?
         .build()
         .await
-        .map_err(|error| anyhow!("cannot build a Miden client: {error}"))
+        .map_err(|error| anyhow!("cannot build a Leviathan client: {error}"))
 }
 
 /// Registers the treasury with the local client. Without this the client has no

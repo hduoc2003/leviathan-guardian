@@ -1,4 +1,4 @@
-//! Minimal Miden RPC client over bindings generated from miden-node-proto-build
+//! Minimal Leviathan RPC client over bindings generated from miden-node-proto-build
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/rpc_generated.rs"));
 }
 
-pub use generated::miden::node::v1 as rpc;
+pub use generated::leviathan::node::v1 as rpc;
 pub use generated::{account, blockchain, note, primitives, submission, transaction};
 pub use rpc::node_service_client::NodeServiceClient;
 
@@ -30,7 +30,7 @@ pub mod test_node;
 /// node holds a caller (and everything awaiting it) indefinitely —
 /// concurrent callers share the multiplexed channel, so no request may
 /// be allowed to wait forever. Matches the 10s default used by
-/// miden-client and the multisig SDK, so every Miden RPC surface shares
+/// miden-client and the multisig SDK, so every Leviathan RPC surface shares
 /// one default deadline.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -66,11 +66,11 @@ pub const STREAM_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Endpoint values are never echoed in errors.
 #[derive(Debug, thiserror::Error)]
 pub enum RpcClientError {
-    #[error("invalid Miden RPC endpoint: {reason}")]
+    #[error("invalid Leviathan RPC endpoint: {reason}")]
     InvalidEndpoint { reason: String },
-    #[error("failed to load TLS roots for the Miden RPC endpoint: {0}")]
+    #[error("failed to load TLS roots for the Leviathan RPC endpoint: {0}")]
     Tls(#[source] tonic::transport::Error),
-    #[error("failed to connect to the Miden RPC endpoint: {0}")]
+    #[error("failed to connect to the Leviathan RPC endpoint: {0}")]
     Connect(#[source] tonic::transport::Error),
     #[error("{operation} RPC failed: {status}")]
     Call {
@@ -289,7 +289,7 @@ impl MidenRpcClient {
         .await
     }
 
-    /// Get the status of the Miden node. Takes `&self` like
+    /// Get the status of the Leviathan node. Takes `&self` like
     /// [`Self::get_account_commitment`].
     pub async fn get_status(&self) -> Result<rpc::StatusResponse, RpcClientError> {
         self.retry_read(
@@ -414,7 +414,7 @@ impl MidenRpcClient {
         .await
     }
 
-    /// Fetch account commitment from the Miden network. Takes `&self`:
+    /// Fetch account commitment from the Leviathan network. Takes `&self`:
     /// the tonic client is cloned per call (a cheap handle onto the
     /// same multiplexed HTTP/2 channel), so concurrent callers never
     /// serialize on this client.

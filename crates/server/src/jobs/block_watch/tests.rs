@@ -23,7 +23,7 @@ use crate::storage::LeaseFence;
 use crate::testing::helpers::create_test_app_state_with_mocks;
 use crate::testing::mocks::{MockMetadataStore, MockNetworkClient, MockStorageBackend};
 
-const NETWORK: NetworkType = NetworkType::MidenLocal;
+const NETWORK: NetworkType = NetworkType::LeviathanLocal;
 
 fn miden_meta(account_id: &str) -> AccountMetadata {
     AccountMetadata {

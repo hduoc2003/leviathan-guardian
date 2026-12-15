@@ -1,13 +1,13 @@
 import {
   Felt,
   FeltArray,
-  type MidenClient,
+  type LeviathanClient,
   Poseidon2,
   TransactionRequest,
   TransactionScript,
   Word,
   Word as WordType,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import { getProcedureRoot, type ProcedureName } from '../procedures.js';
 import { normalizeHexWord } from '../utils/encoding.js';
 import { buildMultisigRequest, multisigRequestBuilder } from './authArgs.js';
@@ -37,7 +37,7 @@ function buildProcedureThresholdConfigHash(procedure: ProcedureName, threshold: 
 }
 
 export async function buildUpdateProcedureThresholdScript(
-  client: MidenClient,
+  client: LeviathanClient,
   procedure: ProcedureName,
   threshold: number,
   transactionExpirationDelta: number | undefined,
@@ -61,7 +61,7 @@ end
 }
 
 export async function buildUpdateProcedureThresholdTransactionRequest(
-  client: MidenClient,
+  client: LeviathanClient,
   procedure: ProcedureName,
   threshold: number,
   options: MultisigRequestOptions,

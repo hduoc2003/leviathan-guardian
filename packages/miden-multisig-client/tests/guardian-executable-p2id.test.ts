@@ -2,12 +2,12 @@ import {
   AdviceMap,
   FaucetType,
   FeltArray,
-  MidenClient,
+  LeviathanClient,
   Signature,
   TransactionRequest,
   TransactionSummary,
   Word,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import type { DeltaProposalRequest, GuardianHttpClient, Signer } from '@openzeppelin/guardian-client';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { keccak_256 } from '@noble/hashes/sha3.js';
@@ -80,14 +80,14 @@ function signatureAdvice(summary: TransactionSummary): AdviceMap {
   return advice;
 }
 
-let client: MidenClient;
+let client: LeviathanClient;
 let accountId: string;
 let faucetId: string;
 let multisigAccount: Awaited<ReturnType<typeof createMultisigAccount>>['account'];
 
 /** Mints to the multisig and consumes the note with real signatures, so it has funds to send. */
 beforeAll(async () => {
-  client = await MidenClient.createMock();
+  client = await LeviathanClient.createMock();
   const { account } = await createMultisigAccount(client, {
     threshold: 1,
     signerCommitments: [signer.commitment],

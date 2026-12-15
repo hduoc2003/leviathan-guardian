@@ -8,7 +8,7 @@
 //! one place.
 
 /// Success/failure outcome shared by operation-style counters
-/// (storage, operator auth, Miden RPC).
+/// (storage, operator auth, Leviathan RPC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Ok,

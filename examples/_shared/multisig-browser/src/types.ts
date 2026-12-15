@@ -1,4 +1,4 @@
-import type { AuthSecretKey } from '@miden-sdk/miden-sdk';
+import type { AuthSecretKey } from '@leviathan-sdk/leviathan-sdk';
 import type {
   AccountState,
   ConsumableNote,
@@ -13,7 +13,7 @@ import type {
   ProverConfig,
   RpcConfig,
   ProposalExecutionMode,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 
 export type BrowserProverConfig = ProverConfig;
 export type BrowserRpcConfig = RpcConfig;
@@ -131,7 +131,7 @@ export interface BrowserSessionSnapshot {
   bootStatus: SmokeBootStatus;
   bootError: string | null;
   guardianEndpoint: string | null;
-  midenRpcEndpoint: string | null;
+  leviathanRpcEndpoint: string | null;
   signerSource: WalletSource | null;
   signatureScheme: SignatureScheme | null;
   executionMode: ProposalExecutionMode | null;

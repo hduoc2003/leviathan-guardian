@@ -13,8 +13,8 @@ describe('the protocol line', () => {
     const manifest = JSON.parse(
       readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../package.json'), 'utf8'),
     );
-    const version: string = manifest.dependencies['@miden-sdk/miden-sdk'];
-    expect(version, `protocol line ${PROTOCOL_LINE} does not match @miden-sdk/miden-sdk ${version}`).toMatch(
+    const version: string = manifest.dependencies['@leviathan-sdk/leviathan-sdk'];
+    expect(version, `protocol line ${PROTOCOL_LINE} does not match @leviathan-sdk/leviathan-sdk ${version}`).toMatch(
       new RegExp(`^${PROTOCOL_LINE.replace('.', '\\.')}\\.`),
     );
   });

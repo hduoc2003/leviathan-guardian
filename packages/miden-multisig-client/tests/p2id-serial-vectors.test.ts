@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { Word } from '@miden-sdk/miden-sdk';
+import { Word } from '@leviathan-sdk/leviathan-sdk';
 
 import { deriveP2idSerialNumber } from '../src/transaction/p2id.js';
 

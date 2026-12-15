@@ -1,30 +1,30 @@
 /**
- * @openzeppelin/miden-multisig-client
+ * @leviathan/multisig-client
  *
- * TypeScript SDK for Miden multisig accounts with Guardian integration.
+ * TypeScript SDK for Leviathan multisig accounts with Guardian integration.
  *
  * @example
  * ```typescript
  * import {
  *   MultisigClient,
  *   FalconSigner,
- * } from '@openzeppelin/miden-multisig-client';
- * import { MidenClient, AuthSecretKey } from '@miden-sdk/miden-sdk';
+ * } from '@leviathan/multisig-client';
+ * import { LeviathanClient, AuthSecretKey } from '@leviathan-sdk/leviathan-sdk';
  *
- * const midenClient = await MidenClient.createDevnet({ useWorker: false });
+ * const midenClient = await LeviathanClient.createDevnet({ useWorker: false });
  * const secretKey = AuthSecretKey.rpoFalconWithRNG(undefined);
  *
- * // Store in miden-sdk's keystore
+ * // Store in leviathan-sdk's keystore
  * await midenClient.keystore.insert(secretKey.publicKey(), secretKey);
  *
  * // Create a signer
  * const signer = new FalconSigner(secretKey);
  *
- * // Create multisig client. Both endpoints are required; midenRpcEndpoint
- * // must point at the same network as the injected MidenClient.
+ * // Create multisig client. Both endpoints are required; leviathanRpcEndpoint
+ * // must point at the same network as the injected LeviathanClient.
  * const client = new MultisigClient(midenClient, {
  *   guardianEndpoint: 'http://localhost:3000',
- *   midenRpcEndpoint: 'https://rpc.devnet.miden.io',
+ *   leviathanRpcEndpoint: 'https://rpc.devnet.miden.io',
  *   prover: {
  *     url: 'https://prover.example',
  *     retry: { maxAttempts: 4 },
@@ -205,7 +205,7 @@ export {
   Eip712Signer,
   LedgerSigner,
   ParaSigner,
-  MidenWalletSigner,
+  LeviathanWalletSigner,
   type ParaSigningContext,
   type Eip1193SignerProvider,
   type WalletSigningContext,

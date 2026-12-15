@@ -1,4 +1,4 @@
-import { Account, FaucetType, MidenClient, TransactionRequest, Word } from '@miden-sdk/miden-sdk';
+import { Account, FaucetType, LeviathanClient, TransactionRequest, Word } from '@leviathan-sdk/leviathan-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createMultisigAccount } from '../src/account/builder.js';
@@ -40,7 +40,7 @@ interface Proposed {
 }
 
 async function propose(): Promise<Proposed> {
-  const proposer = await MidenClient.createMock();
+  const proposer = await LeviathanClient.createMock();
   try {
     const { account } = await createMultisigAccount(proposer, {
       threshold: 1,
@@ -101,12 +101,12 @@ async function propose(): Promise<Proposed> {
 }
 
 let proposed: Proposed;
-let executor: MidenClient;
+let executor: LeviathanClient;
 
 beforeAll(async () => {
   proposed = await propose();
   freshDeviceStore();
-  executor = await MidenClient.createMock({ serializedMockChain: proposed.chain });
+  executor = await LeviathanClient.createMock({ serializedMockChain: proposed.chain });
   await executor.accounts.insert({ account: Account.deserialize(proposed.accountBytes) });
   await executor.sync();
 });

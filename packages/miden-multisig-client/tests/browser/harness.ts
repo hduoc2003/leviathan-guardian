@@ -1,5 +1,5 @@
 // Uses the Rust parity test's fixed inputs and exposes results to Playwright.
-import { MidenClient, Word } from '@miden-sdk/miden-sdk';
+import { LeviathanClient, Word } from '@leviathan-sdk/leviathan-sdk';
 
 import {
   buildP2idTransactionRequest,
@@ -37,7 +37,7 @@ function report(message: string): void {
 async function run(): Promise<void> {
   // A mock chain: account construction and script compilation need no node, and a
   // node on another protocol line would reject the client before serving anything.
-  const client = await MidenClient.createMock();
+  const client = await LeviathanClient.createMock();
 
   const seed = new Uint8Array(32);
   seed.fill(9);

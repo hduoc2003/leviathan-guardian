@@ -82,7 +82,7 @@ TypeScript packages:
 
 - `@openzeppelin/guardian-client`
 - `@openzeppelin/guardian-evm-client`
-- `@openzeppelin/miden-multisig-client`
+- `@leviathan/multisig-client`
 - `@openzeppelin/guardian-operator-client`
 
 ## Version Bump Rules
@@ -127,8 +127,8 @@ npm run build -w @openzeppelin/guardian-client
 npm test -w @openzeppelin/guardian-client
 npm run build -w @openzeppelin/guardian-evm-client
 npm test -w @openzeppelin/guardian-evm-client
-npm run build -w @openzeppelin/miden-multisig-client
-npm test -w @openzeppelin/miden-multisig-client
+npm run build -w @leviathan/multisig-client
+npm test -w @leviathan/multisig-client
 npm run build -w @openzeppelin/guardian-operator-client
 npm test -w @openzeppelin/guardian-operator-client
 ```
@@ -161,7 +161,7 @@ cargo publish --dry-run --locked \
 cd packages
 npm publish -w @openzeppelin/guardian-client --access public --dry-run
 npm publish -w @openzeppelin/guardian-evm-client --access public --dry-run
-npm publish -w @openzeppelin/miden-multisig-client --access public --dry-run
+npm publish -w @leviathan/multisig-client --access public --dry-run
 npm publish -w @openzeppelin/guardian-operator-client --access public --dry-run
 ```
 
@@ -233,7 +233,7 @@ TypeScript packages must be published in dependency order:
 
 1. `@openzeppelin/guardian-client`
 2. `@openzeppelin/guardian-evm-client`
-3. `@openzeppelin/miden-multisig-client`
+3. `@leviathan/multisig-client`
 4. `@openzeppelin/guardian-operator-client` (no internal deps — order-independent, listed last for convenience)
 
 ## Manual Boundary

@@ -12,7 +12,7 @@ const {
   mockRequestBoundBlockNum: vi.fn(),
 }));
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   Word: {
     newFromFelts: vi.fn((felts: unknown[]) => ({ felts })),
   },
@@ -41,7 +41,7 @@ const requestBinding = (bound: number | undefined, declared: number[] = []) => {
   return { blockNumbers: () => declared } as never;
 };
 
-/** The slice of `MidenClient` the summary helpers reach. */
+/** The slice of `LeviathanClient` the summary helpers reach. */
 const midenClient = () =>
   ({
     transactions: { preview: mockPreview },

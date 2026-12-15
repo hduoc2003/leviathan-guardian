@@ -7,12 +7,12 @@ import { defineConfig } from 'vitest/config';
 // the qualification driver's aliasing and WASM setup because it has the same
 // module-resolution problem every Node consumer of this package has.
 const require = createRequire(import.meta.url);
-const midenSdkRoot = dirname(require.resolve('@miden-sdk/miden-sdk/package.json'));
+const midenSdkRoot = dirname(require.resolve('@leviathan-sdk/leviathan-sdk/package.json'));
 const midenWasmEntry = join(midenSdkRoot, 'dist/st/index.js');
 
 export default defineConfig({
   resolve: {
-    alias: [{ find: /^@miden-sdk\/miden-sdk$/, replacement: midenWasmEntry }],
+    alias: [{ find: /^@leviathan-sdk\/leviathan-sdk$/, replacement: midenWasmEntry }],
   },
   test: {
     globals: true,

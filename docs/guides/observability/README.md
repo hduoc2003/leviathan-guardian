@@ -24,7 +24,7 @@ The stack runs three services on the internal Compose network:
   dashboard, anonymous access for zero-friction local viewing.
 
 The server instruments, end to end: HTTP and gRPC request paths (rate, latency,
-in-flight, status/code), Miden RPC (the upstream chain node), storage
+in-flight, status/code), Leviathan RPC (the upstream chain node), storage
 operations and per-pool (`storage`/`metadata`) DB-pool saturation,
 canonicalization, the delta & proposal lifecycle, account growth, operator auth,
 rate limiting, refresher health, Guardian execution, policy modules, and process
@@ -43,7 +43,7 @@ Two properties worth knowing as an operator:
 
 ## Prerequisites
 
-- Docker (with Compose) and outbound internet — the server connects to its Miden
+- Docker (with Compose) and outbound internet - the server connects to its Leviathan
   network's RPC at startup.
 
 ## 1. Start the stack
@@ -90,7 +90,7 @@ Panels are grouped by subsystem and map 1:1 onto the metric taxonomy in
 |---|---|
 | Overview | build info, account count, in-flight proposals, refresh staleness, HTTP rate & error % |
 | HTTP / gRPC request path | rate by route/method, status/code breakdown, p50/p95/p99 latency, in-flight |
-| Miden RPC | upstream chain-node call rate, errors, p95 latency |
+| Leviathan RPC | upstream chain-node call rate, errors, p95 latency |
 | Storage & DB pools | operation rate/latency, per-pool (`storage`/`metadata`) connection saturation |
 | Canonicalization | run rate & duration, candidate outcomes, retries |
 | Release sweep | rotations by outcome, per-account findings (releases, `own_key_mismatch`, `storage_opaque`, …) |
@@ -104,7 +104,7 @@ Panels are grouped by subsystem and map 1:1 onto the metric taxonomy in
 
 An `Instance` variable (top-left) filters to a single replica or aggregates
 across all of them. Some panels stay empty in this local filesystem stack —
-**DB pool** needs a Postgres build, **Miden RPC / deltas / proposals /
+**DB pool** needs a Postgres build, **Leviathan RPC / deltas / proposals /
 account creation** need a real signed multisig flow, and **Policy modules**
 needs a module catalog (`GUARDIAN_MODULES_CONFIG`, see the
 [policy modules guide](../policy-modules/README.md)). Copy

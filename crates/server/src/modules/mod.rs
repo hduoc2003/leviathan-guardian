@@ -206,7 +206,7 @@ mod tests {
             Some(store),
             &Registry::first_party(),
             std::time::Duration::from_secs(60),
-            crate::network::NetworkType::MidenLocal,
+            crate::network::NetworkType::LeviathanLocal,
         )
         .await
     }

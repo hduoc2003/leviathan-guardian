@@ -1,4 +1,4 @@
-# Miden Multisig Client
+# Leviathan Multisig Client
 
 High-level Rust SDK built on top of `miden-client` for private multisignature workflows on Miden. The crate wraps the on-chain multisig contracts plus Guardian coordination so you can:
 
@@ -9,7 +9,7 @@ High-level Rust SDK built on top of `miden-client` for private multisignature wo
 
 ## How Private Multisigs & GUARDIAN Work
 
-Miden multisig accounts store their authentication logic on-chain, but **their state (signers, metadata, proposals)** is kept private. GUARDIAN acts as a coordination server:
+Leviathan multisig accounts store their authentication logic on-chain, but **their state (signers, metadata, proposals)** is kept private. GUARDIAN acts as a coordination server:
 
 1. A proposer pushes a delta (transaction plan) to Guardian. GUARDIAN tracks who signed and emits an ack signature once the threshold is met.
 2. Cosigners fetch pending deltas, verify details locally, sign the transaction summary, and push signatures back to GUARDIAN.
@@ -18,7 +18,7 @@ Miden multisig accounts store their authentication logic on-chain, but **their s
 ## Miden compatibility
 
 This package's version and Miden's are **not** aligned. Pick the release that
-matches your Miden node:
+matches your Leviathan node:
 
 | This package | Miden protocol |
 |---|---|
@@ -29,7 +29,7 @@ matches your Miden node:
 | 0.16.x | 0.15.x |
 | 0.15.x | 0.15.x |
 
-Releases from 0.19.x on run against a Miden node on 0.18. Adopting a new Miden
+Releases from 0.19.x on run against a Leviathan node on 0.18. Adopting a new Miden
 line has twice required an irreversible reset of Guardian-stored account data,
 so an upgrade is not a drop-in. Full matrix, the
 breaking changes per line, and what each upgrade does to stored data:
@@ -56,7 +56,7 @@ let signer1: Word = /* your RPO Falcon commitment */ Word::default();
 let signer2: Word = Word::default();
 
 let mut client = MultisigClient::builder()
-    .miden_endpoint(Endpoint::try_from("http://localhost:57291")?)
+    .leviathan_endpoint(Endpoint::try_from("http://localhost:57291")?)
     .guardian_endpoint("http://localhost:50051")
     // Directory where the underlying miden-client SQLite store will live
     .account_dir("/tmp/multisig")
@@ -81,7 +81,7 @@ note it consumes.
 
 ### Syncing with GUARDIAN
 
-`client.sync()` syncs the local store with the Miden node, then with GUARDIAN.
+`client.sync()` syncs the local store with the Leviathan node, then with GUARDIAN.
 The GUARDIAN step starts with a canonical-nonce pre-check (`get_canonical_nonce`,
 issue #191). When GUARDIAN's canonical nonce is below the local account's
 nonce, or equal to it at the same commitment, nothing newer exists to pull and
@@ -188,7 +188,7 @@ optional configuration surfaces. The cross-SDK reference, including the
 TypeScript equivalents, is
 [`docs/MULTISIG_SDK.md`](../../docs/MULTISIG_SDK.md).
 
-### Miden node RPC (`rpc_config`)
+### Leviathan node RPC (`rpc_config`)
 
 `RpcConfig` sets the per-request gRPC deadline and the retry budget for
 idempotent node reads. The policy wraps the node client itself, so every read
@@ -203,7 +203,7 @@ let rpc_config = RpcConfig::new()
     .with_retry_policy(RpcRetryPolicy::new(3));
 
 let mut client = MultisigClient::builder()
-    .miden_endpoint(Endpoint::devnet())
+    .leviathan_endpoint(Endpoint::devnet())
     .guardian_endpoint("http://localhost:50051")
     .account_dir("/tmp/multisig")
     .rpc_config(rpc_config)
@@ -228,13 +228,13 @@ re-sends undelivered notes on later syncs).
 ### Note transport endpoint (`note_transport_endpoint`)
 
 Private notes are relayed through a note transport service that is separate
-from the node RPC. The devnet, testnet, Cedar (`MidenCedar::endpoint()`) and
+from the node RPC. The devnet, testnet, Cedar (`LeviathanCedar::endpoint()`) and
 mainnet presets derive the transport endpoint automatically; a custom node endpoint has no derivable transport
 service, so private-note relay stays disabled until this is set explicitly.
 
 ```rust
 let mut client = MultisigClient::builder()
-    .miden_endpoint(Endpoint::try_from("https://my-node.internal:57291")?)
+    .leviathan_endpoint(Endpoint::try_from("https://my-node.internal:57291")?)
     .note_transport_endpoint("https://my-transport.internal")
     .guardian_endpoint("http://localhost:50051")
     .account_dir("/tmp/multisig")
@@ -417,7 +417,7 @@ Verification and execution run at the chain tip. Since Miden 0.17 a
 multisig summary binds the block its auth args name (the bound block), and
 every request the SDK builds declares that block
 (`TransactionRequestBuilder::block_numbers`), so the summary reproduces at
-any later tip. An execution runs at the Miden client's sync height, so
+any later tip. An execution runs at the Leviathan client's sync height, so
 `list_proposals`, `sign_proposal`, `execute_proposal` and the custom and
 offline paths sync the client first. Foreign accounts, the fee faucet among
 them, load at the tip, so a proposal stays verifiable however long it waits
@@ -803,7 +803,7 @@ is the `consume_notes_metadata_version` field on the wire.
   is the canonical mode, so before every rebuild (list, sign, execute)
   the verifier authenticates the embedded notes: notes already
   authenticated locally are left alone, the rest get their inclusion
-  proofs from the Miden node in one round trip and are imported into
+  proofs from the Leviathan node in one round trip and are imported into
   the local store as committed (with one sync if the store is behind the
   note's block). Verification therefore reads and writes the local store
   and contacts the node. Proposal creation does the same before the

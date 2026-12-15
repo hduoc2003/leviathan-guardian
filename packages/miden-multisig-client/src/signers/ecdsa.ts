@@ -1,5 +1,5 @@
 import type { RequestAuthPayload, SessionGrantFields } from '@openzeppelin/guardian-client';
-import { AccountId, AuthSecretKey, type MidenClient, type Word } from '@miden-sdk/miden-sdk';
+import { AccountId, AuthSecretKey, type LeviathanClient, type Word } from '@leviathan-sdk/leviathan-sdk';
 import type { Signer, SignatureScheme } from '../types.js';
 import { bytesToHex, normalizeHexWord } from '../utils/encoding.js';
 import { AuthDigest } from '../utils/digest.js';
@@ -60,7 +60,7 @@ export class EcdsaSigner implements Signer {
     return this.signWord(sessionRevokeAllDigest(signerCommitment, timestampMs));
   }
 
-  async bindAccountKey(midenClient: MidenClient, accountId: string): Promise<void> {
+  async bindAccountKey(midenClient: LeviathanClient, accountId: string): Promise<void> {
     const targetAccountId = AccountId.fromHex(accountId);
     const existingAccountId = await midenClient.keystore.getAccountId(this.publicKeyCommitment);
     if (existingAccountId) {

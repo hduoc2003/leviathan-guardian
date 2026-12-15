@@ -74,7 +74,7 @@ mod tests {
         let address = account().to_bech32(NetworkId::Testnet);
         assert!(address.starts_with("mtst1"));
         assert_eq!(
-            parse_input(NetworkType::MidenTestnet, address).unwrap(),
+            parse_input(NetworkType::LeviathanTestnet, address).unwrap(),
             account().to_hex()
         );
     }
@@ -82,7 +82,7 @@ mod tests {
     #[test]
     fn bech32_of_another_network_is_rejected() {
         let address = account().to_bech32(NetworkId::Devnet);
-        let error = parse_input(NetworkType::MidenTestnet, address).unwrap_err();
+        let error = parse_input(NetworkType::LeviathanTestnet, address).unwrap_err();
         assert!(error.to_string().contains("this server runs 'mtst'"));
     }
 
@@ -90,16 +90,16 @@ mod tests {
     fn hex_and_evm_ids_pass_through() {
         let hex = account().to_hex();
         assert_eq!(
-            parse_input(NetworkType::MidenTestnet, hex.clone()).unwrap(),
+            parse_input(NetworkType::LeviathanTestnet, hex.clone()).unwrap(),
             hex
         );
         assert_eq!(
-            parse_input(NetworkType::MidenTestnet, hex.replace("0x", "0X")).unwrap(),
+            parse_input(NetworkType::LeviathanTestnet, hex.replace("0x", "0X")).unwrap(),
             hex
         );
         let evm = "evm:1:0x0000000000000000000000000000000000000001".to_string();
         assert_eq!(
-            parse_input(NetworkType::MidenTestnet, evm.clone()).unwrap(),
+            parse_input(NetworkType::LeviathanTestnet, evm.clone()).unwrap(),
             evm
         );
     }
@@ -109,7 +109,7 @@ mod tests {
         for raw in ["", "not-an-address", "mtst1qqqq", "1234", "0xnope"] {
             assert!(
                 matches!(
-                    parse_input(NetworkType::MidenTestnet, raw.to_string()),
+                    parse_input(NetworkType::LeviathanTestnet, raw.to_string()),
                     Err(GuardianError::InvalidInput(_))
                 ),
                 "{raw:?} must be rejected"

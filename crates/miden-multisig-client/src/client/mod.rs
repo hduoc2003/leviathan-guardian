@@ -123,7 +123,7 @@ pub struct StateVerificationResult {
 ///
 ///
 /// let mut client = MultisigClient::builder()
-///     .miden_endpoint(Endpoint::new("http://localhost:57291"))
+///     .leviathan_endpoint(Endpoint::new("http://localhost:57291"))
 ///     .guardian_endpoint("http://localhost:50051")
 ///     .data_dir("/tmp/multisig")
 ///     .generate_key()
@@ -152,8 +152,8 @@ pub struct MultisigClient {
     pub(crate) account: Option<MultisigAccount>,
     /// Account directory for miden-client storage (for recovery).
     pub(crate) account_dir: PathBuf,
-    /// Miden node endpoint (for recovery).
-    pub(crate) miden_endpoint: Endpoint,
+    /// Leviathan node endpoint (for recovery).
+    pub(crate) leviathan_endpoint: Endpoint,
     /// Note transport endpoint override (for recovery).
     pub(crate) note_transport_endpoint: Option<String>,
     /// Node client for direct commitment reads, built once so its channel is
@@ -223,13 +223,13 @@ impl MultisigClient {
         key_manager: Arc<dyn KeyManager>,
         guardian_endpoint: String,
         account_dir: PathBuf,
-        miden_endpoint: Endpoint,
+        leviathan_endpoint: Endpoint,
         note_transport_endpoint: Option<String>,
         prover_config: ProverConfig,
         rpc_config: RpcConfig,
     ) -> Self {
         let node_rpc_client =
-            crate::builder::configured_node_rpc_client(&miden_endpoint, &rpc_config);
+            crate::builder::configured_node_rpc_client(&leviathan_endpoint, &rpc_config);
         Self {
             miden_client,
             miden_store,
@@ -239,7 +239,7 @@ impl MultisigClient {
             guardian_endpoint,
             account: None,
             account_dir,
-            miden_endpoint,
+            leviathan_endpoint,
             note_transport_endpoint,
             node_rpc_client,
             prover_config,

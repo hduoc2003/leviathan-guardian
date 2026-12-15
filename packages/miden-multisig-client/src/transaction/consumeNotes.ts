@@ -1,5 +1,5 @@
-import type { MidenClient, Note, TransactionRequest, Word } from '@miden-sdk/miden-sdk';
-import { InputNote, NoteAndArgs, NoteAndArgsArray } from '@miden-sdk/miden-sdk';
+import type { LeviathanClient, Note, TransactionRequest, Word } from '@leviathan-sdk/leviathan-sdk';
+import { InputNote, NoteAndArgs, NoteAndArgsArray } from '@leviathan-sdk/leviathan-sdk';
 import { ConsumeNoteNotAuthenticatedError } from '../multisig/consumeNotesErrors.js';
 import { normalizeHexWord } from '../utils/encoding.js';
 import { LegacyConsumeNotesNoteMissingError } from '../multisig/consumeNotesErrors.js';
@@ -11,7 +11,7 @@ import type { MultisigRequestOptions } from './options.js';
  * read). v2 verification path for issue #229.
  */
 export async function buildConsumeNotesTransactionRequestFromNotes(
-  client: MidenClient,
+  client: LeviathanClient,
   notes: Note[],
   options: MultisigRequestOptions,
 ): Promise<{ request: TransactionRequest; salt: Word }> {
@@ -42,7 +42,7 @@ export async function buildConsumeNotesTransactionRequestFromNotes(
  * to the from-notes variant. v2 verification MUST NOT call this.
  */
 export async function buildConsumeNotesTransactionRequest(
-  client: MidenClient,
+  client: LeviathanClient,
   noteIds: string[],
   options: MultisigRequestOptions,
 ): Promise<{ request: TransactionRequest; salt: Word }> {
@@ -68,7 +68,7 @@ export async function buildConsumeNotesTransactionRequest(
  * request a Guardian-executable proposal stores; authenticate the notes first.
  */
 export async function buildPinnedConsumeNotesTransactionRequest(
-  client: MidenClient,
+  client: LeviathanClient,
   notes: Note[],
   options: MultisigRequestOptions,
 ): Promise<{ request: TransactionRequest; salt: Word }> {

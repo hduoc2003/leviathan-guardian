@@ -10,10 +10,10 @@ import {
   type Proposal,
   type ProcedureName,
   type SignatureScheme,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 import { GuardianHttpError } from '@openzeppelin/guardian-client';
 
-import { MidenClient, AccountId } from '@miden-sdk/miden-sdk';
+import { LeviathanClient, AccountId } from '@leviathan-sdk/leviathan-sdk';
 
 import {
   Header,
@@ -53,7 +53,7 @@ import {
   importProposal,
 } from '@/lib/multisigApi';
 import {
-  MIDEN_RPC_URL,
+  LEVIATHAN_RPC_URL,
   GUARDIAN_ENDPOINT,
   PROVER_MAX_ATTEMPTS,
   RPC_MAX_ATTEMPTS,
@@ -120,7 +120,7 @@ function activeWalletCommitmentForSource(
 
 export default function App() {
   // Core state
-  const [midenClient, setMidenClient] = useState<MidenClient | null>(null);
+  const [midenClient, setMidenClient] = useState<LeviathanClient | null>(null);
   const [multisigClient, setMultisigClient] = useState<MultisigClient | null>(null);
   const [signer, setSigner] = useState<SignerInfo | null>(null);
   const [generatingSigner, setGeneratingSigner] = useState(false);
@@ -163,7 +163,7 @@ export default function App() {
   const ecdsaCommitment = signer?.ecdsa.commitment ?? null;
   const activeScheme = signer?.activeScheme ?? null;
   const [midenWalletAdapter] = useState(
-    () => new MidenWalletAdapter({ appName: 'Miden Multisig' }),
+    () => new MidenWalletAdapter({ appName: 'Leviathan Multisig' }),
   );
   const {
     session: midenWalletSession,
@@ -272,13 +272,13 @@ export default function App() {
 
   // Connect to GUARDIAN server
   const connectToGuardian = useCallback(
-    async (url: string, client?: MidenClient): Promise<void> => {
+    async (url: string, client?: LeviathanClient): Promise<void> => {
       setGuardianStatus('connecting');
       setError(null);
       try {
         const wc = client ?? midenClient;
         if (!wc) {
-          // Fallback when no local Miden client is available
+          // Fallback when no local Leviathan client is available
           const response = await fetch(`${url}/pubkey`);
           const data = await response.json();
           setGuardianPubkey(data.commitment || '');
@@ -289,7 +289,7 @@ export default function App() {
         const { client: msClient, guardianPubkey: pubkey } = await initMultisigClient(
           wc,
           url,
-          MIDEN_RPC_URL,
+          LEVIATHAN_RPC_URL,
           {
             url: PROVER_URL,
             retry: { maxAttempts: PROVER_MAX_ATTEMPTS },
@@ -440,7 +440,7 @@ export default function App() {
   const handleCreate = async (
     otherSignerCommitments: string[],
     threshold: number,
-    procedureThresholds?: import('@openzeppelin/miden-multisig-client').ProcedureThreshold[],
+    procedureThresholds?: import('@leviathan/multisig-client').ProcedureThreshold[],
     signatureScheme: SignatureScheme = activeWalletScheme ?? 'falcon',
   ) => {
     if (!multisigClient) {
@@ -564,7 +564,7 @@ export default function App() {
     setPendingCandidateWarning(null);
     setVerificationStatus(null);
     try {
-      // Sync miden client state first (with retry for IndexedDB race conditions)
+      // Sync Leviathan client state first (with retry for IndexedDB race conditions)
       try {
         await midenClient.sync();
       } catch (syncErr) {

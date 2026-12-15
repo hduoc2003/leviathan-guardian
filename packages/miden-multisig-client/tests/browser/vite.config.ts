@@ -9,6 +9,6 @@ export default defineConfig({
   root: pkgRoot,
   worker: { format: 'es' },
   assetsInclude: ['**/*.wasm'],
-  optimizeDeps: { exclude: ['@miden-sdk/miden-sdk'] },
+  optimizeDeps: { exclude: ['@leviathan-sdk/leviathan-sdk'] },
   server: { port: 5599, strictPort: true },
 });

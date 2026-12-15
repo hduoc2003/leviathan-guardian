@@ -577,7 +577,7 @@ export interface DashboardVaultSnapshot {
 /**
  * Decoded snapshot of one account's stored state at the commitment
  * Guardian last canonicalized. Source of truth is Guardian's stored
- * state — no live Miden RPC calls. New fields land here as additive
+ * state - no live Leviathan RPC calls. New fields land here as additive
  * top-level keys derivable from the existing state blob.
  */
 export interface DashboardAccountSnapshot {

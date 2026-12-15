@@ -52,7 +52,7 @@ impl Holder {
             signals: Arc::new(BlockWatchSignals::default()),
             handle: BlockWatchHandle {
                 config: crate::block_watch::BlockWatchConfig::default(),
-                network: NetworkType::MidenLocal,
+                network: NetworkType::LeviathanLocal,
                 store,
                 factory,
                 status: Arc::new(BlockWatchStatus::default()),
@@ -79,7 +79,7 @@ impl Holder {
         let store = &self.handle.store;
         for _ in 0..2_000 {
             if store
-                .cursor(NetworkType::MidenLocal)
+                .cursor(NetworkType::LeviathanLocal)
                 .await
                 .unwrap()
                 .is_some_and(|cursor| cursor.last_block >= block)
@@ -150,7 +150,7 @@ async fn switch_chain(
     let store = Arc::new(InMemoryBlockWatchStore::new());
     store
         .set_cursor(
-            NetworkType::MidenLocal,
+            NetworkType::LeviathanLocal,
             SWITCH_BLOCK - 2,
             None,
             &LeaseFence {
@@ -173,7 +173,7 @@ fn install_chain_kept(
     on_chain: &Account,
     publish: bool,
 ) -> Arc<IntegrationMockNetworkClient> {
-    let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+    let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
     let mut client = IntegrationMockNetworkClient::new(miden_client);
     client.register_account(fixture.account_id_hex.clone(), commitment_hex(on_chain));
     if publish {
@@ -322,7 +322,7 @@ async fn test_block_watch_ignores_own_landings_busy_accounts_and_strangers() {
     let store = Arc::new(InMemoryBlockWatchStore::new());
     store
         .set_cursor(
-            NetworkType::MidenLocal,
+            NetworkType::LeviathanLocal,
             9,
             None,
             &LeaseFence {

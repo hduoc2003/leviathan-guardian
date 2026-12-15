@@ -16,7 +16,7 @@ export interface WalletSigningContext {
   /**
    * Sign `data` with the wallet's key.
    *
-   * `signBytes` MUST return the signature in the Miden SDK's serialized form: a
+   * `signBytes` MUST return the signature in the Leviathan SDK's serialized form: a
    * 1-byte scheme tag followed by the raw signature. The signer always strips that
    * leading tag byte, exactly as the SDK's own `EcdsaSigner`/`FalconSigner` do with
    * `Signature.serialize()`.
@@ -30,7 +30,7 @@ export interface WalletSigningContext {
   signBytes(data: Uint8Array, kind: 'word' | 'signingInputs'): Promise<Uint8Array>;
 }
 
-export class MidenWalletSigner implements Signer {
+export class LeviathanWalletSigner implements Signer {
   readonly commitment: string;
   readonly scheme: SignatureScheme;
   private readonly wallet: WalletSigningContext;
@@ -88,7 +88,7 @@ export class MidenWalletSigner implements Signer {
 
     if (this.lastSignature === null || this.lastSignedMessage === null) {
       throw new Error(
-        'MidenWalletSigner: ECDSA public key is not available yet — produce a signature first, ' +
+        'LeviathanWalletSigner: ECDSA public key is not available yet - produce a signature first, ' +
           'or pass `publicKey` to the constructor.',
       );
     }
@@ -117,15 +117,15 @@ export class MidenWalletSigner implements Signer {
     if (candidateCommitment === null) {
       if (requireCommitment) {
         throw new Error(
-          'MidenWalletSigner: could not compute a commitment for the recovered ECDSA public key ' +
-            '(is the Miden SDK initialized?).',
+          'LeviathanWalletSigner: could not compute a commitment for the recovered ECDSA public key ' +
+            '(is the Leviathan SDK initialized?).',
         );
       }
       return candidate;
     }
     if (candidateCommitment !== normalizeHexWord(this.commitment)) {
       throw new Error(
-        'MidenWalletSigner: the ECDSA public key does not match the signer commitment.',
+        'LeviathanWalletSigner: the ECDSA public key does not match the signer commitment.',
       );
     }
 
@@ -226,7 +226,7 @@ function assertSchemeTag(scheme: SignatureScheme, signatureBytes: Uint8Array): v
     tag === ECDSA_AUTH_SCHEME_ID ? 'ecdsa' : tag === FALCON_AUTH_SCHEME_ID ? 'falcon' : null;
   if (walletScheme !== null && walletScheme !== scheme) {
     throw new Error(
-      `MidenWalletSigner: the wallet signed with ${walletScheme} (${signatureBytes.length} bytes) ` +
+      `LeviathanWalletSigner: the wallet signed with ${walletScheme} (${signatureBytes.length} bytes) ` +
         `but this signer is configured for ${scheme}; select ${walletScheme}.`,
     );
   }
@@ -243,14 +243,14 @@ function assertSchemeTag(scheme: SignatureScheme, signatureBytes: Uint8Array): v
 function validateEcdsaPublicKeyHex(publicKey: string): string {
   if (!EcdsaFormat.validatePublicKeyHex(publicKey)) {
     throw new Error(
-      'MidenWalletSigner: invalid ECDSA public key (expected a 33- or 65-byte hex key); ' +
+      'LeviathanWalletSigner: invalid ECDSA public key (expected a 33- or 65-byte hex key); ' +
         'refusing to fall back to the commitment.',
     );
   }
   const compressed = EcdsaFormat.compressPublicKey(publicKey);
   if (!EcdsaFormat.isValidPublicKeyPoint(compressed)) {
     throw new Error(
-      'MidenWalletSigner: invalid ECDSA public key (not a valid secp256k1 point); ' +
+      'LeviathanWalletSigner: invalid ECDSA public key (not a valid secp256k1 point); ' +
         'refusing to fall back to the commitment.',
     );
   }

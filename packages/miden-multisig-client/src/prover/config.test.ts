@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import type { TransactionProver } from '@miden-sdk/miden-sdk';
+import type { TransactionProver } from '@leviathan-sdk/leviathan-sdk';
 import { describe, expect, it } from 'vitest';
 import { resolveProverConfig } from './config.js';
 

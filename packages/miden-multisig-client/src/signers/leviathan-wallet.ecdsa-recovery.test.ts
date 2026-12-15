@@ -3,7 +3,7 @@ import { GuardianHttpClient } from '@openzeppelin/guardian-client';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 
-import { MidenWalletSigner, type WalletSigningContext } from './miden-wallet.js';
+import { LeviathanWalletSigner, type WalletSigningContext } from './leviathan-wallet.js';
 import type { Signer } from '../types.js';
 import { tryComputeEcdsaCommitmentHex } from '../utils/signature.js';
 import { bytesToHex, hexToBytes } from '../utils/encoding.js';
@@ -34,9 +34,9 @@ function expectPresent<T>(value: T | null | undefined): T {
 }
 
 /**
- * A wallet that signs like the real Miden Wallet ECDSA path: it keccak256-hashes
+ * A wallet that signs like the real Leviathan Wallet ECDSA path: it keccak256-hashes
  * the word bytes it receives, produces a 65-byte `r||s||v` signature, and prepends
- * a 1-byte scheme tag (which `MidenWalletSigner.signWord` strips via `slice(1)`).
+ * a 1-byte scheme tag (which `LeviathanWalletSigner.signWord` strips via `slice(1)`).
  */
 function ecdsaWallet(privateKey: Uint8Array): WalletSigningContext {
   return {
@@ -64,14 +64,14 @@ function ecdsaDelegate(commitment: string, publicKey: string): Signer {
   };
 }
 
-describe('MidenWalletSigner ECDSA public-key resolution', () => {
+describe('LeviathanWalletSigner ECDSA public-key resolution', () => {
   it('resolves the real ECDSA public key from its own signature so it hashes to the account commitment', async () => {
     // The account's stored commitment is Poseidon2(pubkey) — exactly what the kernel checks.
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
 
     // Wallet-delegated ECDSA cosigner constructed WITHOUT an explicit public key —
     // the reported failure path, where `publicKey` silently fell back to the commitment.
-    const signer = new MidenWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa');
+    const signer = new LeviathanWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa');
 
     await signer.signCommitment(accountCommitment);
 
@@ -87,7 +87,7 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
     // different key. Recovery must reject the mismatch rather than trust it.
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
 
-    const signer = new MidenWalletSigner(ecdsaWallet(OTHER_PRIVATE_KEY), accountCommitment, 'ecdsa');
+    const signer = new LeviathanWalletSigner(ecdsaWallet(OTHER_PRIVATE_KEY), accountCommitment, 'ecdsa');
     await signer.signCommitment(accountCommitment);
 
     expect(() => signer.publicKey).toThrow(/does not match the signer commitment/);
@@ -95,7 +95,7 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
 
   it('accepts an explicit ECDSA public key whose commitment matches, without needing to sign', () => {
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
-    const signer = new MidenWalletSigner(
+    const signer = new LeviathanWalletSigner(
       ecdsaWallet(PRIVATE_KEY),
       accountCommitment,
       'ecdsa',
@@ -110,7 +110,7 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
     // A well-formed 33-byte key (passes format validation) that belongs to a
     // different account. It must be rejected at the source, not carried into signing.
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
-    const signer = new MidenWalletSigner(
+    const signer = new LeviathanWalletSigner(
       ecdsaWallet(PRIVATE_KEY),
       accountCommitment,
       'ecdsa',
@@ -126,7 +126,7 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
     expect(
       () =>
-        new MidenWalletSigner(
+        new LeviathanWalletSigner(
           ecdsaWallet(PRIVATE_KEY),
           accountCommitment,
           'ecdsa',
@@ -139,7 +139,7 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
   it('compresses an explicitly-provided 65-byte uncompressed public key', () => {
     const uncompressed = bytesToHex(secp256k1.getPublicKey(PRIVATE_KEY, false)); // 65 bytes
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
-    const signer = new MidenWalletSigner(
+    const signer = new LeviathanWalletSigner(
       ecdsaWallet(PRIVATE_KEY),
       accountCommitment,
       'ecdsa',
@@ -152,7 +152,7 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
   it('accepts a localAuthSigner whose ECDSA public key matches the commitment', () => {
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
     const delegate = ecdsaDelegate(accountCommitment, COMPRESSED_PUBKEY_HEX);
-    const signer = new MidenWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa', delegate);
+    const signer = new LeviathanWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa', delegate);
     expect(signer.publicKey).toBe(COMPRESSED_PUBKEY_HEX);
     expect(tryComputeEcdsaCommitmentHex(signer.publicKey)).toBe(accountCommitment);
   });
@@ -160,20 +160,20 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
   it('rejects a localAuthSigner whose ECDSA public key does not match the commitment', () => {
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
     const delegate = ecdsaDelegate(accountCommitment, OTHER_COMPRESSED_PUBKEY_HEX);
-    const signer = new MidenWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa', delegate);
+    const signer = new LeviathanWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa', delegate);
     expect(() => signer.publicKey).toThrow(/does not match the signer commitment/);
   });
 
   it('rejects a localAuthSigner whose ECDSA key is a valid length but not a secp256k1 point', () => {
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
     const delegate = ecdsaDelegate(accountCommitment, '0x02' + 'ff'.repeat(32));
-    const signer = new MidenWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa', delegate);
+    const signer = new LeviathanWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa', delegate);
     expect(() => signer.publicKey).toThrow(/not a valid secp256k1 point/);
   });
 
   it('resolves the public key through a non-signCommitment path (signLookupMessage)', async () => {
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
-    const signer = new MidenWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa');
+    const signer = new LeviathanWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa');
 
     await signer.signLookupMessage(accountCommitment, 1700000000);
 
@@ -182,7 +182,7 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
 
   it('builds a guardian ProposalSignature carrying the recovered key (integration via buildGuardianSignatureFromSigner)', async () => {
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
-    const signer = new MidenWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa');
+    const signer = new LeviathanWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa');
 
     // The exact call the guardian flow makes (multisig/signing.ts): sign the
     // commitment, then read `signer.publicKey` for the ProposalSignature that is sent
@@ -201,7 +201,7 @@ describe('MidenWalletSigner ECDSA public-key resolution', () => {
   });
 });
 
-describe('MidenWalletSigner request auth format', () => {
+describe('LeviathanWalletSigner request auth format', () => {
   it('sends a plain request in the EIP-712 format of its delegate', async () => {
     const accountCommitment = expectPresent(tryComputeEcdsaCommitmentHex(COMPRESSED_PUBKEY_HEX));
     const delegate: Signer = {
@@ -209,7 +209,7 @@ describe('MidenWalletSigner request auth format', () => {
       requestAuthFormat: 'eip712',
       signRequest: async () => '0x' + 'ab'.repeat(65),
     };
-    const signer = new MidenWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa', delegate);
+    const signer = new LeviathanWalletSigner(ecdsaWallet(PRIVATE_KEY), accountCommitment, 'ecdsa', delegate);
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
     vi.stubGlobal('fetch', fetchMock);
     try {

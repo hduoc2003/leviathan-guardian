@@ -7,7 +7,7 @@ description: Set up and run the end-to-end qualification suite in this repositor
 
 Two profiles. **Deterministic** provisions a stack and drives fixture flows with
 no chain; it is fast enough to gate merges. **Live** drives real transactions on
-a public Miden network and spends real funds.
+a public Leviathan network and spends real funds.
 
 Read [`docs/QUALIFICATION.md`](../../../docs/QUALIFICATION.md) for what the suite
 covers and what it deliberately does not. This skill is how to run it.

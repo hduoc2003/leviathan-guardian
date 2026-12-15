@@ -15,16 +15,16 @@ import {
   InputNote,
   type InputNoteRecord,
   InputNoteState,
-  type MidenClient,
+  type LeviathanClient,
   Note,
   type NoteAssets,
   NoteDetails,
   NoteFile,
   type NoteInclusionProof,
   RpcClient,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 
-import { requireMidenRpcEndpoint } from '../config.js';
+import { requireLeviathanRpcEndpoint } from '../config.js';
 import { resolveRpcConfig, type RpcConfig } from '../rpc/config.js';
 import { isTransientRpcError } from '../rpc/errors.js';
 import { retryRpcRead } from '../rpc/retry.js';
@@ -84,9 +84,9 @@ export interface NoteImportOutcome {
 }
 
 export interface ImportNotesFromProposalsOptions {
-  /** Miden node RPC endpoint used to fetch inclusion proofs. Must point at
-   * the same network as the injected Miden client. */
-  midenRpcEndpoint: string;
+  /** Leviathan node RPC endpoint used to fetch inclusion proofs. Must point at
+   * the same network as the injected Leviathan client. */
+  leviathanRpcEndpoint: string;
   /** Node RPC read-retry configuration (defaults match the rest of the SDK). */
   rpc?: RpcConfig;
   /**
@@ -175,7 +175,7 @@ function recordKeys(record: InputNoteRecord): string[] {
  * Shared by the recovery primitives (proposal import and backfill).
  */
 export async function collectExistingRecords(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
 ): Promise<Map<string, InputNoteRecord>> {
   const existing = new Map<string, InputNoteRecord>();
   const records = await midenClient.notes.list();
@@ -195,7 +195,7 @@ export async function collectExistingRecords(
  * re-check).
  */
 export async function importNoteWithProof(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   source: NoteImportSource,
   idHex: string,
   note: Note,
@@ -238,7 +238,7 @@ export async function importNoteWithProof(
  * it flags the outcome's classification as unconfirmed instead.
  */
 export async function reclassifyConsumedImports(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   imported: Array<{ index: number; idHex: string; detailsKey: string }>,
   outcomes: NoteImportOutcome[],
 ): Promise<void> {
@@ -321,17 +321,17 @@ export async function reclassifyConsumedImports(
  * ```typescript
  * const proposals = await multisig.syncProposals();
  * const outcomes = await importNotesFromProposals(midenClient, proposals, {
- *   midenRpcEndpoint: 'https://rpc.testnet.miden.io',
+ *   leviathanRpcEndpoint: 'https://rpc.testnet.miden.io',
  * });
  * await multisig.syncState();
  * ```
  */
 export async function importNotesFromProposals(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   proposals: ReadonlyArray<Pick<Proposal, 'id' | 'metadata'>>,
   options: ImportNotesFromProposalsOptions,
 ): Promise<NoteImportOutcome[]> {
-  const midenRpcEndpoint = requireMidenRpcEndpoint(options.midenRpcEndpoint);
+  const leviathanRpcEndpoint = requireLeviathanRpcEndpoint(options.leviathanRpcEndpoint);
   const rpcConfig = resolveRpcConfig(options.rpc);
   throwIfCancelled(options.cancelled);
 
@@ -456,7 +456,7 @@ export async function importNotesFromProposals(
   const proofs = new Map<string, NoteInclusionProof>();
   throwIfCancelled(options.cancelled);
   try {
-    const rpcClient = new RpcClient(new Endpoint(midenRpcEndpoint));
+    const rpcClient = new RpcClient(new Endpoint(leviathanRpcEndpoint));
     // Inside the retried closure, so a token flip between attempts stops
     // the retry loop instead of letting backoff attempts outlive the
     // deadline.

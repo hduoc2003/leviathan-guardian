@@ -11,9 +11,9 @@ export default defineConfig(({ mode }) => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, './src'),
-        '@miden-sdk/miden-sdk': path.resolve(
+        '@leviathan-sdk/leviathan-sdk': path.resolve(
           __dirname,
-          'node_modules/@miden-sdk/miden-sdk/dist/st/eager.js',
+          'node_modules/@leviathan-sdk/leviathan-sdk/dist/st/eager.js',
         ),
         '@openzeppelin/guardian-operator-client': path.resolve(
           __dirname,
@@ -53,7 +53,7 @@ export default defineConfig(({ mode }) => {
     },
     assetsInclude: ['**/*.wasm'],
     optimizeDeps: {
-      exclude: ['@miden-sdk/miden-sdk', '@openzeppelin/guardian-operator-client'],
+      exclude: ['@leviathan-sdk/leviathan-sdk', '@openzeppelin/guardian-operator-client'],
     },
   };
 });

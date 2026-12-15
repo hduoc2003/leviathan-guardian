@@ -11,7 +11,7 @@ Use `cargo run -p guardian-demo` as the primary smoke harness for `miden-multisi
 
 Pick the target before picking a workflow. All three are valid smoke targets — the choice depends on what's being verified.
 
-| Target | GUARDIAN endpoint | Miden RPC | When to use |
+| Target | GUARDIAN endpoint | Leviathan RPC | When to use |
 | --- | --- | --- | --- |
 | **Local dev** | `http://localhost:50051` (gRPC) or `http://localhost:3000` (HTTP) | `http://localhost:57291` or devnet | default for in-repo changes not yet released |
 | **Staging (devnet)** | `https://guardian-devnet.openzeppelin.com` | `https://rpc.devnet.miden.io` | verify a candidate before release; mirrors prod topology on devnet |
@@ -83,7 +83,7 @@ Use this as the default setup unless the prompt explicitly asks for something el
 - one tab for the GUARDIAN server (skip when targeting Staging or Production — the deployed server is already up)
 - three tabs running `cargo run -p guardian-demo` (or three runs of the scratch deployed-SDK binary when smoking the published crate)
 - GUARDIAN endpoint matching the chosen target from the Deployment Targets table
-- Miden RPC matching the chosen target
+- Leviathan RPC matching the chosen target
 - Falcon signature scheme unless the prompt explicitly asks for ECDSA
 
 Treat the three demo tabs as three cosigners of the same account. Capture the commitments shown at startup, then use one tab to create the account and the other tabs to pull it with `Sync account`. Expect initial sync to take time; allow for retries before calling it a failure.

@@ -104,7 +104,7 @@ pub struct MidenSession {
     pub origin: String,
     /// This Guardian's ACK-key commitment for the wallet's scheme at grant time.
     pub guardian_commitment: String,
-    /// The Miden network the grant names.
+    /// The Leviathan network the grant names.
     pub network: String,
 }
 

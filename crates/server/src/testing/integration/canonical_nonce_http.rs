@@ -28,7 +28,7 @@ use tower::Service;
 async fn configured_account() -> (axum::Router, AppState, TestSigner, String) {
     let mut state = create_test_app_state().await;
     state.network_client = Arc::new(IntegrationMockNetworkClient::new(
-        MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal),
+        MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal),
     ));
     let app = create_router(state.clone());
 

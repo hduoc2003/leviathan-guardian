@@ -5,7 +5,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import { uint8ArrayToBase64 } from '../utils/encoding.js';
 import { wordToBytes } from '../utils/word.js';
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   Word: {
     fromHex: vi.fn((hex: string) => ({
       toHex: () => hex,

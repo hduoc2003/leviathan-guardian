@@ -78,7 +78,7 @@ console.log(detail.currentCommitment, detail.stateUpdatedAt);
 
 Returns the decoded state (vault contents, pending-candidate flag) at
 the commitment Guardian last canonicalized for the account. Sourced
-from Guardian's stored state — no live Miden RPC calls.
+from Guardian's stored state - no live Leviathan RPC calls.
 
 ```typescript
 const snapshot = await client.getAccountSnapshot('0x...');

@@ -17,14 +17,14 @@ fn main() {
         .build_server(true)
         .out_dir(&rpc_out)
         .compile_fds_with_config(rpc_api_descriptor(), tonic_prost_build::Config::new())
-        .expect("failed to compile Miden node RPC protos");
+        .expect("failed to compile Leviathan node RPC protos");
 
     generate_wrapper(&out_dir, &rpc_out);
 }
 
 /// Produces a wrapper file that exposes each generated `<package>.rs` file as a
-/// module tree mirroring its package path (`miden.node.v1` becomes
-/// `miden::node::v1`), so the `super::` paths prost emits between packages
+/// module tree mirroring its package path (`leviathan.node.v1` becomes
+/// `leviathan::node::v1`), so the `super::` paths prost emits between packages
 /// resolve and the library can `include!` a single stable path.
 fn generate_wrapper(out_dir: &Path, rpc_out: &Path) {
     let mut packages: Vec<String> = fs::read_dir(rpc_out)

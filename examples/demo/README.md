@@ -10,7 +10,7 @@ signing.
 ## Requirements
 
 - Guardian server (default `http://localhost:50051`)
-- Miden node (default public endpoint `https://rpc.devnet.miden.io`)
+- Leviathan node (default public endpoint `https://rpc.devnet.miden.io`)
 
 ## Run
 
@@ -54,7 +54,7 @@ A proposal created by a session that executes itself carries no request, and GUA
 ## Tips
 
 - Copy the full commitment hex shown when generating keys; you’ll need it for account creation.
-- Ensure the GUARDIAN server and Miden node are running before launching the demo.
+- Ensure the GUARDIAN server and Leviathan node are running before launching the demo.
 - Each run stores its miden-client database under `~/.guardian-demo` (configurable via the prompts).
 
 ## File Layout

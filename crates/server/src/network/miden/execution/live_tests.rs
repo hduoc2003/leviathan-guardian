@@ -1,5 +1,5 @@
 //! Read-only checks against a live 0.18 node. They default to devnet; set
-//! `GUARDIAN_LIVE_MIDEN_RPC_URL` to point them elsewhere (for example a local node).
+//! `GUARDIAN_LIVE_LEVIATHAN_RPC_URL` to point them elsewhere (for example a local node).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use super::{ForeignAccounts, build_chain_view};
 const TIMEOUT_MS: u64 = 30_000;
 
 async fn live_rpc() -> Arc<dyn NodeRpcClient> {
-    let endpoint = match std::env::var("GUARDIAN_LIVE_MIDEN_RPC_URL") {
+    let endpoint = match std::env::var("GUARDIAN_LIVE_LEVIATHAN_RPC_URL") {
         Ok(url) => Endpoint::try_from(url.as_str()).expect("valid endpoint"),
         Err(_) => Endpoint::devnet(),
     };
@@ -29,7 +29,7 @@ async fn live_rpc() -> Arc<dyn NodeRpcClient> {
 }
 
 #[tokio::test]
-#[ignore = "live network; run with --ignored and GUARDIAN_LIVE_MIDEN_RPC_URL"]
+#[ignore = "live network; run with --ignored and GUARDIAN_LIVE_LEVIATHAN_RPC_URL"]
 async fn live_chain_view_tracks_a_bound_block_behind_the_pruning_window() {
     let rpc = live_rpc().await;
     let (tip, _) = rpc.get_block_header_by_number(None, false).await.unwrap();
@@ -54,7 +54,7 @@ async fn live_chain_view_tracks_a_bound_block_behind_the_pruning_window() {
 }
 
 #[tokio::test]
-#[ignore = "live network; run with --ignored and GUARDIAN_LIVE_MIDEN_RPC_URL"]
+#[ignore = "live network; run with --ignored and GUARDIAN_LIVE_LEVIATHAN_RPC_URL"]
 async fn live_fee_faucet_loads_as_a_foreign_account_at_the_reference_block() {
     let rpc = live_rpc().await;
     let view = build_chain_view(rpc.as_ref(), &BTreeSet::new())
@@ -71,7 +71,7 @@ async fn live_fee_faucet_loads_as_a_foreign_account_at_the_reference_block() {
 }
 
 #[tokio::test]
-#[ignore = "live network; run with --ignored and GUARDIAN_LIVE_MIDEN_RPC_URL"]
+#[ignore = "live network; run with --ignored and GUARDIAN_LIVE_LEVIATHAN_RPC_URL"]
 async fn live_transaction_encryption_key_verifies_against_the_tip_validators() {
     let rpc = live_rpc().await;
     let view = build_chain_view(rpc.as_ref(), &BTreeSet::new())

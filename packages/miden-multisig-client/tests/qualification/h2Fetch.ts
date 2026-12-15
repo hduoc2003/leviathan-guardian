@@ -3,7 +3,7 @@ import { connect, type ClientHttp2Session } from 'node:http2';
 /**
  * Routes gRPC-web calls over HTTP/2.
  *
- * The Miden RPC and prover endpoints sit behind an AWS ALB whose gRPC target
+ * The Leviathan RPC and prover endpoints sit behind an AWS ALB whose gRPC target
  * group only accepts HTTP/2. Node's built-in fetch is HTTP/1.1 only, so the
  * ALB answers 464 with no headers at all, which the SDK's gRPC-web client
  * reports as "missing content-type header in gRPC response". Browsers never

@@ -1,4 +1,4 @@
-//! Public Miden networks the SDK presets on top of miden-client's own
+//! Public Leviathan networks the SDK presets on top of miden-client's own
 //! mainnet, testnet and devnet presets.
 
 use miden_client::rpc::Endpoint;
@@ -6,18 +6,18 @@ use miden_protocol::address::NetworkId;
 
 /// The Miden Cedar network. miden-client ships no preset for it,
 /// so [`crate::MultisigClientBuilder`] derives the remote prover and note
-/// transport from these endpoints when given [`MidenCedar::endpoint`].
+/// transport from these endpoints when given [`LeviathanCedar::endpoint`].
 ///
-/// Cedar addresses use the prefix [`MidenCedar::ADDRESS_PREFIX`] (`mm`, today
+/// Cedar addresses use the prefix [`LeviathanCedar::ADDRESS_PREFIX`] (`mm`, today
 /// the same string as the protocol's mainnet prefix): encode them with
-/// [`MidenCedar::network_id`]. miden-client does not know Cedar, so for a Cedar
+/// [`LeviathanCedar::network_id`]. miden-client does not know Cedar, so for a Cedar
 /// endpoint [`Endpoint::to_network_id`] and miden-client's public
 /// `Client::network_id()` return its generic custom id `mcst` instead. Do not
 /// encode Cedar addresses with either; they would not match what Cedar
 /// wallets and explorers show.
-pub struct MidenCedar;
+pub struct LeviathanCedar;
 
-impl MidenCedar {
+impl LeviathanCedar {
     pub const RPC_HOST: &'static str = "rpc.cedar.miden.io";
     pub const PROVER_ENDPOINT: &'static str = "https://tx-prover.cedar.miden.io";
     pub const NOTE_TRANSPORT_ENDPOINT: &'static str = "https://transport.cedar.miden.io";
@@ -47,10 +47,10 @@ mod tests {
     #[test]
     fn parsed_cedar_url_matches_the_preset() {
         let parsed = Endpoint::try_from("https://rpc.cedar.miden.io").unwrap();
-        assert!(MidenCedar::matches(&parsed));
+        assert!(LeviathanCedar::matches(&parsed));
         assert_eq!(
-            MidenCedar::network_id().as_str(),
-            MidenCedar::ADDRESS_PREFIX
+            LeviathanCedar::network_id().as_str(),
+            LeviathanCedar::ADDRESS_PREFIX
         );
     }
 }

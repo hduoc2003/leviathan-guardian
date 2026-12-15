@@ -15,13 +15,13 @@
  */
 import {
   Endpoint,
-  type MidenClient,
+  type LeviathanClient,
   type Note,
   type NoteInclusionProof,
   RpcClient,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 
-import { requireMidenRpcEndpoint } from '../config.js';
+import { requireLeviathanRpcEndpoint } from '../config.js';
 import { ConsumeNoteNotAuthenticatedError } from '../multisig/consumeNotesErrors.js';
 import { importNoteWithProof } from '../recovery/proposalNoteImport.js';
 import { resolveRpcConfig, type RpcConfig } from '../rpc/config.js';
@@ -29,8 +29,8 @@ import { retryRpcRead } from '../rpc/retry.js';
 import { normalizeHexWord } from '../utils/encoding.js';
 
 export interface EnsureNotesAuthenticatedOptions {
-  /** Miden node RPC endpoint the inclusion proofs are fetched from. */
-  midenRpcEndpoint: string;
+  /** Leviathan node RPC endpoint the inclusion proofs are fetched from. */
+  leviathanRpcEndpoint: string;
   /** Retry policy for the proof fetch; defaults to the SDK's RPC defaults. */
   rpc?: RpcConfig;
 }
@@ -49,11 +49,11 @@ export interface EnsureNotesAuthenticatedOptions {
  *   record still lacks authentication after a sync.
  */
 export async function ensureNotesAuthenticated(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   notes: readonly Note[],
   options: EnsureNotesAuthenticatedOptions,
 ): Promise<void> {
-  const midenRpcEndpoint = requireMidenRpcEndpoint(options.midenRpcEndpoint);
+  const leviathanRpcEndpoint = requireLeviathanRpcEndpoint(options.leviathanRpcEndpoint);
   const pending = await unauthenticatedNotes(midenClient, notes);
   if (pending.length === 0) {
     return;
@@ -61,7 +61,7 @@ export async function ensureNotesAuthenticated(
 
   const proofs = new Map<string, NoteInclusionProof>();
   try {
-    const rpcClient = new RpcClient(new Endpoint(midenRpcEndpoint));
+    const rpcClient = new RpcClient(new Endpoint(leviathanRpcEndpoint));
     const fetched = await retryRpcRead(
       () => rpcClient.getNotesById(pending.map((note) => note.id())),
       resolveRpcConfig(options.rpc),
@@ -119,7 +119,7 @@ export async function ensureNotesAuthenticated(
 
 /** The subset of `notes` whose local record is missing or carries no proof. */
 async function unauthenticatedNotes(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   notes: readonly Note[],
 ): Promise<Note[]> {
   const pending: Note[] = [];

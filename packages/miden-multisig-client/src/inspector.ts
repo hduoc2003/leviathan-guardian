@@ -2,7 +2,7 @@
  * Account Inspector - Inspects account storage to detect multisig configuration.
  */
 
-import { Account, Word } from '@miden-sdk/miden-sdk';
+import { Account, Word } from '@leviathan-sdk/leviathan-sdk';
 import { base64ToUint8Array } from './utils/encoding.js';
 import { isEmptyWord, wordElementToBigInt, wordToHex } from './utils/word.js';
 import { getProcedureRoot, getProcedureNames, type ProcedureName } from './procedures.js';
@@ -121,10 +121,10 @@ function readMapWord(
     value = storage.getMapItem(slotName, key) as Word | undefined;
   } catch (error) {
     // The SDK's storage rejects Word instances constructed by a different
-    // bundled copy of @miden-sdk/miden-sdk (wasm-bindgen instance check).
+    // bundled copy of @leviathan-sdk/leviathan-sdk (wasm-bindgen instance check).
     if (error instanceof Error && error.message.includes('expected instance of Word')) {
       throw new Error(
-        `cannot read ${slotName}: the account object comes from a different copy of @miden-sdk/miden-sdk than the one this package links; pass an Account created by the same SDK instance`,
+        `cannot read ${slotName}: the account object comes from a different copy of @leviathan-sdk/leviathan-sdk than the one this package links; pass an Account created by the same SDK instance`,
         { cause: error },
       );
     }
@@ -145,7 +145,7 @@ function readMapWord(
  * const config = AccountInspector.fromBase64(stateDataBase64);
  * console.log(`${config.threshold}-of-${config.numSigners} multisig`);
  *
- * // From Miden SDK Account
+ * // From Leviathan SDK Account
  * const config = AccountInspector.fromAccount(account);
  * ```
  */
@@ -173,12 +173,12 @@ export class AccountInspector {
    * the account was built from a different contract version or any signer
    * entry is absent — it never silently returns a truncated or empty list.
    *
-   * The `account` must come from the same copy of `@miden-sdk/miden-sdk`
+   * The `account` must come from the same copy of `@leviathan-sdk/leviathan-sdk`
    * that this package links; an account from a separately bundled SDK is
    * rejected by the SDK's own instance checks (a descriptive error is
    * thrown).
    *
-   * @param account - The Account object from the Miden SDK
+   * @param account - The Account object from the Leviathan SDK
    * @returns Signer public-key commitments as 0x-prefixed hex, ordered by signer index
    */
   static getSignerPublicKeyCommitments(account: Account): string[] {
@@ -228,7 +228,7 @@ export class AccountInspector {
    * contract version, or when the guardian key entry is missing
    * (inconsistent account state). Genuine storage read failures propagate.
    *
-   * @param account - The Account object from the Miden SDK
+   * @param account - The Account object from the Leviathan SDK
    * @returns The guardian commitment as 0x-prefixed hex
    */
   static getGuardianPublicKeyCommitment(account: Account): string {
@@ -257,14 +257,14 @@ export class AccountInspector {
   }
 
   /**
-   * Inspect a Miden SDK Account object.
+   * Inspect a Leviathan SDK Account object.
    *
    * Lenient by design (skips unreadable parts): `MultisigClient.load` uses
    * it to reconstruct config from accounts it already trusts. Consumers that
    * need a guarantee should use `getSignerPublicKeyCommitments` /
    * `getGuardianPublicKeyCommitment`, which throw instead of degrading.
    *
-   * @param account - The Account object from Miden SDK
+   * @param account - The Account object from Leviathan SDK
    * @returns Detected multisig configuration
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

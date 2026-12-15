@@ -739,7 +739,9 @@ mod tests {
     async fn unreachable_node_reports_per_note_failures_without_aborting() {
         let dir = tempfile::tempdir().unwrap();
         let mut client = crate::MultisigClient::builder()
-            .miden_endpoint(miden_client::rpc::Endpoint::try_from("http://127.0.0.1:1").unwrap())
+            .leviathan_endpoint(
+                miden_client::rpc::Endpoint::try_from("http://127.0.0.1:1").unwrap(),
+            )
             .guardian_endpoint("http://127.0.0.1:1")
             .account_dir(dir.path())
             .generate_key()

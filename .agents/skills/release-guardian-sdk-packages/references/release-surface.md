@@ -23,7 +23,7 @@ Current coordinated SDK release line: `0.16.x`
 ## Publishable TypeScript Packages
 
 TypeScript packages live in the `packages/` npm workspace with a single
-lockfile at `packages/package-lock.json`. `@openzeppelin/miden-multisig-client` depends
+lockfile at `packages/package-lock.json`. `@leviathan/multisig-client` depends
 on `@openzeppelin/guardian-client` via a version range; the workspace links the
 in-repo package for install/test/publish. Do not use the `workspace:` protocol.
 
@@ -32,7 +32,7 @@ in-repo package for install/test/publish. Do not use the `workspace:` protocol.
 2. `@openzeppelin/guardian-evm-client`
    - manifest: `packages/guardian-evm-client/package.json`
    - no internal release dependencies
-3. `@openzeppelin/miden-multisig-client`
+3. `@leviathan/multisig-client`
    - manifest: `packages/miden-multisig-client/package.json`
    - internal release dependency: `@openzeppelin/guardian-client`
 4. `@openzeppelin/guardian-operator-client`
@@ -93,6 +93,6 @@ cd packages
 npm ci
 npm publish -w @openzeppelin/guardian-client --access public
 npm publish -w @openzeppelin/guardian-evm-client --access public
-npm publish -w @openzeppelin/miden-multisig-client --access public
+npm publish -w @leviathan/multisig-client --access public
 npm publish -w @openzeppelin/guardian-operator-client --access public
 ```

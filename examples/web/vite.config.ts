@@ -6,7 +6,7 @@ import path from 'path';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
-    dedupe: ['@miden-sdk/miden-sdk'],
+    dedupe: ['@leviathan-sdk/leviathan-sdk'],
     alias: [
       { find: '@', replacement: path.resolve(__dirname, './src') },
       {
@@ -14,7 +14,7 @@ export default defineConfig({
         replacement: path.resolve(__dirname, '../../packages/guardian-client/dist/index.js'),
       },
       {
-        find: '@openzeppelin/miden-multisig-client',
+        find: '@leviathan/multisig-client',
         replacement: path.resolve(__dirname, '../../packages/miden-multisig-client/dist/index.js'),
       },
     ],
@@ -44,9 +44,9 @@ export default defineConfig({
   assetsInclude: ['**/*.wasm'],
   optimizeDeps: {
     exclude: [
-      '@miden-sdk/miden-sdk',
+      '@leviathan-sdk/leviathan-sdk',
       '@openzeppelin/guardian-client',
-      '@openzeppelin/miden-multisig-client',
+      '@leviathan/multisig-client',
     ],
   },
 });

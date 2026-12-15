@@ -10,7 +10,7 @@
  * so a recovery flow does not have to wait for later background syncs.
  */
 
-import type { MidenClient } from '@miden-sdk/miden-sdk';
+import type { LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
 import { errorMessage, isLikelyNetworkError } from '../connectivity.js';
 import { isTransientRpcError } from '../rpc/errors.js';
 
@@ -21,7 +21,7 @@ import { isTransientRpcError } from '../rpc/errors.js';
  *   tracked tags at that point that a tracked account can consume is now in
  *   the local store.
  * - `unavailable` — the transport could not be consulted at all: it is
- *   disabled for the injected `MidenClient` (no `noteTransportUrl`
+ *   disabled for the injected `LeviathanClient` (no `noteTransportUrl`
  *   configured) or unreachable before anything was imported (`imported` is
  *   always 0 — a connection lost mid-drain after partial progress reports
  *   `failed` instead). The rest of a recovery flow should proceed without
@@ -88,7 +88,7 @@ export const NODE_RPC_FRAGMENT = 'grpc request failed';
  * reached at all, which mid-drain is the same interrupted-import class as
  * {@link NODE_RPC_FRAGMENT}. Exported for the drift-guard test.
  */
-export const NODE_CONNECT_FRAGMENT = 'failed to connect to the Miden node';
+export const NODE_CONNECT_FRAGMENT = 'failed to connect to the Leviathan node';
 /**
  * Mirror of the Rust SDK's `CONNECT_PERMANENT_SIGNALS`: connection-failure
  * wording a retry cannot fix (misconfigured endpoint, TLS/certificate
@@ -148,7 +148,7 @@ interface DrainFailure {
 function classifyDrainFailure(err: unknown): DrainFailure {
   const reason = errorMessage(err);
   const lower = reason.toLowerCase();
-  // No transport configured — retrying cannot help until the MidenClient is
+  // No transport configured - retrying cannot help until the LeviathanClient is
   // rebuilt with a `noteTransportUrl`. Thrown before anything is fetched.
   if (lower.includes(TRANSPORT_DISABLED_FRAGMENT)) {
     return { status: 'unavailable', retryable: false, reason, scanned: false };
@@ -196,7 +196,7 @@ function classifyDrainFailure(err: unknown): DrainFailure {
  * is message-based, keyed on the upstream Display prefixes pinned by the
  * drift-guard test.
  *
- * Use after account recovery, passing the **same** `MidenClient` instance
+ * Use after account recovery, passing the **same** `LeviathanClient` instance
  * that was injected into `MultisigClient`. The recovered account must already
  * be in the store so its note tag is tracked (`MultisigClient.load` does
  * this). Its tag is not covered by the stored transport cursor yet, so the
@@ -216,7 +216,7 @@ function classifyDrainFailure(err: unknown): DrainFailure {
  * only throws when the local store itself fails.
  */
 export async function drainPrivateNoteBacklog(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
 ): Promise<TransportRecoveryReport> {
   const noteCount = async (): Promise<number> => (await midenClient.notes.list()).length;
   const before = await noteCount();

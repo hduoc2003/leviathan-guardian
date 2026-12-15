@@ -9,10 +9,10 @@ import {
   AdviceMap,
   AuthSecretKey,
   FeltArray,
-  MidenClient,
+  LeviathanClient,
   Signature,
   Word,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -110,7 +110,7 @@ describe('mixed-scheme approver sets', () => {
 
     it('writes the same code and storage as miden-standards for the same configuration', async () => {
       const rust = Account.deserialize(hexToBytes(fixture.account_hex));
-      const client = await MidenClient.createMock();
+      const client = await LeviathanClient.createMock();
       try {
         const { account } = await createMultisigAccount(client, fixtureConfig(fixture));
 
@@ -134,7 +134,7 @@ describe('mixed-scheme approver sets', () => {
         procedureThresholds: [{ procedure: 'receive_asset', threshold: 1 }],
         seed,
       };
-      const client = await MidenClient.createMock();
+      const client = await LeviathanClient.createMock();
       try {
         const { account: viaSdk } = await createMultisigAccount(client, config);
         const viaLibrary = buildAccount(config, seed);
@@ -163,11 +163,11 @@ describe('mixed-scheme approver sets', () => {
       { commitment: ecdsaCommitment, scheme: 'ecdsa' },
     ];
 
-    let client: MidenClient;
+    let client: LeviathanClient;
     let accountId: string;
 
     beforeAll(async () => {
-      client = await MidenClient.createMock();
+      client = await LeviathanClient.createMock();
       const { account } = await createMultisigAccount(client, {
         threshold: 2,
         signerCommitments: signers,

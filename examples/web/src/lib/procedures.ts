@@ -2,7 +2,7 @@
  * Procedure-related helpers for the web UI.
  */
 
-import type { ProcedureName, ProposalType } from '@openzeppelin/miden-multisig-client';
+import type { ProcedureName, ProposalType } from '@leviathan/multisig-client';
 
 /**
  * Information about a user-facing procedure.

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use miden_multisig_client::{
-    ExportedProposal, MidenCedar, MultisigClient, MultisigClientBuilder, P2ideHeights,
+    ExportedProposal, LeviathanCedar, MultisigClient, MultisigClientBuilder, P2ideHeights,
     ProposalExecutionMode, SignatureScheme,
 };
 use miden_protocol::account::AccountId;
@@ -38,14 +38,14 @@ pub struct SessionState {
     custom_recipes: HashMap<String, CustomProposalRecipe>,
     /// Signature scheme used by this demo session.
     signature_scheme: SignatureScheme,
-    /// Network the configured Miden endpoint belongs to, used to render account
+    /// Network the configured Leviathan endpoint belongs to, used to render account
     /// IDs as bech32m addresses (the format faucets expect).
     network: DemoNetwork,
     /// Who proves and submits this session's proposals: the demo itself, or GUARDIAN.
     execution_mode: ProposalExecutionMode,
 }
 
-/// Miden network the demo talks to. Cedar and mainnet share the `mm` address
+/// Leviathan network the demo talks to. Cedar and mainnet share the `mm` address
 /// prefix, so the prefix alone cannot name the Guardian network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoNetwork {
@@ -60,7 +60,7 @@ impl DemoNetwork {
         match self {
             DemoNetwork::Devnet => NetworkId::Devnet,
             DemoNetwork::Testnet => NetworkId::Testnet,
-            DemoNetwork::Cedar => MidenCedar::network_id(),
+            DemoNetwork::Cedar => LeviathanCedar::network_id(),
             DemoNetwork::Mainnet => NetworkId::Mainnet,
         }
     }
@@ -128,7 +128,7 @@ impl SessionState {
         client
             .reset_miden_client()
             .await
-            .map_err(|e| format!("Failed to reset miden client: {}", e))?;
+            .map_err(|e| format!("Failed to reset Leviathan client: {}", e))?;
 
         self.client = Some(client);
         Ok(())
@@ -144,7 +144,7 @@ impl SessionState {
             .as_mut()
             .ok_or_else(|| "Client not initialized".to_string())?;
 
-        // Reset the miden client (creates a fresh SQLite connection)
+        // Reset the Leviathan client (creates a fresh SQLite connection)
         client
             .reset_miden_client()
             .await

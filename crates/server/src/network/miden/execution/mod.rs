@@ -25,7 +25,7 @@ mod tests;
 #[cfg(test)]
 mod live_tests;
 
-/// Builds the executor for a Miden node endpoint and the configured remote prover. With batching
+/// Builds the executor for a Leviathan node endpoint and the configured remote prover. With batching
 /// configured, transactions past the no-retry boundary are submitted through one batcher, which
 /// sends a batch still collecting at once when `shutdown` fires.
 pub fn executor_for(
@@ -39,7 +39,7 @@ pub fn executor_for(
     use miden_client::rpc::{Endpoint, GrpcClient, VerifyingRpcClient};
 
     let endpoint = Endpoint::try_from(node_endpoint)
-        .map_err(|e| format!("invalid Miden node endpoint for execution: {e}"))?;
+        .map_err(|e| format!("invalid Leviathan node endpoint for execution: {e}"))?;
     let timeout_ms = u64::try_from(node_timeout.as_millis()).unwrap_or(u64::MAX);
     let rpc = VerifyingRpcClient::new(GrpcClient::new(&endpoint, timeout_ms));
     let send_timeout_ms = u64::try_from(

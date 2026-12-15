@@ -3,7 +3,7 @@
 //! Spec reference: feature `005-operator-dashboard-metrics` follow-up
 //! addition. The snapshot endpoint surfaces views derived from the
 //! account's *stored* state at the commitment Guardian last
-//! canonicalized — no live Miden RPC calls, no aggregations across
+//! canonicalized - no live Leviathan RPC calls, no aggregations across
 //! accounts, no joins with delta feed. The endpoint stays cheap and
 //! snapshot-true.
 //!

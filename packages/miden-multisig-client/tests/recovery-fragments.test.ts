@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { describe, it, expect } from 'vitest';
 import {
+  NODE_CONNECT_FRAGMENT,
   NODE_RPC_FRAGMENT,
   PAGINATION_GUARD_FRAGMENT,
   STORE_ERROR_FRAGMENT,
@@ -27,7 +28,7 @@ const require = createRequire(import.meta.url);
 
 describe('recovery classification fragments', () => {
   it('match the error text shipped in the WASM binary', () => {
-    const sdkRootDir = dirname(require.resolve('@miden-sdk/miden-sdk/package.json'));
+    const sdkRootDir = dirname(require.resolve('@leviathan-sdk/leviathan-sdk/package.json'));
     const wasm = readFileSync(join(sdkRootDir, 'dist', 'st', 'assets', 'miden_client_web.wasm'));
 
     const binaryText = wasm.toString('latin1');
@@ -38,5 +39,6 @@ describe('recovery classification fragments', () => {
     expect(binaryText).toContain(TRANSPORT_NETWORK_FRAGMENT);
     expect(binaryText).toContain(TRANSPORT_CONNECTION_FRAGMENT);
     expect(binaryText).toContain(NODE_RPC_FRAGMENT);
+    expect(binaryText).toContain(NODE_CONNECT_FRAGMENT);
   });
 });

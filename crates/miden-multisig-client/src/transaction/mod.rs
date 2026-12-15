@@ -132,7 +132,7 @@ pub(crate) async fn sync_to_block(
 pub(crate) async fn sync_chain(client: &mut MidenSdkClient) -> Result<()> {
     client.sync_state().await.map_err(|e| {
         MultisigError::miden_client_with_context(
-            "failed to sync the Miden client before re-executing the proposal",
+            "failed to sync the Leviathan client before re-executing the proposal",
             e,
         )
     })?;

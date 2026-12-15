@@ -39,7 +39,7 @@ README.md
 *.md
 
 # Config files
-miden-client.toml
+leviathan-client.toml
 
 # Templates
 templates/

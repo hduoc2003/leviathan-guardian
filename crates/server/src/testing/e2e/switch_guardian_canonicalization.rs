@@ -210,7 +210,7 @@ async fn test_switch_guardian_delta_canonicalizes_and_releases_on_old_guardian()
     // Network client with real commitment computation. The chain holds the
     // pre-switch state while the account onboards, and the executed
     // post-switch commitment once the switch lands.
-    let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+    let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
     let mut integration_client = IntegrationMockNetworkClient::new(miden_client);
     integration_client.register_account(account_id_hex.clone(), commitment_hex(&multisig_account));
     let chain = Arc::new(integration_client);

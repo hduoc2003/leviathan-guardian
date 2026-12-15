@@ -1,4 +1,4 @@
-import { AuthSecretKey, MidenClient, Word } from '@miden-sdk/miden-sdk';
+import { AuthSecretKey, LeviathanClient, Word } from '@leviathan-sdk/leviathan-sdk';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { bytesToHex } from './encoding';
 
@@ -54,7 +54,7 @@ async function ensureMidenRuntime(): Promise<void> {
     return midenRuntimeReady;
   }
 
-  midenRuntimeReady = MidenClient.createMock()
+  midenRuntimeReady = LeviathanClient.createMock()
     .then((client) => {
       client.terminate();
     })

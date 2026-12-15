@@ -12,8 +12,8 @@ import {
   ProcedureThreshold,
   Word,
   createAuthGuardedMultisig,
-  type MidenClient,
-} from "@miden-sdk/miden-sdk";
+  type LeviathanClient,
+} from "@leviathan-sdk/leviathan-sdk";
 import { getProcedureRoot } from "../procedures.js";
 import { MAX_SIGNERS } from "./layout.js";
 import type {
@@ -131,12 +131,12 @@ export function buildGuardedMultisigComponentFromLibrary(
 /**
  * Creates a multisig account with GUARDIAN authentication.
  *
- * @param client - Initialized MidenClient
+ * @param client - Initialized LeviathanClient
  * @param config - Multisig configuration
  * @returns The created account and seed
  */
 export async function createMultisigAccount(
-  client: MidenClient,
+  client: LeviathanClient,
   config: MultisigConfig,
 ): Promise<CreateAccountResult> {
   validateMultisigConfig(config);

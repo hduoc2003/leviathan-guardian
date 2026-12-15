@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// The Miden SDK is wasm-bound and is mocked across this test suite (matching
+// The Leviathan SDK is wasm-bound and is mocked across this test suite (matching
 // the pattern in transaction.test.ts, multisig.test.ts, etc.). We cannot run
 // real RPO256 here, but we CAN verify the lookup-digest function builds the
 // FeltArray sequence in the right order and chunking convention. Cross-language
@@ -22,7 +22,7 @@ interface FakeWord {
 
 const hashCalls: { input: FakeFelt[] }[] = [];
 
-vi.mock('@miden-sdk/miden-sdk', () => {
+vi.mock('@leviathan-sdk/leviathan-sdk', () => {
   const Felt = vi.fn().mockImplementation(function (value: bigint) {
     return {
       __felt: true,

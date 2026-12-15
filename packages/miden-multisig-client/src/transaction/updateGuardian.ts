@@ -1,9 +1,9 @@
 import {
-  type MidenClient,
+  type LeviathanClient,
   TransactionRequest,
   TransactionScript,
   Word,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import { normalizeHexWord } from '../utils/encoding.js';
 import { authSchemeId } from '../utils/signature.js';
 import { buildMultisigRequest, multisigRequestBuilder } from './authArgs.js';
@@ -12,7 +12,7 @@ import type { MultisigRequestOptions } from './options.js';
 import type { SignatureScheme } from '../types.js';
 
 export async function buildUpdateGuardianScript(
-  client: MidenClient,
+  client: LeviathanClient,
   newGuardianPubkey: string,
   signatureScheme: SignatureScheme,
   transactionExpirationDelta: number | undefined,
@@ -39,7 +39,7 @@ end
 }
 
 export async function buildUpdateGuardianTransactionRequest(
-  client: MidenClient,
+  client: LeviathanClient,
   newGuardianPubkey: string,
   options: MultisigRequestOptions,
 ): Promise<{ request: TransactionRequest; salt: Word }> {

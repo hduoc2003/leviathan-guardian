@@ -3,7 +3,7 @@ import { normalizeError } from '@multisig-browser/errors';
 import {
   describeLocalExecutionReason,
   localExecutionReason,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 import {
   type CreateProposalInput,
   type InitSessionInput,
@@ -12,7 +12,7 @@ import {
 import {
   DEFAULT_BROWSER_LABEL,
   DEFAULT_GUARDIAN_ENDPOINT,
-  DEFAULT_MIDEN_RPC_URL,
+  DEFAULT_LEVIATHAN_RPC_URL,
 } from './config';
 
 function parseCommitments(text: string): string[] {
@@ -89,7 +89,7 @@ export default function App() {
     useSmokeHarness();
   const [sessionForm, setSessionForm] = useState<InitSessionInput>({
     guardianEndpoint: DEFAULT_GUARDIAN_ENDPOINT,
-    midenRpcEndpoint: DEFAULT_MIDEN_RPC_URL,
+    leviathanRpcEndpoint: DEFAULT_LEVIATHAN_RPC_URL,
     signerSource: 'local',
     signatureScheme: 'falcon',
     executionMode: 'self_executed',
@@ -130,7 +130,7 @@ export default function App() {
   useEffect(() => {
     setSessionForm({
       guardianEndpoint: snapshot.guardianEndpoint ?? DEFAULT_GUARDIAN_ENDPOINT,
-      midenRpcEndpoint: snapshot.midenRpcEndpoint ?? DEFAULT_MIDEN_RPC_URL,
+      leviathanRpcEndpoint: snapshot.leviathanRpcEndpoint ?? DEFAULT_LEVIATHAN_RPC_URL,
       signerSource: snapshot.signerSource ?? 'local',
       signatureScheme: snapshot.signatureScheme ?? 'falcon',
       executionMode: snapshot.executionMode ?? 'self_executed',
@@ -140,7 +140,7 @@ export default function App() {
     snapshot.browserLabel,
     snapshot.executionMode,
     snapshot.guardianEndpoint,
-    snapshot.midenRpcEndpoint,
+    snapshot.leviathanRpcEndpoint,
     snapshot.signatureScheme,
     snapshot.signerSource,
   ]);
@@ -229,7 +229,7 @@ export default function App() {
           <p className="eyebrow">Browser Smoke Harness</p>
           <h1>`examples/smoke-web`</h1>
           <p className="hero-copy">
-            Minimal browser surface for smoke-testing `@openzeppelin/miden-multisig-client`.
+            Minimal browser surface for smoke-testing `@leviathan/multisig-client`.
             Use one browser or browser profile per cosigner session.
           </p>
         </div>
@@ -261,13 +261,13 @@ export default function App() {
               />
             </label>
             <label>
-              <span>Miden RPC endpoint</span>
+              <span>Leviathan RPC endpoint</span>
               <input
-                value={sessionForm.midenRpcEndpoint ?? ''}
+                value={sessionForm.leviathanRpcEndpoint ?? ''}
                 onChange={(event) =>
                   setSessionForm((current) => ({
                     ...current,
-                    midenRpcEndpoint: event.target.value,
+                    leviathanRpcEndpoint: event.target.value,
                   }))
                 }
               />
@@ -768,7 +768,7 @@ export default function App() {
 
 await window.smoke.initSession({
   guardianEndpoint: 'http://localhost:3000',
-  midenRpcEndpoint: 'https://rpc.devnet.miden.io',
+  leviathanRpcEndpoint: 'https://rpc.devnet.miden.io',
   signerSource: 'local',
   signatureScheme: 'falcon',
   executionMode: 'guardian_executable', // or 'self_executed' (default)

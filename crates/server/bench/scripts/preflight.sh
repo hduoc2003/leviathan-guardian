@@ -13,7 +13,7 @@ fi
 
 if ! nc -z localhost 57291 >/dev/null 2>&1; then
   if ! nc -z 0.0.0.0 57291 >/dev/null 2>&1; then
-    echo "miden node is not reachable on localhost:57291"
+    echo "leviathan node is not reachable on localhost:57291"
     exit 1
   fi
 fi

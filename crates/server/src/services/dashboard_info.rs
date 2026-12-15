@@ -695,7 +695,7 @@ mod tests {
     ) -> crate::jobs::block_watch::BlockWatchHandle {
         crate::jobs::block_watch::BlockWatchHandle {
             config: crate::block_watch::BlockWatchConfig::default(),
-            network: crate::network::NetworkType::MidenDevnet,
+            network: crate::network::NetworkType::LeviathanDevnet,
             store,
             factory: std::sync::Arc::new(
                 crate::jobs::block_watch::testing::ScriptedBlockSourceFactory::new(),
@@ -725,7 +725,7 @@ mod tests {
         };
         store
             .set_cursor(
-                crate::network::NetworkType::MidenDevnet,
+                crate::network::NetworkType::LeviathanDevnet,
                 574_040,
                 None,
                 &fence,

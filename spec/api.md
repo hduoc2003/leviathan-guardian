@@ -654,7 +654,7 @@ travels as `meta_json`):
 { "delta": {}, "commitment": "0x..." }
 ```
 
-- Miden proposal IDs are derived by the configured Miden network client from `(account_id, nonce, tx_summary)`.
+- Miden proposal IDs are derived by the configured Leviathan network client from `(account_id, nonce, tx_summary)`.
 
 ## HTTP Endpoints
 
@@ -890,7 +890,7 @@ Semantics not captured by the OpenAPI shapes:
   aggregate on `/dashboard/info` reads the same snapshot (reported as
   `aggregates_as_of`), so the two endpoints never disagree.
 - **Account detail / snapshot.** Both are decode-only views of Guardian's
-  stored state at the last-canonicalized commitment — no live Miden RPC and
+  stored state at the last-canonicalized commitment - no live Leviathan RPC and
   no cross-account joins. `has_pending_candidate: true` means the decoded
   vault may already be stale relative to the chain.
 - **Cross-cutting errors.** Every endpoint may also return `429`
@@ -1078,8 +1078,8 @@ behavior.
 | `guardian_grpc_requests_total` | counter | `service`, `method`, `code` |
 | `guardian_grpc_request_duration_seconds` | histogram | `service`, `method` |
 | `guardian_grpc_requests_in_flight` | gauge | — |
-| `guardian_miden_rpc_requests_total` | counter | `operation`, `outcome` |
-| `guardian_miden_rpc_duration_seconds` | histogram | `operation` |
+| `guardian_leviathan_rpc_requests_total` | counter | `operation`, `outcome` |
+| `guardian_leviathan_rpc_duration_seconds` | histogram | `operation` |
 | `guardian_storage_operations_total` | counter | `operation`, `outcome` |
 | `guardian_storage_operation_duration_seconds` | histogram | `operation` |
 | `guardian_execution_outcomes_total` | counter | `outcome` (`committed`/`failed`), `code` |

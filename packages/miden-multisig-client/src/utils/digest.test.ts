@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { AuthDigest } from './digest.js';
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   AccountId: {
     fromHex: vi.fn(() => ({
       prefix: () => ({ label: 'prefix' }),
@@ -34,7 +34,7 @@ describe('AuthDigest', () => {
   });
 
   it('uses the legacy 4-felt digest for account auth', async () => {
-    const { FeltArray, Rpo256 } = await import('@miden-sdk/miden-sdk');
+    const { FeltArray, Rpo256 } = await import('@leviathan-sdk/leviathan-sdk');
 
     AuthDigest.fromAccountIdWithTimestamp('0x' + 'ab'.repeat(15), 1700000000);
 
@@ -48,7 +48,7 @@ describe('AuthDigest', () => {
   });
 
   it('includes the request payload hash for request-bound auth', async () => {
-    const { Rpo256 } = await import('@miden-sdk/miden-sdk');
+    const { Rpo256 } = await import('@leviathan-sdk/leviathan-sdk');
 
     AuthDigest.fromRequest('0x' + 'ab'.repeat(15), 1700000000, {
       toBytes: () => new Uint8Array([1, 2, 3, 4]),

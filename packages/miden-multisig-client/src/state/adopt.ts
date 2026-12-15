@@ -9,7 +9,7 @@
  * state with no error.
  */
 
-import { Account, AccountId, Endpoint, RpcClient } from '@miden-sdk/miden-sdk';
+import { Account, AccountId, Endpoint, RpcClient } from '@leviathan-sdk/leviathan-sdk';
 
 import { retryRpcRead } from '../rpc/retry.js';
 import type { ResolvedRpcConfig } from '../rpc/config.js';
@@ -23,11 +23,11 @@ const ZERO_COMMITMENT = `0x${'0'.repeat(64)}`;
  * on-chain commitment to disagree with.
  */
 export async function readOnChainCommitment(
-  midenRpcEndpoint: string,
+  leviathanRpcEndpoint: string,
   accountId: AccountId,
   rpcConfig: ResolvedRpcConfig,
 ): Promise<string | null> {
-  const rpcClient = new RpcClient(new Endpoint(midenRpcEndpoint));
+  const rpcClient = new RpcClient(new Endpoint(leviathanRpcEndpoint));
 
   try {
     const accountDetails = await retryRpcRead(

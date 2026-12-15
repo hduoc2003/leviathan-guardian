@@ -68,8 +68,8 @@ Run:
 cd packages
 npm ci
 npm run build -w @openzeppelin/guardian-client
-npm test -w @openzeppelin/miden-multisig-client
-npm run build -w @openzeppelin/miden-multisig-client
+npm test -w @leviathan/multisig-client
+npm run build -w @leviathan/multisig-client
 ```
 
 ## Rust Example Surface

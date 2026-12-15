@@ -227,7 +227,7 @@ Before treating a deployment as production-ready:
   ALARM and the OK message arrive
   ([Alarm notifications](./SERVER_AWS_DEPLOY.md#alarm-notifications)).
   Self-managed deployments build alerting on their own metrics scraper.
-- Size the release sweep for your Miden node. It is on by default and spends
+- Size the release sweep for your Leviathan node. It is on by default and spends
   up to `GUARDIAN_RELEASE_SWEEP_MAX_RATE_PER_SECOND` (default 5) account visits
   per second walking unreleased accounts, each at least one node read; lower it, or set
   `GUARDIAN_RELEASE_SWEEP_ENABLED=false`, if the node has no headroom
@@ -352,7 +352,7 @@ The verification and restore procedure is in
 
 ### Startup account recovery
 
-Guardian can check its stored Miden account records against the Miden network
+Guardian can check its stored Miden account records against the Leviathan network
 when it starts, and bring a record back in line with the account's canonical
 history when the two disagree. `GUARDIAN_STARTUP_ACCOUNT_RECOVERY` selects
 the mode: `off` (the default), `dry-run` or `apply`. It needs a Guardian
@@ -399,7 +399,7 @@ that line then shows `stopped_early` and how many accounts it did not reach
 
 The check runs before the API listeners open. For each account whose stored
 record differs from its latest canonical delta, Guardian asks the configured
-Miden node for the account's current commitment. It covers accounts recorded
+Leviathan node for the account's current commitment. It covers accounts recorded
 for the configured network and accounts recorded as `local` or `devnet`, which
 is how an account registered without a network is stored.
 
@@ -442,7 +442,7 @@ like any other, and stays paused.
   budget, up to 35 seconds waiting for the recovery lease, and the final
   writes. Allow for that in any startup health check or grace period.
 - The check stops for this startup after three account checks in a row fail,
-  for example while the Miden node is unreachable.
+  for example while the Leviathan node is unreachable.
 - In `apply`, Guardian records where it stopped in
   `account_recovery_startup.resume_after`, and the next startup in `apply`
   continues from there.
@@ -677,7 +677,7 @@ behavior:
 - **0.18.3** rebuilds the server image against Debian `ca-certificates
   20250419~deb12u2`, which distrusts the compromised
   [eMudhra intermediates](https://emudhra.we-have-a-problem.com/). The server
-  trusts the system store for Miden RPC and AWS, so redeploy the new image;
+  trusts the system store for Leviathan RPC and AWS, so redeploy the new image;
   restarting a container from an older image keeps the old trust store. No
   data reset, and no SDK upgrade is needed
   ([release notes](https://github.com/OpenZeppelin/guardian/releases/tag/v0.18.3)).
@@ -698,7 +698,7 @@ behavior:
   as unauthenticated, so abandons fail until the server is upgraded. The
   release also brings:
   - **A Miden 0.18 node.** The server and the Rust SDK
-    build on Miden 0.18.0 and use the node 0.18 RPC, so move the Miden node the
+    build on Miden 0.18.0 and use the node 0.18 RPC, so move the Leviathan node the
     server reads to 0.18 before deploying this image; the server does not work
     against a 0.17 node. Node 0.18 still serves 0.17 clients, so SDKs from
     earlier releases and the TypeScript SDK (web SDK 0.17.8) keep working

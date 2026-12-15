@@ -1,4 +1,4 @@
-import { Word } from '@miden-sdk/miden-sdk';
+import { Word } from '@leviathan-sdk/leviathan-sdk';
 import type { SignatureScheme } from '../types.js';
 import { bytesToHex } from './encoding.js';
 import {

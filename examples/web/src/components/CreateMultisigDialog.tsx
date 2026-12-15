@@ -21,7 +21,7 @@ import {
 import { normalizeCommitment, truncateHex } from '@/lib/helpers';
 import { USER_PROCEDURES } from '@/lib/procedures';
 import type { OtherSigner } from '@/types';
-import type { ProcedureThreshold, ProcedureName, SignatureScheme } from '@openzeppelin/miden-multisig-client';
+import type { ProcedureThreshold, ProcedureName, SignatureScheme } from '@leviathan/multisig-client';
 import type { WalletSource } from '@/wallets/types';
 
 interface CreateMultisigDialogProps {

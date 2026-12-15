@@ -2,7 +2,7 @@ import {
   networkIdFromPrefix,
   parseAccountAddress,
   toAccountAddress,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 import { LEVIATHAN_NETWORK_PREFIX } from '@/config';
 
 export function displayAccountId(accountIdHex: string): string {

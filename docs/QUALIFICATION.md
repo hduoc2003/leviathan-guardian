@@ -3,7 +3,7 @@
 Automated end-to-end qualification of the assembled system: the shipped server
 image against a real database over real sockets, driven by both base clients
 and both multisig SDKs, with the multisig flows executing real transactions on
-public Miden networks.
+public Leviathan networks.
 
 Scope is the Miden system. The EVM surface is out of scope and the operator
 surface is still being brought in, so a green result does **not** mean every
@@ -14,7 +14,7 @@ Guardian feature works. Every result states what it does not cover.
 | Profile | External dependency | Where it runs today | Intended |
 |---|---|---|---|
 | `deterministic` | none | Manual dispatch | Required check on every non-documentation pull request |
-| `live` | a public Miden network and a funded treasury | Nightly schedule, plus manual dispatch, default branch only | Nightly, pre-release, post-publication, and reviewer opt-in |
+| `live` | a public Leviathan network and a funded treasury | Nightly schedule, plus manual dispatch, default branch only | Nightly, pre-release, post-publication, and reviewer opt-in |
 
 The live profile runs nightly. The deterministic profile is not yet a required
 check, and neither profile can follow a pull request. See
@@ -379,7 +379,7 @@ scenarios to the network still concludes successfully and claims `partial`.
 
 ### How `environment` is assigned
 
-A live run drives a public Miden network and a remote prover. Neither is under
+A live run drives a public Leviathan network and a remote prover. Neither is under
 this repository's control, and both fail in ways that read exactly like a
 scenario failing: a connection dropped mid-execution, a prover deadline, a node
 that stops answering. Calling those product defects is how a nightly stops being
@@ -728,14 +728,14 @@ under Node, not that `examples/web` or a wallet still works.
 recorded in every run's `consumer_findings` so a pass cannot quietly speak for a
 consumer who has neither.
 
-The first is module resolution. `@miden-sdk/miden-sdk` exports a native Node
+The first is module resolution. `@leviathan-sdk/leviathan-sdk` exports a native Node
 binding under the `node` condition, but that entry omits `FeltArray`,
-`NoteAndArgsArray` and `NoteArray`, which `@openzeppelin/miden-multisig-client`
+`NoteAndArgsArray` and `NoteArray`, which `@leviathan/multisig-client`
 imports at 27 call sites, so a plain `import` fails on `FeltArray is not a
 constructor`. The suite aliases the package to its browser WASM build
 (`dist/st/index.js`).
 
-The second is transport. The Miden RPC and prover endpoints sit behind a load
+The second is transport. The Leviathan RPC and prover endpoints sit behind a load
 balancer whose gRPC target group accepts HTTP/2 only, while Node's built-in
 fetch is HTTP/1.1. The balancer answers HTTP 464 with no headers, which the
 gRPC-web client reports as `missing content-type header in gRPC response`.

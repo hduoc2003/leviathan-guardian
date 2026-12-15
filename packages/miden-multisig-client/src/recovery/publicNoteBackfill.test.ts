@@ -8,7 +8,7 @@ const { mockSyncNotes, mockGetNotesById, mockGetBlockHeaderByNumber } = vi.hoist
   mockGetBlockHeaderByNumber: vi.fn(),
 }));
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   InputNoteState: {
     Expected: 0,
     Unverified: 1,
@@ -55,7 +55,7 @@ vi.mock('@miden-sdk/miden-sdk', () => ({
 }));
 
 
-const MIDEN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
+const LEVIATHAN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
 const ACCOUNT_ID = `0x${'7b'.repeat(15)}`;
 
 const NOTE_ID_1 = `0x${'11'.repeat(32)}`;
@@ -182,7 +182,7 @@ describe('backfillPublicNotesByTag', () => {
   function run(overrides: Partial<BackfillPublicNotesOptions> = {}) {
     return backfillPublicNotesByTag(mockMidenClient as never, {
       accountId: ACCOUNT_ID,
-      midenRpcEndpoint: MIDEN_RPC_ENDPOINT,
+      leviathanRpcEndpoint: LEVIATHAN_RPC_ENDPOINT,
       ...overrides,
     });
   }

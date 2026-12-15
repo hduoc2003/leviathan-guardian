@@ -70,15 +70,15 @@ changes and first-time stack setup.
 
 The **AWS Deploy** workflow (`.github/workflows/aws-deploy.yml`) deploys a
 published GHCR version to a Guardian stack without local AWS credentials or
-Terraform state. GitHub environments are named after the Miden network they
+Terraform state. GitHub environments are named after the Leviathan network they
 serve and map onto AWS stacks through environment variables, so stack names and
 infrastructure profiles stay explicit settings rather than being inferred from
 the environment name:
 
 | Environment | Network | Stack (`STACK_NAME`) | Profile | Hostname |
 |---|---|---|---|---|
-| `devnet` | MidenDevnet | `guardian` | dev | `guardian-devnet.openzeppelin.com` |
-| `testnet` | MidenTestnet | `guardian-prod` | prod | `guardian-testnet.openzeppelin.com` |
+| `devnet` | devnet | `guardian` | dev | `guardian-devnet.openzeppelin.com` |
+| `testnet` | testnet | `guardian-prod` | prod | `guardian-testnet.openzeppelin.com` |
 
 Run it from the Actions tab with:
 
@@ -157,11 +157,11 @@ set -a && source .env && set +a
 # Optional: build/deploy ARM64 instead of X86_64
 # export CPU_ARCHITECTURE=ARM64
 
-# Miden network the server runs against. The server requires this at startup;
-# the deploy script passes MidenTestnet unless you override it here. It must
-# match the stack below: MidenDevnet for guardian-devnet, MidenTestnet for
+# Leviathan network the server runs against. The server requires this at startup;
+# the deploy script passes testnet unless you override it here. It must
+# match the stack below: devnet for guardian-devnet, testnet for
 # guardian-testnet.
-export GUARDIAN_NETWORK_TYPE=MidenDevnet
+export GUARDIAN_NETWORK_TYPE=devnet
 
 # Optional: allow dashboard operators and let Terraform create the secret
 # export GUARDIAN_OPERATOR_PUBLIC_KEYS_JSON='["0x<alice-falcon-public-key>","0x<bob-falcon-public-key>"]'
@@ -231,8 +231,8 @@ aws_region = "us-east-1"
 # rds_allocated_storage = 50
 # rds_max_allocated_storage = 200
 
-# Optional: Miden network for the server runtime
-# server_network_type = "MidenDevnet"
+# Optional: Leviathan network for the server runtime
+# server_network_type = "devnet"
 
 # Optional: dashboard operator Falcon public keys managed by Terraform
 # guardian_operator_public_keys = [
@@ -676,7 +676,7 @@ exposes no knobs for a routable bind address.
   possible follow-up.
 - Terraform creates a CloudWatch **dashboard** named `<stack>-server` (request
   volume, error rate, latency, proposal/delta lifecycle, canonicalization
-  health, storage and DB-pool health, Miden RPC, ECS CPU/memory/tasks, Guardian
+  health, storage and DB-pool health, Leviathan RPC, ECS CPU/memory/tasks, Guardian
   execution) and
   these **alarms**:
 
@@ -687,7 +687,7 @@ exposes no knobs for a routable bind address.
 | `<stack>-http-latency` | Average HTTP latency exceeds `alarm_latency_threshold_seconds` (default 1s) for 15 min. Fleet average across all routes — continuous ALB health-check probes dilute it on low-traffic stacks, so treat it as a sustained-degradation signal |
 | `<stack>-alb-p99-latency` | ALB p99 `TargetResponseTime` exceeds `alarm_p99_latency_threshold_seconds` (default 2s) for 15 min. Health checks are excluded, so it catches slow tails that the fleet average hides |
 | `<stack>-canonicalization-failures` | Canonicalization passes (full, fast, or reconcile) report `error` or `partial` (some accounts failed) outcomes for 10 min |
-| `<stack>-execution-failures` | More than `alarm_execution_failures_threshold` (default 1) executions in a 5-minute period fail with an operator-side code (`GUARDIAN_EXECUTION_PROVING_FAILED`, `NODE_UNAVAILABLE`, `CHAIN_INCONSISTENT`, `SEALING_FAILED`, `ACKNOWLEDGEMENT_FAILED`): check the prover, the Miden node and the acknowledgement signer. Failures caused by the proposal or its signers are not counted |
+| `<stack>-execution-failures` | More than `alarm_execution_failures_threshold` (default 1) executions in a 5-minute period fail with an operator-side code (`GUARDIAN_EXECUTION_PROVING_FAILED`, `NODE_UNAVAILABLE`, `CHAIN_INCONSISTENT`, `SEALING_FAILED`, `ACKNOWLEDGEMENT_FAILED`): check the prover, the Leviathan node and the acknowledgement signer. Failures caused by the proposal or its signers are not counted |
 | `<stack>-execution-observation-outage` | Guardian could not observe the chain for a submitted execution for more than `alarm_execution_observation_outage_threshold_seconds` (default 300 s); the account stays reserved meanwhile |
 | `<stack>-execution-reservation-age` | The oldest active execution reservation is older than `alarm_execution_reservation_age_threshold_seconds` (default 1800 s, above 256 blocks plus the lease); the account cannot start another execution until it is released. Raise it with the lease or the expiration horizon |
 | `<stack>-module-circuit-open` | Only with `guardian_modules_config` set. A policy module's circuit has been open for 10 minutes: its accounts follow `on_error` (fail-closed instances refuse, fail-open ones skip the module). See the [policy modules runbook](./runbooks/policy-modules.md) |
@@ -1074,7 +1074,7 @@ state rebuilds share the task's reconstruction slots (half its vCPU) with
 `push_delta`. With the default `GUARDIAN_CANONICALIZATION_REBUILD_ADMISSION=auto`
 the worker uses every slot but one, so draining `N` concurrent candidates
 takes about `N x rebuild time / (vCPU / 2 - 1)` (at least one slot), before
-Miden RPC and block inclusion. On 2 and 4 vCPU tasks that is one rebuild at a
+Leviathan RPC and block inclusion. On 2 and 4 vCPU tasks that is one rebuild at a
 time. For 100 concurrent candidates within the 30 s target:
 
 | Rebuild time | 2 or 4 vCPU | 8 vCPU | 16 vCPU |

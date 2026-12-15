@@ -508,10 +508,18 @@ mod tests {
     #[tokio::test]
     async fn the_cursor_only_moves_forward_and_per_network() {
         let store = InMemoryBlockWatchStore::new();
-        assert_eq!(store.cursor(NetworkType::MidenDevnet).await.unwrap(), None);
+        assert_eq!(
+            store.cursor(NetworkType::LeviathanDevnet).await.unwrap(),
+            None
+        );
         assert_eq!(
             store
-                .set_cursor(NetworkType::MidenDevnet, 10, Some("0xgenesis"), &fence())
+                .set_cursor(
+                    NetworkType::LeviathanDevnet,
+                    10,
+                    Some("0xgenesis"),
+                    &fence()
+                )
                 .await
                 .unwrap(),
             CursorWrite::Advanced
@@ -519,7 +527,7 @@ mod tests {
         for stale in [10, 9] {
             assert_eq!(
                 store
-                    .set_cursor(NetworkType::MidenDevnet, stale, None, &fence())
+                    .set_cursor(NetworkType::LeviathanDevnet, stale, None, &fence())
                     .await
                     .unwrap(),
                 CursorWrite::NotForward
@@ -527,28 +535,31 @@ mod tests {
         }
         // A write that does not name the chain keeps the recorded one.
         store
-            .set_cursor(NetworkType::MidenDevnet, 11, None, &fence())
+            .set_cursor(NetworkType::LeviathanDevnet, 11, None, &fence())
             .await
             .unwrap();
         assert_eq!(
-            store.cursor(NetworkType::MidenDevnet).await.unwrap(),
+            store.cursor(NetworkType::LeviathanDevnet).await.unwrap(),
             Some(Cursor {
                 last_block: 11,
                 genesis: Some("0xgenesis".into())
             })
         );
-        assert_eq!(store.cursor(NetworkType::MidenTestnet).await.unwrap(), None);
+        assert_eq!(
+            store.cursor(NetworkType::LeviathanTestnet).await.unwrap(),
+            None
+        );
 
         // A reset chain moves the cursor back, onto the new chain.
         assert_eq!(
             store
-                .reset_cursor(NetworkType::MidenDevnet, 3, Some("0xnew"), &fence())
+                .reset_cursor(NetworkType::LeviathanDevnet, 3, Some("0xnew"), &fence())
                 .await
                 .unwrap(),
             CursorWrite::Advanced
         );
         assert_eq!(
-            store.cursor(NetworkType::MidenDevnet).await.unwrap(),
+            store.cursor(NetworkType::LeviathanDevnet).await.unwrap(),
             Some(Cursor {
                 last_block: 3,
                 genesis: Some("0xnew".into())
@@ -561,13 +572,16 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("guardian_block_watch_{}", uuid::Uuid::new_v4()));
         let store = InMemoryBlockWatchStore::persistent(dir.clone()).unwrap();
-        assert_eq!(store.cursor(NetworkType::MidenLocal).await.unwrap(), None);
+        assert_eq!(
+            store.cursor(NetworkType::LeviathanLocal).await.unwrap(),
+            None
+        );
         store
-            .set_cursor(NetworkType::MidenLocal, 41, Some("0xgenesis"), &fence())
+            .set_cursor(NetworkType::LeviathanLocal, 41, Some("0xgenesis"), &fence())
             .await
             .unwrap();
         store
-            .set_cursor(NetworkType::MidenLocal, 42, None, &fence())
+            .set_cursor(NetworkType::LeviathanLocal, 42, None, &fence())
             .await
             .unwrap();
         store
@@ -577,7 +591,7 @@ mod tests {
 
         let restarted = InMemoryBlockWatchStore::persistent(dir.clone()).unwrap();
         assert_eq!(
-            restarted.cursor(NetworkType::MidenLocal).await.unwrap(),
+            restarted.cursor(NetworkType::LeviathanLocal).await.unwrap(),
             Some(Cursor {
                 last_block: 42,
                 genesis: Some("0xgenesis".into())
@@ -610,16 +624,19 @@ mod tests {
         std::fs::write(&dir, b"not a directory").unwrap();
         assert!(
             store
-                .set_cursor(NetworkType::MidenLocal, 41, Some("0xgenesis"), &fence())
+                .set_cursor(NetworkType::LeviathanLocal, 41, Some("0xgenesis"), &fence())
                 .await
                 .is_err()
         );
-        assert_eq!(store.cursor(NetworkType::MidenLocal).await.unwrap(), None);
+        assert_eq!(
+            store.cursor(NetworkType::LeviathanLocal).await.unwrap(),
+            None
+        );
 
         std::fs::remove_file(&dir).unwrap();
         assert_eq!(
             store
-                .set_cursor(NetworkType::MidenLocal, 41, Some("0xgenesis"), &fence())
+                .set_cursor(NetworkType::LeviathanLocal, 41, Some("0xgenesis"), &fence())
                 .await
                 .unwrap(),
             CursorWrite::Advanced,
@@ -628,7 +645,7 @@ mod tests {
         let restarted = InMemoryBlockWatchStore::persistent(dir.clone()).unwrap();
         assert_eq!(
             restarted
-                .cursor(NetworkType::MidenLocal)
+                .cursor(NetworkType::LeviathanLocal)
                 .await
                 .unwrap()
                 .map(|cursor| cursor.last_block),
@@ -644,12 +661,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("cursor.json"),
-            br#"{"MidenDevnet":{"last_block":7,"updated_at":"2026-11-02T00:00:00Z"}}"#,
+            br#"{"LeviathanDevnet":{"last_block":7,"updated_at":"2026-11-02T00:00:00Z"}}"#,
         )
         .unwrap();
         let store = InMemoryBlockWatchStore::persistent(dir).unwrap();
         assert_eq!(
-            store.cursor(NetworkType::MidenDevnet).await.unwrap(),
+            store.cursor(NetworkType::LeviathanDevnet).await.unwrap(),
             Some(Cursor {
                 last_block: 7,
                 genesis: None

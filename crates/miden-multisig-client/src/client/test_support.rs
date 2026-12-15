@@ -117,7 +117,7 @@ pub(crate) async fn offline_client(
 }
 
 /// Fully offline MultisigClient with `node` injected into both the inner
-/// Miden client and the direct node channel, so node-backed primitives and
+/// Leviathan client and the direct node channel, so node-backed primitives and
 /// store syncs see the same mock chain.
 pub(crate) async fn offline_client_with_node(dir: &Path, node: Arc<MockRpcApi>) -> MultisigClient {
     offline_client_with_node_parts(dir, node).await.0

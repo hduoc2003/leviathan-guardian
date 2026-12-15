@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { secp256k1 } from '@noble/curves/secp256k1';
-import { Word } from '@miden-sdk/miden-sdk';
+import { Word } from '@leviathan-sdk/leviathan-sdk';
 import { hashTypedData } from 'viem';
 import { bytesToHex, hexToBytes } from './encoding.js';
 import { guardianLookupTypedData, guardianRequestTypedData, midenTransactionTypedData, typedDataDigest } from './eip712.js';

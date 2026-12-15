@@ -103,8 +103,8 @@ pub enum MultisigError {
         last_observed: Option<Box<guardian_client::ProposalExecution>>,
     },
 
-    /// Miden client error.
-    #[error("miden client error: {0}")]
+    /// Leviathan client error.
+    #[error("Leviathan client error: {0}")]
     MidenClient(String),
 
     /// A proposal's `bound_block_num` names a block other than the one its
@@ -149,11 +149,11 @@ pub enum MultisigError {
     )]
     BoundBlockNotDeclared { bound_block_num: BlockNumber },
 
-    /// The Miden client synced, and its node still has not produced the block
+    /// The Leviathan client synced, and its node still has not produced the block
     /// a proposal binds, so the proposal cannot execute at this client's tip
     /// yet. Worth retrying once the node catches up.
     #[error(
-        "the Miden client synced to block {synced}, below block {bound_block_num} the proposal \
+        "the Leviathan client synced to block {synced}, below block {bound_block_num} the proposal \
          binds; its node has not reached that block yet"
     )]
     ChainBehindBoundBlock {
@@ -161,15 +161,15 @@ pub enum MultisigError {
         bound_block_num: BlockNumber,
     },
 
-    /// Miden client error retaining the concrete source and its RPC status.
-    #[error("miden client error: {message}")]
+    /// Leviathan client error retaining the concrete source and its RPC status.
+    #[error("Leviathan client error: {message}")]
     MidenClientSource {
         message: String,
         #[source]
         source: Box<miden_client::ClientError>,
     },
 
-    /// Direct Miden RPC error with call-site context, retaining the typed
+    /// Direct Leviathan RPC error with call-site context, retaining the typed
     /// status.
     #[error("miden RPC error: {message}")]
     MidenRpcSource {
@@ -186,7 +186,7 @@ pub enum MultisigError {
     #[error("transaction execution failed: {0}")]
     TransactionExecution(String),
 
-    /// Transaction-stage Miden client failure retaining the typed source.
+    /// Transaction-stage Leviathan client failure retaining the typed source.
     /// Never used for retry decisions — execution stages run once — but the
     /// typed status survives for caller diagnostics.
     #[error("transaction execution failed: {message}")]
@@ -354,7 +354,7 @@ impl MultisigError {
         }
     }
 
-    /// Wraps a Miden client failure with call-site context while retaining the
+    /// Wraps a Leviathan client failure with call-site context while retaining the
     /// typed source for classification. The message flattens the cause chain so
     /// a plain `Display` render still names the underlying failure.
     pub(crate) fn miden_client_with_context(
@@ -367,7 +367,7 @@ impl MultisigError {
         }
     }
 
-    /// Wraps a direct Miden RPC failure with call-site context while
+    /// Wraps a direct Leviathan RPC failure with call-site context while
     /// retaining the typed source for classification. The message flattens the
     /// cause chain so a plain `Display` render still names the gRPC status.
     pub(crate) fn miden_rpc_with_context(context: impl AsRef<str>, err: RpcError) -> Self {
@@ -377,7 +377,7 @@ impl MultisigError {
         }
     }
 
-    /// Wraps a transaction-stage Miden client failure with call-site context
+    /// Wraps a transaction-stage Leviathan client failure with call-site context
     /// while retaining the typed source. The message flattens the cause chain
     /// so a plain `Display` render still names the underlying failure.
     pub(crate) fn transaction_execution_with_context(
@@ -391,7 +391,7 @@ impl MultisigError {
     }
 
     /// Returns the typed gRPC failure kind when this error originated from a
-    /// Miden RPC request.
+    /// Leviathan RPC request.
     pub fn miden_rpc_kind(&self) -> Option<&GrpcError> {
         match self {
             Self::MidenClientSource { source, .. } => rpc_kind_from_client_error(source),

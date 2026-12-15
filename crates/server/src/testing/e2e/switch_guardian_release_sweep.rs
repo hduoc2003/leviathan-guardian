@@ -301,7 +301,7 @@ impl UnannouncedSwitch {
         publish: bool,
         transactions: &[(u32, String, String)],
     ) {
-        let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+        let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
         let mut integration_client = IntegrationMockNetworkClient::new(miden_client);
         integration_client.register_account(self.account_id_hex.clone(), commitment_hex(on_chain));
         if publish {
@@ -714,7 +714,7 @@ async fn unannounced_switch_for(account_type: AccountType) -> UnannouncedSwitch 
     // Onboard the PRE-switch state while the chain is still at it (the
     // integration client learns the account at configure time), so the
     // chain view can be re-pointed afterwards without a candidate.
-    let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+    let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
     fixture.state.network_client = Arc::new(IntegrationMockNetworkClient::new(miden_client));
     let creds = fixture.credentials();
     configure_account(

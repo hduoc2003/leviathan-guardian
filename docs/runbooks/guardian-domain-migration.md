@@ -10,8 +10,8 @@ redirect.
 
 | Deployment | Network | Canonical `SUBDOMAIN` | Temporary `ALIAS_SUBDOMAIN` |
 |---|---|---|---|
-| Devnet | `MidenDevnet` | `guardian-devnet` | `guardian-stg` |
-| Testnet | `MidenTestnet` | `guardian-testnet` | `guardian` |
+| Devnet | `LeviathanDevnet` | `guardian-devnet` | `guardian-stg` |
+| Testnet | `LeviathanTestnet` | `guardian-testnet` | `guardian` |
 
 The ACM certificate configured through `ACM_CERTIFICATE_ARN` must cover both
 names, or the legacy hostname's certificate must be supplied separately through
@@ -22,8 +22,8 @@ names, or the legacy hostname's certificate must be supplied separately through
 Load shared credentials and deployment settings from `.env`, then override every
 value that identifies the stack. Do not rely on the current values in `.env`
 when selecting a state file manually. The `GUARDIAN_NETWORK_TYPE` exports pin
-the network each stack already runs (the hosted devnet stack runs `MidenDevnet`,
-the testnet stack `MidenTestnet`) so a stale `.env` value cannot switch the
+the network each stack already runs (the hosted devnet stack runs `LeviathanDevnet`,
+the testnet stack `LeviathanTestnet`) so a stale `.env` value cannot switch the
 server's network inside this domain-only apply. Both hosted records are already
 Cloudflare-proxied, so the export blocks also pin `CLOUDFLARE_PROXIED=true` to
 prevent this migration from changing their proxy mode.
@@ -36,7 +36,7 @@ set -a && source .env && set +a
 export AWS_REGION=us-east-1
 export STACK_NAME=guardian-prod
 export DEPLOY_STAGE=prod
-export GUARDIAN_NETWORK_TYPE=MidenTestnet
+export GUARDIAN_NETWORK_TYPE=LeviathanTestnet
 export DOMAIN_NAME=openzeppelin.com
 export SUBDOMAIN=guardian-testnet
 export ALIAS_SUBDOMAIN=guardian
@@ -53,7 +53,7 @@ set -a && source .env && set +a
 export AWS_REGION=us-east-1
 export STACK_NAME=guardian
 export DEPLOY_STAGE=dev
-export GUARDIAN_NETWORK_TYPE=MidenDevnet
+export GUARDIAN_NETWORK_TYPE=LeviathanDevnet
 export DOMAIN_NAME=openzeppelin.com
 export SUBDOMAIN=guardian-devnet
 export ALIAS_SUBDOMAIN=guardian-stg

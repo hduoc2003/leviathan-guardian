@@ -1,5 +1,5 @@
-import { AuthSecretKey, MidenClient } from '@miden-sdk/miden-sdk';
-import { EcdsaSigner, FalconSigner } from '@openzeppelin/miden-multisig-client';
+import { AuthSecretKey, LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
+import { EcdsaSigner, FalconSigner } from '@leviathan/multisig-client';
 import type { SignerInfo } from './types';
 
 function deleteDatabase(name: string): Promise<void> {
@@ -56,7 +56,7 @@ function prefersLocalProver(): boolean {
   return prover?.trim().toLowerCase() === 'local';
 }
 
-const MIDEN_RPC_SHORTHANDS: Record<string, string> = {
+const LEVIATHAN_RPC_SHORTHANDS: Record<string, string> = {
   local: 'http://localhost:57291',
   localhost: 'http://localhost:57291',
   devnet: 'https://rpc.devnet.miden.io',
@@ -71,13 +71,13 @@ const MIDEN_RPC_SHORTHANDS: Record<string, string> = {
  * Resolve once and pass the result to both `createMidenClient` and the
  * multisig SDK, whose direct chain reads need a full URL.
  */
-export function resolveMidenRpcUrl(rpcUrl: string): string {
+export function resolveLeviathanRpcUrl(rpcUrl: string): string {
   const trimmed = rpcUrl.trim();
-  return MIDEN_RPC_SHORTHANDS[trimmed.toLowerCase()] ?? trimmed;
+  return LEVIATHAN_RPC_SHORTHANDS[trimmed.toLowerCase()] ?? trimmed;
 }
 
 /**
- * Creates the Miden client with `useWorker: false`: in worker mode, transactions
+ * Creates the Leviathan client with `useWorker: false`: in worker mode, transactions
  * execute and apply in a Web Worker that never sees the account state the
  * multisig SDK loads or syncs from GUARDIAN
  * (https://github.com/0xMiden/web-sdk/issues/441).
@@ -85,13 +85,13 @@ export function resolveMidenRpcUrl(rpcUrl: string): string {
 export async function createMidenClient(
   rpcUrl: string,
   storeName = 'MidenClientDB',
-): Promise<MidenClient> {
-  const resolvedRpcUrl = resolveMidenRpcUrl(rpcUrl);
+): Promise<LeviathanClient> {
+  const resolvedRpcUrl = resolveLeviathanRpcUrl(rpcUrl);
   const normalizedRpcUrl = resolvedRpcUrl.toLowerCase();
   const useLocalProver = prefersLocalProver();
-  if (normalizedRpcUrl === MIDEN_RPC_SHORTHANDS.devnet) {
+  if (normalizedRpcUrl === LEVIATHAN_RPC_SHORTHANDS.devnet) {
     if (useLocalProver) {
-      return MidenClient.create({
+      return LeviathanClient.create({
         rpcUrl: resolvedRpcUrl,
         noteTransportUrl: 'devnet',
         proverUrl: 'local',
@@ -100,12 +100,12 @@ export async function createMidenClient(
         useWorker: false,
       });
     }
-    return MidenClient.createDevnet({ rpcUrl: resolvedRpcUrl, storeName, useWorker: false });
+    return LeviathanClient.createDevnet({ rpcUrl: resolvedRpcUrl, storeName, useWorker: false });
   }
 
-  if (normalizedRpcUrl === MIDEN_RPC_SHORTHANDS.testnet) {
+  if (normalizedRpcUrl === LEVIATHAN_RPC_SHORTHANDS.testnet) {
     if (useLocalProver) {
-      return MidenClient.create({
+      return LeviathanClient.create({
         rpcUrl: resolvedRpcUrl,
         noteTransportUrl: 'testnet',
         proverUrl: 'local',
@@ -114,11 +114,11 @@ export async function createMidenClient(
         useWorker: false,
       });
     }
-    return MidenClient.createTestnet({ rpcUrl: resolvedRpcUrl, storeName, useWorker: false });
+    return LeviathanClient.createTestnet({ rpcUrl: resolvedRpcUrl, storeName, useWorker: false });
   }
 
-  if (normalizedRpcUrl === MIDEN_RPC_SHORTHANDS.cedar) {
-    return MidenClient.create({
+  if (normalizedRpcUrl === LEVIATHAN_RPC_SHORTHANDS.cedar) {
+    return LeviathanClient.create({
       rpcUrl: resolvedRpcUrl,
       noteTransportUrl: 'https://transport.cedar.miden.io',
       proverUrl: useLocalProver ? 'local' : 'https://tx-prover.cedar.miden.io',
@@ -128,8 +128,8 @@ export async function createMidenClient(
     });
   }
 
-  if (normalizedRpcUrl === MIDEN_RPC_SHORTHANDS.mainnet) {
-    return MidenClient.create({
+  if (normalizedRpcUrl === LEVIATHAN_RPC_SHORTHANDS.mainnet) {
+    return LeviathanClient.create({
       rpcUrl: resolvedRpcUrl,
       noteTransportUrl: 'https://transport.mainnet.miden.io',
       proverUrl: useLocalProver ? 'local' : 'https://tx-prover.mainnet.miden.io',
@@ -139,9 +139,9 @@ export async function createMidenClient(
     });
   }
 
-  return MidenClient.create({
+  return LeviathanClient.create({
     rpcUrl: resolvedRpcUrl,
-    proverUrl: normalizedRpcUrl === MIDEN_RPC_SHORTHANDS.local ? 'local' : undefined,
+    proverUrl: normalizedRpcUrl === LEVIATHAN_RPC_SHORTHANDS.local ? 'local' : undefined,
     storeName,
     autoSync: true,
     useWorker: false,

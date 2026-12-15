@@ -13,7 +13,7 @@ name: AWS Deploy
 # the rollout. AWS access uses GitHub OIDC with role chaining only; no
 # long-lived keys.
 #
-# GitHub environments are named after the Miden network they serve (devnet,
+# GitHub environments are named after the Leviathan network they serve (devnet,
 # testnet, eventually mainnet) and map onto AWS stacks through variables, so the
 # infrastructure profile is never inferred from the environment name. Each
 # environment must restrict deployment branches to `main` (otherwise a dispatch

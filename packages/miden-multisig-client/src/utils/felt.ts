@@ -1,4 +1,4 @@
-import { Felt, FeltArray, Rpo256, type Word } from '@miden-sdk/miden-sdk';
+import { Felt, FeltArray, Rpo256, type Word } from '@leviathan-sdk/leviathan-sdk';
 
 /**
  * Goldilocks field order (`2^64 - 2^32 + 1`), matching `Felt::ORDER` in

@@ -55,7 +55,7 @@ pub async fn cosign(
 
     std::fs::create_dir_all(account_dir)?;
     let builder = MultisigClient::builder()
-        .miden_endpoint(endpoint(network))
+        .leviathan_endpoint(endpoint(network))
         .guardian_endpoint(guardian_endpoint)
         .account_dir(account_dir);
 
@@ -128,8 +128,8 @@ pub async fn cosign_with_typescript(request: TypescriptCosign) -> anyhow::Result
         .env("QUAL_HTTP_ENDPOINT", &request.guardian_http_endpoint)
         .env("QUAL_NETWORK", request.network.as_str())
         .env(
-            "QUAL_MIDEN_RPC_ENDPOINT",
-            std::env::var("QUAL_MIDEN_RPC_ENDPOINT")
+            "QUAL_LEVIATHAN_RPC_ENDPOINT",
+            std::env::var("QUAL_LEVIATHAN_RPC_ENDPOINT")
                 .unwrap_or_else(|_| format!("https://rpc.{}.miden.io", request.network.as_str())),
         )
         .output()

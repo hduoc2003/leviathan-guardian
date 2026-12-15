@@ -11,12 +11,12 @@ async fn test_fetch_account_commitment_from_devnet() {
         return;
     }
 
-    let _client = MidenNetworkClient::from_network(NetworkType::MidenDevnet)
+    let _client = MidenNetworkClient::from_network(NetworkType::LeviathanDevnet)
         .await
-        .expect("Failed to create Miden network client");
+        .expect("Failed to create Leviathan network client");
 
     // Also perform a direct RPC call to assert connectivity
-    let endpoint = NetworkType::MidenDevnet.rpc_endpoint();
+    let endpoint = NetworkType::LeviathanDevnet.rpc_endpoint();
     let rpc_client = miden_rpc_client::MidenRpcClient::connect(endpoint)
         .await
         .expect("Failed to connect RPC client");

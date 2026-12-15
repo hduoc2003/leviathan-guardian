@@ -116,7 +116,7 @@ fn prove(
 
 #[tokio::test]
 async fn rejects_incomplete_history_and_commitment_mismatches() {
-    let network = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+    let network = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
     let scheme = SignatureScheme::Ecdsa;
     let account = build_guarded_multisig_account(
         [25; 32],
@@ -162,7 +162,7 @@ async fn rejects_incomplete_history_and_commitment_mismatches() {
 
 #[tokio::test]
 async fn rebuilds_the_signer_set_under_each_scheme() {
-    let network = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+    let network = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
     let signer = Word::from([1, 2, 3, 4_u32]);
     let commitments = vec![signer.into_hex()];
     let cases = [
@@ -315,7 +315,7 @@ fn a_proposal_review_keeps_what_the_restored_signers_proposed_or_approved() {
 
 #[tokio::test]
 async fn partial_history_fixture_cannot_rebuild_a_missing_base() {
-    let network = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+    let network = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
     let delta: DeltaObject = serde_json::from_str(crate::testing::fixtures::DELTA_1_JSON).unwrap();
     let summary = TransactionSummary::from_json(&delta.delta_payload).unwrap();
     assert!(summary.account_delta().code().is_empty());
@@ -353,7 +353,7 @@ async fn account_recovery_restores_verified_state_once_and_preserves_encrypted_e
         .unwrap()
         .unwrap();
     let chain = Arc::new(IntegrationMockNetworkClient::new(
-        MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal),
+        MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal),
     ));
     let state = create_test_app_state_with_mocks(storage.clone(), chain.clone(), metadata.clone());
     let scheme = SignatureScheme::Ecdsa;

@@ -3,7 +3,7 @@ import {
   FeltArray,
   Rpo256,
   type Word,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 
 export class RpoRandomCoin {
   private readonly seed: Word;

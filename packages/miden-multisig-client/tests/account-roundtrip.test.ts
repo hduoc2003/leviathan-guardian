@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { beforeAll, describe, expect, it } from 'vitest';
 
-import { Account } from '@miden-sdk/miden-sdk';
+import { Account } from '@leviathan-sdk/leviathan-sdk';
 
 import { AccountInspector } from '../src/inspector.js';
 

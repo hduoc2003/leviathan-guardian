@@ -65,7 +65,7 @@ cargo test -p miden-multisig-client
 cd packages
 npm ci
 npm run build -w @openzeppelin/guardian-client
-npm test -w @openzeppelin/miden-multisig-client
+npm test -w @leviathan/multisig-client
 ```
 
 Then expand as needed:

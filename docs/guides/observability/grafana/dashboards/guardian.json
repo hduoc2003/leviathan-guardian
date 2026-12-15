@@ -908,7 +908,7 @@
     },
     {
       "type": "row",
-      "title": "Miden RPC \u2014 upstream chain node",
+      "title": "Leviathan RPC \u2014 upstream chain node",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -922,7 +922,7 @@
     {
       "type": "timeseries",
       "title": "RPC rate by operation / outcome",
-      "description": "Outbound calls to the Miden node \u2014 the dependency the server's availability hangs on.",
+      "description": "Outbound calls to the Leviathan node \u2014 the dependency the server's availability hangs on.",
       "datasource": {
         "type": "prometheus",
         "uid": "guardian-prometheus"
@@ -964,7 +964,7 @@
             "type": "prometheus",
             "uid": "guardian-prometheus"
           },
-          "expr": "sum by (operation, outcome) (rate(guardian_miden_rpc_requests_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "sum by (operation, outcome) (rate(guardian_leviathan_rpc_requests_total{instance=~\"$instance\"}[$__rate_interval]))",
           "refId": "A",
           "legendFormat": "{{operation}} \u00b7 {{outcome}}"
         }
@@ -1015,7 +1015,7 @@
             "type": "prometheus",
             "uid": "guardian-prometheus"
           },
-          "expr": "sum by (operation) (rate(guardian_miden_rpc_requests_total{instance=~\"$instance\",outcome=\"error\"}[$__rate_interval]))",
+          "expr": "sum by (operation) (rate(guardian_leviathan_rpc_requests_total{instance=~\"$instance\",outcome=\"error\"}[$__rate_interval]))",
           "refId": "A",
           "legendFormat": "{{operation}}"
         }
@@ -1066,7 +1066,7 @@
             "type": "prometheus",
             "uid": "guardian-prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(guardian_miden_rpc_duration_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(guardian_leviathan_rpc_duration_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
           "refId": "A",
           "legendFormat": "{{operation}}"
         }

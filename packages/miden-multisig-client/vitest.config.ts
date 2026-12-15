@@ -8,12 +8,12 @@ import { defineConfig } from 'vitest/config';
 // `FeltArray`. Alias the bare specifier to the WASM single-thread entry and
 // initialize its module in `setupFiles`.
 const require = createRequire(import.meta.url);
-const midenSdkRoot = dirname(require.resolve('@miden-sdk/miden-sdk/package.json'));
+const midenSdkRoot = dirname(require.resolve('@leviathan-sdk/leviathan-sdk/package.json'));
 const midenWasmEntry = join(midenSdkRoot, 'dist/st/index.js');
 
 export default defineConfig({
   resolve: {
-    alias: [{ find: /^@miden-sdk\/miden-sdk$/, replacement: midenWasmEntry }],
+    alias: [{ find: /^@leviathan-sdk\/leviathan-sdk$/, replacement: midenWasmEntry }],
   },
   test: {
     globals: true,

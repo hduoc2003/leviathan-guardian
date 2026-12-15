@@ -3,7 +3,7 @@
 Automated end-to-end qualification of the assembled Guardian system: the
 shipped server image against a real database over real sockets, driven by both
 base clients and both multisig SDKs, with the multisig flows executing real
-transactions on public Miden networks.
+transactions on public Leviathan networks.
 
 Start with [`docs/QUALIFICATION.md`](../docs/QUALIFICATION.md): what the suite
 covers, how to set up an environment, how to run each profile, how to read a
@@ -73,7 +73,7 @@ QUAL_OUT_DIR=/tmp/nc QUAL_RUN_ID=nc-1 \
 Run a control, confirm the named verdict, then revert and confirm the run
 passes again. A control that fails in both directions proves nothing.
 
-The candidate-queue controls were run against a local Miden node, since devnet
+The candidate-queue controls were run against a local Leviathan node, since devnet
 had moved past the pinned client when they were added, with the server built
 from the branch, and each passed again once reverted.
 

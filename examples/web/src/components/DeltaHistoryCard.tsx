@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import type { HistoryEntry, Multisig } from '@openzeppelin/miden-multisig-client';
+import type { HistoryEntry, Multisig } from '@leviathan/multisig-client';
 import { displayAccountId } from '@/lib/accountAddress';
 
 const PAGE_SIZE = 10;

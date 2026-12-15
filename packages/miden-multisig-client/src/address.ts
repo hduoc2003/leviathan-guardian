@@ -1,4 +1,4 @@
-import { AccountId, Address, NetworkId } from '@miden-sdk/miden-sdk';
+import { AccountId, Address, NetworkId } from '@leviathan-sdk/leviathan-sdk';
 
 /** The network a bech32 prefix names, such as `mtst` or `mdev`. */
 export function networkIdFromPrefix(prefix: string): NetworkId {

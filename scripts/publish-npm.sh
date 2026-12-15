@@ -16,6 +16,7 @@ set -euo pipefail
 # Consumers must map the scope to this registry, otherwise npm looks for these
 # versions on public npm and fails:
 #   @openzeppelin:registry=https://git.softly.com/api/packages/leviathan/npm/
+#   @leviathan:registry=https://git.softly.com/api/packages/leviathan/npm/
 
 REGISTRY="https://git.softly.com/api/packages/leviathan/npm/"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -103,7 +104,7 @@ for package in "${PACKAGES[@]}"; do
     @openzeppelin/guardian-client \
     @openzeppelin/guardian-operator-client \
     @openzeppelin/guardian-evm-client \
-    @openzeppelin/miden-multisig-client)"
+    @leviathan/multisig-client)"
 
   VERSIONS[$package]="$VERSION"
   echo "=== $package -> $VERSION ==="

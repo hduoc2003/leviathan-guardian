@@ -87,7 +87,8 @@ In `.env` set:
   from step 2.
 - `GUARDIAN_ENDPOINTS` — fill `commitment` and `privateKey` from step 1. Leave
   `url` as `http://server:3000` (the server's address on the Compose network)
-  and keep `network` equal to `GUARDIAN_NETWORK_TYPE`.
+  and keep `network` on the `GUARDIAN_NETWORK_TYPE` network. The dashboard spells
+  it `Miden*`: `MidenTestnet` for `testnet`.
 
 In `operators.json` replace `0x<your-falcon-operator-pubkey>` with the public
 key from step 1. The default entry grants `dashboard:read` and `accounts:pause`;
@@ -127,7 +128,7 @@ call.
 | Symptom | Likely cause |
 |---|---|
 | Sign-in works but no endpoint is selectable | Clerk public metadata missing `endpointIds`, or it omits the `id` from `GUARDIAN_ENDPOINTS` |
-| Endpoint selected but accounts list is empty or 401s | Operator public key not in `operators.json`, or `network` in `GUARDIAN_ENDPOINTS` ≠ `GUARDIAN_NETWORK_TYPE` |
+| Endpoint selected but accounts list is empty or 401s | Operator public key not in `operators.json`, or `network` in `GUARDIAN_ENDPOINTS` names another network than `GUARDIAN_NETWORK_TYPE` |
 | Dashboard fails to start citing Clerk keys | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` / `CLERK_SECRET_KEY` unset in `.env` |
 | Dashboard container exits / `/app` is empty | `GUARDIAN_DASHBOARD_PATH` doesn't point at your `guardian-dashboard` clone |
 | First `docker compose up` hangs on the dashboard | `npm install` running on first boot — wait it out; later boots are fast |
@@ -142,7 +143,7 @@ When standing up the dashboard against a stack:
 
 - [ ] At least one operator with `dashboard:read` in the allowlist — otherwise
       the dashboard is unreachable.
-- [ ] `network` in `GUARDIAN_ENDPOINTS` matches `GUARDIAN_NETWORK_TYPE`.
+- [ ] `network` in `GUARDIAN_ENDPOINTS` names the `GUARDIAN_NETWORK_TYPE` network.
 - [ ] Clerk operator metadata `endpointIds` includes every endpoint `id` the
       user should see.
 - [ ] A fresh sign-in → endpoint select → account list round trip succeeds

@@ -1,7 +1,7 @@
 /**
  * Static mapping of procedure names to their deterministic roots.
  *
- * These values use the Miden SDK `Word.toHex()` / `Word.fromHex()` encoding, which is the
+ * These values use the Leviathan SDK `Word.toHex()` / `Word.fromHex()` encoding, which is the
  * representation used by the TypeScript client when writing and reading storage map keys.
  *
  * Source of truth:

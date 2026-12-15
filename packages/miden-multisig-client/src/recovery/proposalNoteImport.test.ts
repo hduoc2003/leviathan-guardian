@@ -9,7 +9,7 @@ const { mockNoteDeserialize, mockGetNotesById } = vi.hoisted(() => ({
   mockGetNotesById: vi.fn(),
 }));
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   Note: {
     deserialize: mockNoteDeserialize,
   },
@@ -49,7 +49,7 @@ vi.mock('@miden-sdk/miden-sdk', () => ({
   }),
 }));
 
-const MIDEN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
+const LEVIATHAN_RPC_ENDPOINT = 'https://rpc.devnet.miden.io';
 
 const NOTE_ID_1 = `0x${'11'.repeat(32)}`;
 const NOTE_ID_2 = `0x${'22'.repeat(32)}`;
@@ -191,7 +191,7 @@ describe('importNotesFromProposals', () => {
 
   function run(proposals: Array<Pick<Proposal, 'id' | 'metadata'>>) {
     return importNotesFromProposals(mockMidenClient as never, proposals, {
-      midenRpcEndpoint: MIDEN_RPC_ENDPOINT,
+      leviathanRpcEndpoint: LEVIATHAN_RPC_ENDPOINT,
     });
   }
 

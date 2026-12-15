@@ -35,15 +35,15 @@ impl ConsumerFinding {
 pub fn typescript_consumer_findings() -> Vec<ConsumerFinding> {
     vec![
         ConsumerFinding::new(
-            "@miden-sdk/miden-sdk",
+            "@leviathan-sdk/leviathan-sdk",
             "the native Node entry omits FeltArray, NoteAndArgsArray and NoteArray, which \
-             @openzeppelin/miden-multisig-client imports, so a plain import from Node fails on \
+             @leviathan/multisig-client imports, so a plain import from Node fails on \
              `FeltArray is not a constructor`",
             "the suite aliases the package to its browser WASM build (dist/st/index.js)",
         ),
         ConsumerFinding::new(
-            "@miden-sdk/miden-sdk",
-            "the Miden RPC and prover endpoints sit behind a balancer whose gRPC target group \
+            "@leviathan-sdk/leviathan-sdk",
+            "the Leviathan RPC and prover endpoints sit behind a balancer whose gRPC target group \
              accepts HTTP/2 only, while Node's built-in fetch is HTTP/1.1; the balancer answers \
              HTTP 464 with no headers, which the gRPC-web client reports as `missing \
              content-type header in gRPC response`",

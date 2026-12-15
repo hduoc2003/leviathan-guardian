@@ -336,7 +336,7 @@ jobs:
             nestedEntry
           ) {
             console.error(
-              "@openzeppelin/miden-multisig-client must resolve guardian-client from the workspace",
+              "@leviathan/multisig-client must resolve guardian-client from the workspace",
               { workspaceEntry, nestedEntry },
             );
             process.exit(1);
@@ -356,11 +356,11 @@ jobs:
 
       - name: Build
         working-directory: packages
-        run: npm run build -w @openzeppelin/${{ matrix.package }}
+        run: npm run build -w ./${{ matrix.package }}
 
       - name: Run tests
         working-directory: packages
-        run: npm test -w @openzeppelin/${{ matrix.package }}
+        run: npm test -w ./${{ matrix.package }}
 
   contract-behavior:
     name: Contract Behavior Tests
@@ -428,11 +428,11 @@ jobs:
 
       - name: Build package
         working-directory: packages
-        run: npm run build -w @openzeppelin/miden-multisig-client
+        run: npm run build -w @leviathan/multisig-client
 
       - name: Run browser determinism gate
         working-directory: packages
-        run: npm run test:browser -w @openzeppelin/miden-multisig-client
+        run: npm run test:browser -w @leviathan/multisig-client
 
   clippy:
     name: Clippy
@@ -634,7 +634,7 @@ jobs:
         run: |
           npm run build -w @openzeppelin/guardian-client
           npm run build -w @openzeppelin/guardian-operator-client
-          npm run build -w @openzeppelin/miden-multisig-client
+          npm run build -w @leviathan/multisig-client
 
       - name: Typecheck the qualification driver
         working-directory: packages/miden-multisig-client

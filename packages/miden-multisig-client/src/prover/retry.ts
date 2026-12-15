@@ -1,4 +1,4 @@
-import type { TransactionExecution, TransactionProof } from '@miden-sdk/miden-sdk';
+import type { TransactionExecution, TransactionProof } from '@leviathan-sdk/leviathan-sdk';
 import type { ResolvedProverConfig } from './config.js';
 import { isTransientProverError } from './errors.js';
 import type { RetryRuntime } from '../retry/runtime.js';

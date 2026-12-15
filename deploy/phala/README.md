@@ -19,13 +19,13 @@ Non-secret, set inline in the compose file:
 | Variable | Value |
 |---|---|
 | `GUARDIAN_ENV` | `prod` |
-| `GUARDIAN_NETWORK_TYPE` | `MidenTestnet` |
+| `GUARDIAN_NETWORK_TYPE` | `LeviathanTestnet` |
 | `GUARDIAN_KEYSTORE_PATH` | `/var/guardian/keystore` |
 | `GUARDIAN_STORAGE_ENCRYPTION_DSTACK_PATH` | `guardian/storage` |
 | `GUARDIAN_ACK_SECRET_PROVIDER` | `file` |
 | `GUARDIAN_ACK_FALCON_SECRET_PATH`, `GUARDIAN_ACK_ECDSA_SECRET_PATH` | under `/var/guardian/keystore` |
 | `GUARDIAN_ACK_SECRET_AUTOGEN` | `true` |
-| `GUARDIAN_MIDEN_RPC_ENDPOINT` | the Leviathan node |
+| `GUARDIAN_LEVIATHAN_RPC_ENDPOINT` | the Leviathan node |
 | `DATABASE_URL` | host, user and database name; only the password is a variable |
 
 Anything that decides *what runs* or *which chain it talks to* belongs inline,

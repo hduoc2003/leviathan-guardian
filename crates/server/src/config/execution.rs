@@ -74,9 +74,9 @@ pub struct ProverConfig {
 
 /// The public Miden transaction provers, by the network each one is run for.
 const PUBLIC_PROVERS: [(&str, NetworkType); 3] = [
-    ("tx-prover.testnet.miden.io", NetworkType::MidenTestnet),
-    ("tx-prover.devnet.miden.io", NetworkType::MidenDevnet),
-    ("tx-prover.cedar.miden.io", NetworkType::MidenCedar),
+    ("tx-prover.testnet.miden.io", NetworkType::LeviathanTestnet),
+    ("tx-prover.devnet.miden.io", NetworkType::LeviathanDevnet),
+    ("tx-prover.cedar.miden.io", NetworkType::LeviathanCedar),
 ];
 
 impl ProverConfig {
@@ -436,15 +436,15 @@ mod tests {
     fn a_public_prover_names_its_network_and_a_private_one_names_none() {
         assert_eq!(
             prover_at("https://tx-prover.testnet.miden.io").public_network(),
-            Some(NetworkType::MidenTestnet)
+            Some(NetworkType::LeviathanTestnet)
         );
         assert_eq!(
             prover_at("https://TX-PROVER.devnet.miden.io/").public_network(),
-            Some(NetworkType::MidenDevnet)
+            Some(NetworkType::LeviathanDevnet)
         );
         assert_eq!(
             prover_at("https://tx-prover.cedar.miden.io").public_network(),
-            Some(NetworkType::MidenCedar)
+            Some(NetworkType::LeviathanCedar)
         );
         assert_eq!(prover_at("https://prover.example").public_network(), None);
         assert_eq!(

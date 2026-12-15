@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { computeCommitmentFromTxSummary, accountIdToHex } from './helpers.js';
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   Account: {},
   TransactionSummary: {
     deserialize: vi.fn((bytes: Uint8Array) => ({
@@ -27,7 +27,7 @@ describe('multisig helpers', () => {
     });
 
     it('deserializes the tx summary bytes', async () => {
-      const { TransactionSummary } = await import('@miden-sdk/miden-sdk');
+      const { TransactionSummary } = await import('@leviathan-sdk/leviathan-sdk');
       const base64 = btoa(String.fromCharCode(...new Uint8Array([4, 5, 6])));
 
       computeCommitmentFromTxSummary(base64);
@@ -45,7 +45,7 @@ describe('multisig helpers', () => {
     });
 
     it('normalizes case and padding so results compare directly with proposal ids (issue #433)', async () => {
-      const { TransactionSummary } = await import('@miden-sdk/miden-sdk');
+      const { TransactionSummary } = await import('@leviathan-sdk/leviathan-sdk');
       vi.mocked(TransactionSummary.deserialize).mockReturnValueOnce({
         toCommitment: () => ({ toHex: () => '0x' + 'C'.repeat(63) }),
       } as any);

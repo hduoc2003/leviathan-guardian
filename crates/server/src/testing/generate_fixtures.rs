@@ -583,7 +583,7 @@ mod fixtures {
         );
 
         let client = crate::network::miden::MidenNetworkClient::lazy_for_test(
-            crate::network::NetworkType::MidenLocal,
+            crate::network::NetworkType::LeviathanLocal,
         );
         let mut state_json = account_json;
         let mut prev_commitment_hex = initial_commitment_hex;

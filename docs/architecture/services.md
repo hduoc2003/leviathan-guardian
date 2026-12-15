@@ -50,7 +50,7 @@ flowchart TB
     subgraph DOM["domain"]
       DO["delta_object.rs"]
       SO["state_object.rs"]
-      NET["network/ — Miden RPC client glue"]
+      NET["network/ - Leviathan RPC client glue"]
       EVMDOM["evm/ — proposals, sessions, contracts"]
       JOBS["jobs/ — canonicalization, async tasks"]
       AUDIT["audit/ — append-only event log"]
@@ -82,7 +82,7 @@ flowchart TB
   TM --> OC
 
   PERSIST <--> DB[("Postgres")]
-  NET <--> MIDEN[("Miden RPC node")]
+  NET <--> MIDEN[("Leviathan RPC node")]
   ACK <--> SM[("AWS Secrets Manager<br/>(prod)")]
 ```
 
@@ -147,7 +147,7 @@ authenticates and audits it, then dispatches into one of these handlers.
   — canonical in-memory shapes for an account's state and the deltas applied
   to it. The proto-level shapes are normalized into these before any
   persistence touches them.
-- **`network/`** — wraps the Miden RPC client used to verify on-chain
+- **`network/`** - wraps the Leviathan RPC client used to verify on-chain
   proofs / submit transactions.
 - **`evm/`** ([`crates/server/src/evm`](../../crates/server/src/evm)) —
   EVM proposal lifecycle, session auth, on-chain contract interaction.
@@ -336,7 +336,7 @@ flowchart LR
     GC["crates/client<br/>Guardian client (gRPC)"]
     MM["crates/miden-multisig-client<br/>multisig SDK"]
     KS["crates/miden-keystore<br/>local key storage"]
-    MR["crates/miden-rpc-client<br/>Miden node client"]
+    MR["crates/miden-rpc-client<br/>Leviathan node client"]
   end
 
   subgraph TS["TS SDKs (packages/)"]

@@ -1,16 +1,16 @@
 import {
-  MidenClient,
+  LeviathanClient,
   Word,
   type AdviceMap,
   type NoteType,
   type TransactionRequest,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import {
   AccountInspector,
   buildP2idTransactionRequest,
   EcdsaSigner,
   FalconSigner,
-  MidenWalletSigner,
+  LeviathanWalletSigner,
   MultisigClient as MultisigClientClass,
   type AccountState,
   type ConsumableNote,
@@ -26,7 +26,7 @@ import {
   type ProposalExecutionMode,
   type SignatureScheme,
   type WalletSigningContext,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 import type { SignerInfo, ResolvedSigner } from './types';
 
 interface MidenWalletSignerOptions {
@@ -66,7 +66,7 @@ export function resolveMidenWalletSigner({
   return {
     commitment,
     signatureScheme: scheme,
-    signerInstance: new MidenWalletSigner(wallet, commitment, scheme, undefined, publicKey),
+    signerInstance: new LeviathanWalletSigner(wallet, commitment, scheme, undefined, publicKey),
     walletSource: 'miden-wallet',
   };
 }
@@ -149,16 +149,16 @@ async function createProposalResult(
 }
 
 export async function initMultisigClient(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   guardianEndpoint: string,
-  midenRpcEndpoint: string,
-  prover?: import('@openzeppelin/miden-multisig-client').ProverConfig,
-  rpc?: import('@openzeppelin/miden-multisig-client').RpcConfig,
+  leviathanRpcEndpoint: string,
+  prover?: import('@leviathan/multisig-client').ProverConfig,
+  rpc?: import('@leviathan/multisig-client').RpcConfig,
   executionMode: ProposalExecutionMode = 'self_executed',
 ): Promise<{ client: MultisigClient; guardianPubkey: string }> {
   const client = new MultisigClientClass(midenClient, {
     guardianEndpoint,
-    midenRpcEndpoint,
+    leviathanRpcEndpoint,
     prover,
     rpc,
     executionMode,
@@ -494,7 +494,7 @@ export interface CustomProposalRecipe {
  * bind: the salt and the block, both of which the cosigners signed over.
  */
 async function buildRequestFromRecipe(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   recipe: CustomProposalRecipe,
   signatureAdviceMap?: AdviceMap,
 ): Promise<TransactionRequest> {
@@ -521,7 +521,7 @@ function proposalBoundBlockNum(proposal: Proposal): number {
 }
 
 export async function createCustomP2idProposal(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   multisig: Multisig,
   recipientId: string,
   faucetId: string,
@@ -555,7 +555,7 @@ export async function createCustomP2idProposal(
 }
 
 export async function prepareAndSubmitCustomProposal(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   multisig: Multisig,
   recipe: CustomProposalRecipe,
 ): Promise<void> {

@@ -43,7 +43,7 @@ locals {
     "guardian_http_request_duration_seconds",
     "guardian_grpc_request_duration_seconds",
     "guardian_storage_operation_duration_seconds",
-    "guardian_miden_rpc_duration_seconds",
+    "guardian_leviathan_rpc_duration_seconds",
     "guardian_canonicalization_run_duration_seconds",
     "guardian_canonicalization_fast_run_duration_seconds",
     "guardian_canonicalization_reconcile_run_duration_seconds",
@@ -228,7 +228,7 @@ locals {
           },
           {
             metric_name_selectors = [
-              "^guardian_miden_rpc_requests_total$",
+              "^guardian_leviathan_rpc_requests_total$",
               "^guardian_storage_operations_total$",
             ]
             dimensions = [["outcome"]]
@@ -246,8 +246,8 @@ locals {
           },
           {
             metric_name_selectors = [
-              "^guardian_miden_rpc_duration_seconds$",
-              "^guardian_miden_rpc_retries_total$",
+              "^guardian_leviathan_rpc_duration_seconds$",
+              "^guardian_leviathan_rpc_retries_total$",
               "^guardian_storage_operation_duration_seconds$",
             ]
             dimensions = [[]]
@@ -638,21 +638,21 @@ resource "aws_cloudwatch_dashboard" "server" {
       {
         type = "metric", x = 0, y = 30, width = 8, height = 6
         properties = {
-          title  = "Miden RPC by outcome"
+          title  = "Leviathan RPC by outcome"
           region = var.aws_region, view = "timeSeries", stat = "Sum", period = 300
           metrics = [
-            [{ expression = "SEARCH('{\"${local.metrics_namespace}\",outcome} MetricName=\"guardian_miden_rpc_requests_total\"', 'Sum', 300)", id = "e1" }],
-            ["${local.metrics_namespace}", "guardian_miden_rpc_retries_total", { stat = "Sum", label = "retries" }],
+            [{ expression = "SEARCH('{\"${local.metrics_namespace}\",outcome} MetricName=\"guardian_leviathan_rpc_requests_total\"', 'Sum', 300)", id = "e1" }],
+            ["${local.metrics_namespace}", "guardian_leviathan_rpc_retries_total", { stat = "Sum", label = "retries" }],
           ]
         }
       },
       {
         type = "metric", x = 8, y = 30, width = 8, height = 6
         properties = {
-          title  = "Miden RPC latency (avg s)"
+          title  = "Leviathan RPC latency (avg s)"
           region = var.aws_region, view = "timeSeries", period = 300
           metrics = [
-            ["${local.metrics_namespace}", "guardian_miden_rpc_duration_seconds", { stat = "Average", label = "avg" }],
+            ["${local.metrics_namespace}", "guardian_leviathan_rpc_duration_seconds", { stat = "Average", label = "avg" }],
           ]
         }
       },
@@ -995,7 +995,7 @@ resource "aws_cloudwatch_metric_alarm" "execution_failures" {
   count = local.cloudwatch_metrics_enabled ? 1 : 0
 
   alarm_name          = "${var.stack_name}-execution-failures"
-  alarm_description   = "Guardian executions are failing for operator-side reasons (${join(", ", local.execution_operator_failure_codes)}): more than ${var.alarm_execution_failures_threshold} in a 5-minute period. Check the prover and the Miden node${local.alarm_description_links}"
+  alarm_description   = "Guardian executions are failing for operator-side reasons (${join(", ", local.execution_operator_failure_codes)}): more than ${var.alarm_execution_failures_threshold} in a 5-minute period. Check the prover and the Leviathan node${local.alarm_description_links}"
   comparison_operator = "GreaterThanThreshold"
   threshold           = var.alarm_execution_failures_threshold
   evaluation_periods  = 1

@@ -11,13 +11,13 @@ URLs plus the shared EntryPoint address for the smoke chain.
 After deploying the smoke contracts, start Guardian with the printed addresses:
 
 ```bash
-GUARDIAN_NETWORK_TYPE=MidenTestnet \
+GUARDIAN_NETWORK_TYPE=LeviathanTestnet \
 GUARDIAN_EVM_RPC_URLS=31337=http://127.0.0.1:8545 \
 GUARDIAN_EVM_ENTRYPOINT_ADDRESS=$EVM_ENTRYPOINT_ADDRESS \
 cargo run -p guardian-server --features evm --bin server
 ```
 
-`GUARDIAN_NETWORK_TYPE=MidenTestnet` avoids requiring a local Miden node while
+`GUARDIAN_NETWORK_TYPE=LeviathanTestnet` avoids requiring a local Leviathan node while
 the smoke targets Anvil through the EVM RPC URL.
 
 ## Start Anvil And Deploy Smoke Contracts

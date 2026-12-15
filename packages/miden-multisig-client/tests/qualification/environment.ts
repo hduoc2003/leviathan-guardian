@@ -3,7 +3,7 @@ import { grpcMessageEvidence, httpMessageEvidence } from '../../src/retry/classi
 /**
  * Tells the network the suite runs over apart from the product it tests.
  *
- * The live profile drives a public Miden network and a remote prover. Neither
+ * The live profile drives a public Leviathan network and a remote prover. Neither
  * is under this repository's control, and both fail in ways that look exactly
  * like a scenario failing: a dropped connection mid-execution, a prover
  * deadline, a node that stops answering. Reporting those as product defects is

@@ -251,7 +251,7 @@ fn print_row(label: String, state_bytes: usize, delta_bytes: usize, samples: &[u
 #[tokio::test]
 #[ignore = "release-mode benchmark; run with --release --ignored --nocapture"]
 async fn apply_delta_cost_by_account_size() {
-    let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+    let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
     println!(
         "\napply_delta: partial delta by account size (warmup={WARMUP_ITERS}, measured={MEASURED_ITERS})"
     );
@@ -275,7 +275,7 @@ async fn apply_delta_cost_by_account_size() {
 #[tokio::test]
 #[ignore = "release-mode benchmark; run with --release --ignored --nocapture"]
 async fn apply_delta_cost_full_state_deployment() {
-    let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+    let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
     println!(
         "\napply_delta: full-state deployment (warmup={WARMUP_ITERS}, measured={MEASURED_ITERS})"
     );
@@ -299,7 +299,7 @@ async fn apply_delta_cost_full_state_deployment() {
 #[tokio::test]
 #[ignore = "release-mode benchmark; run with --release --ignored --nocapture"]
 async fn apply_delta_cost_large_delta() {
-    let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+    let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
     println!(
         "\napply_delta: largest accepted delta (~1 MB body limit) (warmup={WARMUP_ITERS}, measured={MEASURED_ITERS})"
     );

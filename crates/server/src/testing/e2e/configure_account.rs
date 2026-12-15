@@ -62,7 +62,7 @@ fn falcon_credentials(
 async fn test_configure_account_with_real_miden_account() {
     let mut state = create_test_app_state().await;
     state.network_client = Arc::new(IntegrationMockNetworkClient::new(
-        MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal),
+        MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal),
     ));
 
     let account_json: serde_json::Value =
@@ -120,7 +120,7 @@ async fn test_configure_account_with_real_miden_account() {
 async fn test_configure_account_rejects_commitments_not_in_real_account_state() {
     let mut state = create_test_app_state().await;
     state.network_client = Arc::new(IntegrationMockNetworkClient::new(
-        MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal),
+        MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal),
     ));
 
     let account_json: serde_json::Value =

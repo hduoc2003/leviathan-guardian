@@ -1,4 +1,4 @@
-import type { AdviceMap, Word } from '@miden-sdk/miden-sdk';
+import type { AdviceMap, Word } from '@leviathan-sdk/leviathan-sdk';
 import type { SignatureScheme } from '../types.js';
 
 export interface SignatureOptions {

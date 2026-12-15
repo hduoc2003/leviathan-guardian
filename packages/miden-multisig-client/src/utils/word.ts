@@ -1,4 +1,4 @@
-import { Word } from '@miden-sdk/miden-sdk';
+import { Word } from '@leviathan-sdk/leviathan-sdk';
 
 export function wordToHex(word: Word): string {
   return word.toHex();

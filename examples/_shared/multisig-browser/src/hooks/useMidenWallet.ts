@@ -4,7 +4,7 @@ import {
   PrivateDataPermission,
   WalletAdapterNetwork,
 } from '@demox-labs/miden-wallet-adapter-base';
-import { PublicKeyFormat } from '@openzeppelin/miden-multisig-client';
+import { PublicKeyFormat } from '@leviathan/multisig-client';
 import type { ExternalWalletState } from '../types';
 
 export function useMidenWallet(adapter: MessageSignerWalletAdapter | null) {

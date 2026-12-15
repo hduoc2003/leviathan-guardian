@@ -136,7 +136,7 @@ pub struct CanonicalizationConfig {
 
     /// How many accounts one canonicalization pass processes concurrently.
     /// Candidates within an account are always sequential (nonce order);
-    /// this only overlaps the per-account work — dominated by the Miden
+    /// this only overlaps the per-account work - dominated by the Leviathan
     /// RPC round trip — across accounts. `1` reproduces the fully
     /// sequential pass and is the safe rollback value. A DB connection is
     /// held only during the short fenced transactions, so this may exceed

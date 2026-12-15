@@ -58,7 +58,7 @@ const PROVER_BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// coarsely against one-second timestamps, so the pace is taken over the chain since genesis.
 const MIN_MEASURED_BLOCKS: u32 = 4;
 
-/// Executes Guardian-executable proposals against a Miden node and remote prover.
+/// Executes Guardian-executable proposals against a Leviathan node and remote prover.
 #[derive(Clone)]
 pub struct MidenExecutor {
     rpc: Arc<dyn NodeRpcClient>,

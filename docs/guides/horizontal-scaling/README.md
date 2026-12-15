@@ -306,8 +306,8 @@ ways that do not change the coordination behavior shown above:
 > identity makes the round-robin proxy safe for the full multisig flow —
 > configure, co-sign, and execute can each land on a different replica. Point
 > HTTP clients at `:8080` and gRPC clients (the Rust demo CLI) at `:50051`,
-> its default. Just make the client's Miden RPC network match the server's
-> `GUARDIAN_NETWORK_TYPE` (e.g. devnet RPC ↔ `MidenDevnet`), or
+> its default. Just make the client's Leviathan RPC network match the server's
+> `GUARDIAN_NETWORK_TYPE` (e.g. devnet RPC ↔ `devnet`), or
 > canonicalization will loop on an `on_chain=0x00…0` commitment because the
 > account was deployed to a different network than the guardian verifies
 > against.

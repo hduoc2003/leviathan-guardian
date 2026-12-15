@@ -1,10 +1,10 @@
-import type { MidenClient, TransactionRequest, Word } from '@miden-sdk/miden-sdk';
+import type { LeviathanClient, TransactionRequest, Word } from '@leviathan-sdk/leviathan-sdk';
 import {
   AccountId,
   Felt,
   FeltArray,
   FungibleAsset,
-  MidenArrays,
+  LeviathanArrays,
   Note,
   NoteAssets,
   NoteMetadata,
@@ -15,7 +15,7 @@ import {
   NoteType,
   Poseidon2,
   Word as WordType,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import { buildMultisigRequest, multisigRequestBuilder } from './authArgs.js';
 import { normalizeHexWord } from '../utils/encoding.js';
 import type { SignatureOptions } from './options.js';
@@ -24,7 +24,7 @@ import { parseP2ideHeight } from '../types/proposal.js';
 
 /**
  * P2IDE execution constraints (issue #366). Presence of either height builds
- * a P2IDE note instead of a plain P2ID note, mirroring the Miden SDK's
+ * a P2IDE note instead of a plain P2ID note, mirroring the Leviathan SDK's
  * `reclaimAfter`/`timelockUntil` semantics on `SendOptions`.
  */
 export interface P2ideHeightOptions {
@@ -162,7 +162,7 @@ export function buildP2idNoteFromMetadata(
 }
 
 export async function buildP2idTransactionRequest(
-  client: MidenClient,
+  client: LeviathanClient,
   senderId: string,
   recipientId: string,
   faucetId: string,
@@ -184,7 +184,7 @@ export async function buildP2idTransactionRequest(
     { reclaimHeight: options.reclaimHeight, timelockHeight: options.timelockHeight },
   );
 
-  let txBuilder = builder.withOwnOutputNotes(new MidenArrays.NoteArray([note]));
+  let txBuilder = builder.withOwnOutputNotes(new LeviathanArrays.NoteArray([note]));
   if (options.transactionExpirationDelta) {
     txBuilder = txBuilder.withExpirationDelta(options.transactionExpirationDelta);
   }

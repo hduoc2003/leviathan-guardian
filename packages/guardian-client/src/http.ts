@@ -998,7 +998,7 @@ export class GuardianHttpClient {
       throw new Error(
         'Signer does not implement signLookupMessage. Account recovery by key requires a ' +
           'signer that signs the lookup hash in raw or EIP-712 format; the canonical ' +
-          'lookup-hash helper lives in @openzeppelin/miden-multisig-client.'
+          'lookup-hash helper lives in @leviathan/multisig-client.'
       );
     }
 

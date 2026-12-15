@@ -115,7 +115,7 @@ impl ServerBuilder {
     /// use server::network::NetworkType;
     ///
     /// let builder = ServerBuilder::new()
-    ///     .network(NetworkType::MidenDevnet);
+    ///     .network(NetworkType::LeviathanDevnet);
     /// ```
     pub fn network(mut self, network_type: NetworkType) -> Self {
         self.network_type = Some(network_type);
@@ -507,7 +507,7 @@ impl ServerBuilder {
     /// let metadata = FilesystemMetadataStore::new(PathBuf::from("/var/guardian/metadata")).await?;
     ///
     /// let handle = ServerBuilder::new()
-    ///     .network(NetworkType::MidenDevnet)
+    ///     .network(NetworkType::LeviathanDevnet)
     ///     .storage(Arc::new(storage))
     ///     .metadata(Arc::new(metadata))
     ///     .build()
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn with_rpc_stores_explicit_settings() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let settings = crate::network::RpcSettings::from_env(NetworkType::MidenLocal).unwrap();
+        let settings = crate::network::RpcSettings::from_env(NetworkType::LeviathanLocal).unwrap();
         let builder = ServerBuilder::new().with_rpc(settings);
         assert!(builder.rpc.is_some());
         assert!(ServerBuilder::new().rpc.is_none());

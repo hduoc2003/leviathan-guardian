@@ -1,4 +1,4 @@
-//! The committed-block feed of a Miden node, for block watch
+//! The committed-block feed of a Leviathan node, for block watch
 //! (`jobs::block_watch`, issue #585): a `BlockSubscription` stream source,
 //! a `GetBlockByNumber` polling source, and the factory that opens them.
 //! Everything here is Miden-specific; block watch itself only sees

@@ -13,7 +13,7 @@ Run validation first:
   cd packages
   npm ci
   npm run build -w @openzeppelin/guardian-client
-  npm test -w @openzeppelin/miden-multisig-client
+  npm test -w @leviathan/multisig-client
 )
 (cd examples/smoke-web && npm run typecheck && npm run build)
 (cd examples/web && npm run build)
@@ -34,7 +34,7 @@ Default startup choices:
   - Production (testnet): `https://guardian-testnet.openzeppelin.com`
 - one `examples/smoke-web` dev server at `http://localhost:3002` (or the scratch deployed-SDK project when smoking the published npm package)
 - one real browser or fully isolated browser profile per cosigner (Chrome MCP's `tabs_create_mcp` tabs count as one profile, not three — see Browser Automation in `SKILL.md`)
-- Miden RPC matching the chosen target:
+- Leviathan RPC matching the chosen target:
   - Local dev or Staging: `https://rpc.devnet.miden.io`
   - Production: `https://rpc.testnet.miden.io`
 - signer source: `local`
@@ -47,7 +47,7 @@ Default session bootstrap in each browser console when page-load bootstrap did n
 ```js
 await window.smoke.initSession({
   guardianEndpoint: 'http://localhost:3000',
-  midenRpcEndpoint: 'https://rpc.devnet.miden.io',
+  leviathanRpcEndpoint: 'https://rpc.devnet.miden.io',
   signerSource: 'local',
   signatureScheme: 'falcon',
   browserLabel: 'A',
@@ -419,7 +419,7 @@ Use when:
 
 **Signer regeneration (Outcome Y).** `examples/_shared/multisig-browser/initClient.ts` regenerates Falcon and ECDSA local signers on every page load (`AuthSecretKey.rpoFalconWithRNG(undefined)`). A device-loss simulation via `clearLocalState` + reload would lose the signer that authorizes the just-created account. The canary therefore asserts the SDK round-trip (key → lookup → state), not seed-derivation persistence. A future change that persists local signers across reset would unlock the broader simulation.
 
-**Browser-vs-Rust create flow difference.** In `examples/demo` (Rust), the `Create multisig account` action atomically (a) builds the account, (b) submits to Miden RPC, and (c) registers with GUARDIAN. In `examples/smoke-web`, `window.smoke.createAccount` only does (a) and (b); GUARDIAN registration is a separate `window.smoke.registerOnGuardian()` call (mirroring the "Register on Guardian" button). If you skip step 5 below, `recoverByKey` will return `[]` because GUARDIAN has no record of the account yet — that's expected behavior, not a regression.
+**Browser-vs-Rust create flow difference.** In `examples/demo` (Rust), the `Create multisig account` action atomically (a) builds the account, (b) submits to Leviathan RPC, and (c) registers with GUARDIAN. In `examples/smoke-web`, `window.smoke.createAccount` only does (a) and (b); GUARDIAN registration is a separate `window.smoke.registerOnGuardian()` call (mirroring the "Register on Guardian" button). If you skip step 5 below, `recoverByKey` will return `[]` because GUARDIAN has no record of the account yet - that's expected behavior, not a regression.
 
 ### Steps
 

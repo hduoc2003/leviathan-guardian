@@ -9,8 +9,9 @@
 Warning: This is a work in progress.
 
 > **Miden version baseline**: the Rust workspace and the TypeScript multisig
-> SDK both track **Miden v0.19** with exact pins (`miden-client`,
-> `miden-protocol`, `miden-standards` and `@miden-sdk/miden-sdk` 0.19.0). Run
+> SDK both track **Miden v0.19** with exact pins (`miden-client` 0.19.1,
+> `miden-protocol` and `miden-standards` 0.19.0, and `@leviathan-sdk/leviathan-sdk`
+> `0.19.0-node.9e8be8fc`). Run
 > against a node on 0.18. Accounts, local stores, and networks from v0.16 do
 > not interoperate; see [Troubleshooting](docs/TROUBLESHOOTING.md) and
 > [Miden compatibility](docs/MIDEN_COMPATIBILITY.md).
@@ -47,7 +48,7 @@ Warning: This is a work in progress.
   - Reproducible builds for binary verification and TEE deployment
 - **[crates/client](crates/client/README.md)** - Client SDK for interacting with the GUARDIAN server
 - **[crates/shared](crates/shared/README.md)** - Shared types and utilities
-- **[crates/miden-rpc-client](crates/miden-rpc-client/README.md)** - Lightweight wrapper around Miden node RPC API - inspired in `miden-client` implementation.
+- **[crates/miden-rpc-client](crates/miden-rpc-client/README.md)** - Lightweight wrapper around Leviathan node RPC API - inspired in `miden-client` implementation.
 - **[crates/miden-keystore](crates/miden-keystore/README.md)** - Keystore implementation for Miden cryptographic keys - inspired in `miden-client` implementation.
 
 #### TypeScript Packages
@@ -55,7 +56,7 @@ Warning: This is a work in progress.
 - **[packages/guardian-client](packages/guardian-client/README.md)** - TypeScript HTTP client for GUARDIAN server
 - **[packages/guardian-evm-client](packages/guardian-evm-client/README.md)** - TypeScript EVM client for GUARDIAN proposal workflows
 - **[packages/guardian-operator-client](packages/guardian-operator-client/README.md)** - Lean TypeScript HTTP client for operator dashboard auth and account APIs
-- **[packages/miden-multisig-client](packages/miden-multisig-client/README.md)** - TypeScript SDK for Miden multisig accounts with GUARDIAN integration
+- **[packages/miden-multisig-client](packages/miden-multisig-client/README.md)** - TypeScript SDK for Leviathan multisig accounts with GUARDIAN integration
 
 ### Quick Start
 
@@ -88,10 +89,10 @@ For env-driven benchmark network/canonicalization settings, apply the runtime co
 #### Running with Cargo
 
 ```bash
-GUARDIAN_NETWORK_TYPE=MidenTestnet cargo run --bin server
+GUARDIAN_NETWORK_TYPE=LeviathanTestnet cargo run --bin server
 ```
 
-`GUARDIAN_NETWORK_TYPE` (`MidenLocal`, `MidenDevnet`, `MidenTestnet`, `MidenCedar`, or `MidenMainnet`) is
+`GUARDIAN_NETWORK_TYPE` (`LeviathanLocal`, `LeviathanDevnet`, `LeviathanTestnet`, `LeviathanCedar`, or `LeviathanMainnet`) is
 required — the server refuses to start without it. A root `.env` file works
 too; see [`docs/LOCAL_DEV.md`](docs/LOCAL_DEV.md#environment-file).
 
@@ -100,7 +101,7 @@ routes. EVM-enabled servers use the domain-separated `/evm/auth/*`,
 `/evm/accounts`, and `/evm/proposals*` routes.
 
 ```bash
-GUARDIAN_NETWORK_TYPE=MidenTestnet \
+GUARDIAN_NETWORK_TYPE=LeviathanTestnet \
 GUARDIAN_EVM_RPC_URLS=31337=http://127.0.0.1:8545 \
 GUARDIAN_EVM_ENTRYPOINT_ADDRESS=0x... \
 cargo run -p guardian-server --features evm --bin server
@@ -114,7 +115,7 @@ server refuses to start without it. Set it in a root `.env` or export it in
 your shell before starting:
 
 ```bash
-echo "GUARDIAN_NETWORK_TYPE=MidenTestnet" > .env
+echo "GUARDIAN_NETWORK_TYPE=LeviathanTestnet" > .env
 docker compose up --build -d
 ```
 
@@ -184,5 +185,5 @@ npm test -w @openzeppelin/guardian-client
 npm test -w @openzeppelin/guardian-evm-client
 npm test -w @openzeppelin/guardian-operator-client
 npm run build -w @openzeppelin/guardian-client
-npm test -w @openzeppelin/miden-multisig-client
+npm test -w @leviathan/multisig-client
 ```

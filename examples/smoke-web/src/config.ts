@@ -1,8 +1,8 @@
 export const DEFAULT_GUARDIAN_ENDPOINT = 'http://localhost:3000';
-export const DEFAULT_MIDEN_RPC_URL = 'https://rpc.devnet.miden.io';
-export const DEFAULT_MIDEN_DB_NAME = 'MidenClientDB';
+export const DEFAULT_LEVIATHAN_RPC_URL = 'https://rpc.devnet.miden.io';
+export const DEFAULT_LEVIATHAN_DB_NAME = 'MidenClientDB';
 export const DEFAULT_BROWSER_LABEL = '';
-export const DEFAULT_APP_NAME = 'Miden Multisig Smoke';
+export const DEFAULT_APP_NAME = 'Leviathan Multisig Smoke';
 export const DEFAULT_PROVER_URL = import.meta.env.VITE_PROVER_URL?.trim() || undefined;
 
 function parseMaxAttempts(raw: string | undefined, min: number, fallback: number): number {

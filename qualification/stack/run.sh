@@ -212,15 +212,15 @@ echo "==> reaping orphaned stacks from earlier runs"
 qual_reap_orphans ""
 
 if [[ "${PROFILE}" == "deterministic" ]]; then
-  NETWORK_TYPE="MidenLocal"
+  NETWORK_TYPE="LeviathanLocal"
   RPC_ENDPOINT="http://rpc-stub:57291"
   # A prover inherited from the caller's environment would make the main server
   # offer execution, and the no-prover refusal this profile asserts would fail.
   unset QUAL_TX_PROVER_URL
 else
   case "${NETWORK}" in
-    devnet) NETWORK_TYPE="MidenDevnet"; RPC_ENDPOINT="https://rpc.devnet.miden.io" ;;
-    testnet) NETWORK_TYPE="MidenTestnet"; RPC_ENDPOINT="https://rpc.testnet.miden.io" ;;
+    devnet) NETWORK_TYPE="LeviathanDevnet"; RPC_ENDPOINT="https://rpc.devnet.miden.io" ;;
+    testnet) NETWORK_TYPE="LeviathanTestnet"; RPC_ENDPOINT="https://rpc.testnet.miden.io" ;;
   esac
   # The network's public prover, so the live server offers Guardian execution. The
   # deterministic stack has no prover and must refuse it.

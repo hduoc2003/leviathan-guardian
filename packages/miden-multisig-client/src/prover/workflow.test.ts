@@ -1,9 +1,9 @@
 import type {
   AccountId,
-  MidenClient,
+  LeviathanClient,
   TransactionProver,
   TransactionRequest,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import type { ResolvedProverConfig } from './config.js';
 import type { RetryRuntime } from '../retry/runtime.js';
@@ -42,7 +42,7 @@ describe('ProverWorkflow', () => {
       unitRandom: () => 0.5,
     };
     const workflow = new ProverWorkflow(
-      asType<MidenClient>(client),
+      asType<LeviathanClient>(client),
       config,
       runtime,
     );
@@ -72,7 +72,7 @@ describe('ProverWorkflow', () => {
       unitRandom: () => 0.5,
     };
     const workflow = new ProverWorkflow(
-      asType<MidenClient>(client),
+      asType<LeviathanClient>(client),
       {
         kind: 'remote',
         maxAttempts: 2,
@@ -102,7 +102,7 @@ describe('ProverWorkflow', () => {
       unitRandom: () => 0.5,
     };
     const workflow = new ProverWorkflow(
-      asType<MidenClient>(client),
+      asType<LeviathanClient>(client),
       {
         kind: 'remote',
         maxAttempts: 5,
@@ -126,7 +126,7 @@ describe('ProverWorkflow', () => {
     const client = {
       transactions: { executeRequest: vi.fn().mockResolvedValue({ prove }) },
     };
-    const workflow = new ProverWorkflow(asType<MidenClient>(client), {
+    const workflow = new ProverWorkflow(asType<LeviathanClient>(client), {
       kind: 'injected',
       maxAttempts: 1,
       createProver: () => undefined,

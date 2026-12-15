@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { NoteDetails, NoteFile } from '@miden-sdk/miden-sdk';
+import { NoteDetails, NoteFile } from '@leviathan-sdk/leviathan-sdk';
 
 import { buildP2idNoteFromMetadata, parseP2idNoteType } from '../src/transaction/p2id.js';
 import { bytesToHex } from '../src/utils/encoding.js';

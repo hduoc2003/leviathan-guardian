@@ -6,13 +6,13 @@
  */
 
 import type { ProposalExecutionMode } from './transaction/expiration.js';
-import { type MidenClient, Account, AccountId } from '@miden-sdk/miden-sdk';
+import { type LeviathanClient, Account, AccountId } from '@leviathan-sdk/leviathan-sdk';
 import { GuardianHttpClient } from '@openzeppelin/guardian-client';
 import type { StateObject } from '@openzeppelin/guardian-client';
 import { Multisig } from './multisig.js';
 import { createMultisigAccount } from './account/index.js';
 import { AccountInspector, assertCompleteDetectedConfig } from './inspector.js';
-import { requireConfigValue, requireMidenRpcEndpoint } from './config.js';
+import { requireConfigValue, requireLeviathanRpcEndpoint } from './config.js';
 import { accountIdToHex } from './multisig/helpers.js';
 import type { MultisigConfig, Signer } from './types.js';
 import { isSafeToAdoptGuardianState, readOnChainCommitment } from './state/adopt.js';
@@ -37,12 +37,12 @@ import {
 } from './rpc/config.js';
 
 interface AccountKeyBindingSigner {
-  bindAccountKey?(midenClient: MidenClient, accountId: string): Promise<void>;
+  bindAccountKey?(midenClient: LeviathanClient, accountId: string): Promise<void>;
 }
 
 async function bindSignerAccountKey(
   signer: Signer,
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   accountId: string,
 ): Promise<void> {
   const bindingSigner = signer as Signer & AccountKeyBindingSigner;
@@ -58,16 +58,16 @@ export interface MultisigClientConfig {
   /** GUARDIAN server endpoint. Required — there is no default. */
   guardianEndpoint: string;
   /**
-   * Miden node RPC endpoint the SDK reads directly: on-chain commitments for
+   * Leviathan node RPC endpoint the SDK reads directly: on-chain commitments for
    * state verification, and note inclusion proofs for consume-notes proposals
    * and note recovery. Everything else, execution included, goes through the
-   * injected `MidenClient`. Required - must point at the same network as the
-   * injected `MidenClient`; there is no default.
+   * injected `LeviathanClient`. Required - must point at the same network as the
+   * injected `LeviathanClient`; there is no default.
    */
-  midenRpcEndpoint: string;
+  leviathanRpcEndpoint: string;
   /** Multisig-owned remote prover override and proof retry policy. */
   prover?: ProverConfig;
-  /** Retry policy for idempotent Miden node reads; submission is never retried. */
+  /** Retry policy for idempotent Leviathan node reads; submission is never retried. */
   rpc?: RpcConfig;
   /**
    * Whether proposals this client creates can be executed by Guardian. Defaults to
@@ -89,25 +89,25 @@ export interface RecoveredAccount {
 /**
  * Client for creating and loading multisig accounts.
  *
- * In a browser, create the injected `MidenClient` with `useWorker: false` until
+ * In a browser, create the injected `LeviathanClient` with `useWorker: false` until
  * https://github.com/0xMiden/web-sdk/issues/441 is fixed: a worker-mode client
  * applies transactions in a Web Worker that never sees the account state this
  * SDK writes.
  *
  * @example
  * ```typescript
- * import { MultisigClient, FalconSigner } from '@openzeppelin/miden-multisig-client';
- * import { MidenClient, AuthSecretKey } from '@miden-sdk/miden-sdk';
+ * import { MultisigClient, FalconSigner } from '@leviathan/multisig-client';
+ * import { LeviathanClient, AuthSecretKey } from '@leviathan-sdk/leviathan-sdk';
  *
  * // Initialize
- * const midenClient = await MidenClient.createDevnet({ useWorker: false });
+ * const midenClient = await LeviathanClient.createDevnet({ useWorker: false });
  * const secretKey = AuthSecretKey.rpoFalconWithRNG(seed);
  * const signer = new FalconSigner(secretKey);
  *
  * // Create client
  * const client = new MultisigClient(midenClient, {
  *   guardianEndpoint: 'http://localhost:3000',
- *   midenRpcEndpoint: 'https://rpc.devnet.miden.io',
+ *   leviathanRpcEndpoint: 'https://rpc.devnet.miden.io',
  *   prover: {
  *     url: 'https://prover.example',
  *     retry: { maxAttempts: 4 },
@@ -123,17 +123,17 @@ export interface RecoveredAccount {
  * ```
  */
 export class MultisigClient {
-  private readonly midenClient: MidenClient;
-  private readonly midenRpcEndpoint: string;
+  private readonly midenClient: LeviathanClient;
+  private readonly leviathanRpcEndpoint: string;
   private readonly proverConfig: ResolvedProverConfig;
   private readonly rpcConfig: ResolvedRpcConfig;
   private readonly executionMode: ProposalExecutionMode;
   private _guardianClient: GuardianHttpClient;
   private guardianSession: GuardianSession | null = null;
 
-  constructor(midenClient: MidenClient, config: MultisigClientConfig) {
+  constructor(midenClient: LeviathanClient, config: MultisigClientConfig) {
     this.midenClient = midenClient;
-    this.midenRpcEndpoint = requireMidenRpcEndpoint(config?.midenRpcEndpoint);
+    this.leviathanRpcEndpoint = requireLeviathanRpcEndpoint(config?.leviathanRpcEndpoint);
     this.proverConfig = resolveProverConfig(config?.prover, midenClient.defaultProver);
     this.rpcConfig = resolveRpcConfig(config?.rpc);
     this.executionMode = config?.executionMode ?? 'self_executed';
@@ -298,7 +298,7 @@ export class MultisigClient {
       signer,
       this.midenClient,
       undefined,
-      this.midenRpcEndpoint,
+      this.leviathanRpcEndpoint,
       this.proverConfig,
       this.rpcConfig,
       this.executionMode,
@@ -377,7 +377,7 @@ export class MultisigClient {
       signer,
       this.midenClient,
       accountId,
-      this.midenRpcEndpoint,
+      this.leviathanRpcEndpoint,
       this.proverConfig,
       this.rpcConfig,
       this.executionMode,
@@ -419,7 +419,7 @@ export class MultisigClient {
       const transacted = incomingAccount.nonce().asInt() > BigInt(0);
       const onChain = transacted
         ? await readOnChainCommitment(
-            this.midenRpcEndpoint,
+            this.leviathanRpcEndpoint,
             AccountId.fromHex(accountId),
             this.rpcConfig,
           )
@@ -462,7 +462,7 @@ export class MultisigClient {
       incomingAccount,
       localAccount,
       readCommitment: () =>
-        readOnChainCommitment(this.midenRpcEndpoint, AccountId.fromHex(accountId), this.rpcConfig),
+        readOnChainCommitment(this.leviathanRpcEndpoint, AccountId.fromHex(accountId), this.rpcConfig),
     });
     if (!adopt) {
       return localAccount;

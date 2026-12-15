@@ -1,5 +1,5 @@
 import type { RequestAuthPayload } from '@openzeppelin/guardian-client';
-import { AccountId, Felt, FeltArray, Rpo256, Word } from '@miden-sdk/miden-sdk';
+import { AccountId, Felt, FeltArray, Rpo256, Word } from '@leviathan-sdk/leviathan-sdk';
 import { feltFromU64Reduced } from './felt.js';
 
 export class AuthDigest {

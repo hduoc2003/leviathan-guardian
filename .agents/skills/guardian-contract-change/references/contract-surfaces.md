@@ -80,7 +80,7 @@ Minimum:
 
 Expand when the contract crosses layers:
 - `cargo test -p miden-multisig-client`
-- `cd packages && npm run build -w @openzeppelin/guardian-client && npm test -w @openzeppelin/miden-multisig-client`
+- `cd packages && npm run build -w @openzeppelin/guardian-client && npm test -w @leviathan/multisig-client`
 - `cargo test -p guardian-demo`
 - `cd examples/smoke-web && npm run typecheck && npm run build`
 - manual smoke with `smoke-test-rust-multisig-sdk` or `smoke-test-ts-multisig-sdk`

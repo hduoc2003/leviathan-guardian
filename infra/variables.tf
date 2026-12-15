@@ -38,9 +38,9 @@ variable "server_image_uri" {
 }
 
 variable "server_network_type" {
-  description = "Miden network for the GUARDIAN server runtime (MidenLocal, MidenDevnet, MidenTestnet, MidenCedar, or MidenMainnet)"
+  description = "Leviathan network for the GUARDIAN server runtime (local, devnet, testnet, cedar, or mainnet)"
   type        = string
-  default     = "MidenTestnet"
+  default     = "testnet"
 }
 
 variable "guardian_cors_allowed_origins" {

@@ -1,4 +1,4 @@
-import { Felt, FeltArray, Poseidon2, PublicKey, Signature, Word } from '@miden-sdk/miden-sdk';
+import { Felt, FeltArray, Poseidon2, PublicKey, Signature, Word } from '@leviathan-sdk/leviathan-sdk';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { describe, expect, it } from 'vitest';

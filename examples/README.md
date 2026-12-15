@@ -10,6 +10,6 @@ Small projects that showcase different ways to interact with Guardian:
 - [`smoke-web/`](./smoke-web/) – Browser smoke harness for multisig workflows and wallet integrations.
 
 All examples expect a running GUARDIAN server
-(`GUARDIAN_NETWORK_TYPE=MidenLocal cargo run -p guardian-server --bin server`).
-Some also require a Miden node on `http://localhost:57291`. See each
+(`GUARDIAN_NETWORK_TYPE=LeviathanLocal cargo run -p guardian-server --bin server`).
+Some also require a Leviathan node on `http://localhost:57291`. See each
 subdirectory README for specific instructions.

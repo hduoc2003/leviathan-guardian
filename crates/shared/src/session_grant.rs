@@ -111,7 +111,7 @@ pub fn parse_session_public_key(bytes: &[u8]) -> Result<[u8; SESSION_PUBLIC_KEY_
 ///   [`format_utc_seconds`] derives from `expires_at`;
 /// - the scope, always [`SESSION_GRANT_SCOPE`];
 /// - the commitment of this Guardian's ACK key for the wallet's scheme;
-/// - the Miden network.
+/// - the Leviathan network.
 ///
 /// The readable expiry and the scope are derived, never sent: a wallet that
 /// displayed anything else signed a different digest.

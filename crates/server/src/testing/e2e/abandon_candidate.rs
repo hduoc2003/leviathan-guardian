@@ -221,7 +221,7 @@ async fn stranded_candidate_setup(landed: bool) -> StrandedCandidateSetup {
 
     // The candidate's expected post-state commitment, computed the same
     // way the server computes it (apply_delta on the initial state).
-    let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+    let miden_client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
     let expected_commitment_hex = {
         use crate::network::NetworkClient;
         miden_client

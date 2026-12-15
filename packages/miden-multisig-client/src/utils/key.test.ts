@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { PublicKeyFormat } from './key.js';
 
-vi.mock('@miden-sdk/miden-sdk', () => ({
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   Word: class {
     private u64s: BigUint64Array;
     constructor(u64s: BigUint64Array) {

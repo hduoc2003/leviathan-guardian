@@ -20,7 +20,7 @@ Guardian is:
 
 - **Non-custodial.** It never holds an account's spending key. The account
   owner does.
-- **Not the source of truth.** The Miden network remains authoritative for
+- **Not the source of truth.** The Leviathan network remains authoritative for
   account commitments. Guardian's database is a *coordination cache*, not a
   ledger.
 - **Pluggable.** Server, clients, and the multisig SDK are all in this
@@ -98,13 +98,13 @@ are:
 
 ## Transaction lifecycle
 
-A single transaction touches Guardian and the Miden network in five steps:
+A single transaction touches Guardian and the Leviathan network in five steps:
 
 ```mermaid
 sequenceDiagram
   participant U as User device
   participant G as Guardian
-  participant M as Miden network
+  participant M as Leviathan network
 
   U->>U: 1. Execute transaction locally, compute delta
   U->>G: 2. Submit signed delta (prev_commitment, nonce, payload)

@@ -6,7 +6,7 @@ import { GuardianHttpClient, type ProposalExecution } from '@openzeppelin/guardi
 import type { ProposalExecutionMode } from '../../../src/transaction/expiration.js';
 
 import { AccountInspector } from '../../../src/inspector.js';
-import { AccountId, FeltArray, NoteType, Poseidon2, TransactionSummary, Word } from '@miden-sdk/miden-sdk';
+import { AccountId, FeltArray, NoteType, Poseidon2, TransactionSummary, Word } from '@leviathan-sdk/leviathan-sdk';
 
 import { computeCommitmentFromTxSummary } from '../../../src/multisig/helpers.js';
 import { ProposalMetadataCodec } from '../../../src/proposal/metadata.js';
@@ -2579,7 +2579,7 @@ function adviceKeyFor(commitmentHex: string, messageHex: string): Word {
  * A custom proposal is deliberately not executed by `executeProposal`: the SDK
  * cannot rebuild an arbitrary producer transaction, so it hands back the
  * cosigner signatures and GUARDIAN's acknowledgement, and the integration
- * injects them into its own request and submits with its own Miden client. This
+ * injects them into its own request and submits with its own Leviathan client. This
  * scenario stops at that boundary rather than reimplementing an integration.
  *
  * What the boundary is worth asserting for: preparing re-executes the producer's

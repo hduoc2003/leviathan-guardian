@@ -1,4 +1,4 @@
-import { Account, TransactionSummary, Word } from '@miden-sdk/miden-sdk';
+import { Account, TransactionSummary, Word } from '@leviathan-sdk/leviathan-sdk';
 import { base64ToUint8Array, normalizeHexWord } from '../utils/encoding.js';
 
 /**

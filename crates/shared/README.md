@@ -18,7 +18,7 @@ This crate contains shared types and utilities for the GUARDIAN project.
 - `session_key`: the delegated P-256 session key: generation, raw `r || s`
   signing and verification
 - `retry`: Transient-failure classification, jittered backoff, and the retry
-  policy types shared by the Guardian server and the Miden SDK clients
+  policy types shared by the Guardian server and the Leviathan SDK clients
 - `account_delta`: Applying a Miden `AccountDelta` to an account, with or
   without an additional storage patch, and reconstructing an account from the
   delta that created it. A delta that carries account code creates an account

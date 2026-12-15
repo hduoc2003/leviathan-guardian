@@ -185,8 +185,8 @@ pub async fn action_sync_account(
             }
         }
 
-        // Sync with the Miden network using retry logic
-        print_waiting("Syncing with Miden network");
+        // Sync with the Leviathan network using retry logic
+        print_waiting("Syncing with Leviathan network");
 
         match sync_with_retry(state).await {
             Ok(()) => {

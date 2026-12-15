@@ -5,8 +5,8 @@ mod state;
 
 use miden_client::rpc::Endpoint;
 use miden_multisig_client::{
-    MidenCedar, MultisigClient, ProposalExecutionMode, ProverConfig, ProverRetryPolicy, RpcConfig,
-    RpcRetryPolicy, SignatureScheme,
+    LeviathanCedar, MultisigClient, ProposalExecutionMode, ProverConfig, ProverRetryPolicy,
+    RpcConfig, RpcRetryPolicy, SignatureScheme,
 };
 use rustyline::DefaultEditor;
 
@@ -28,7 +28,7 @@ async fn startup(editor: &mut DefaultEditor) -> Result<SessionState, String> {
     print_section("Configuration");
 
     // Network selection menu
-    println!("\n  Select Miden network:");
+    println!("\n  Select Leviathan network:");
     println!("    [1] Local (http://localhost:57291)");
     println!("    [2] Devnet (https://rpc.devnet.miden.io)");
     println!("    [3] Testnet (https://rpc.testnet.miden.io)");
@@ -41,7 +41,7 @@ async fn startup(editor: &mut DefaultEditor) -> Result<SessionState, String> {
     let local = || Endpoint::new("http".to_string(), "localhost".to_string(), Some(57291));
     // The network id renders account ids as bech32m addresses and checks pasted
     // ones; a local node is treated as devnet, and a custom endpoint says which.
-    let (miden_endpoint, network) = match network_choice.trim() {
+    let (leviathan_endpoint, network) = match network_choice.trim() {
         "" | "1" => (local(), DemoNetwork::Devnet),
         "2" => (
             Endpoint::new("https".to_string(), "rpc.devnet.miden.io".to_string(), None),
@@ -55,7 +55,7 @@ async fn startup(editor: &mut DefaultEditor) -> Result<SessionState, String> {
             ),
             DemoNetwork::Testnet,
         ),
-        "4" => (MidenCedar::endpoint(), DemoNetwork::Cedar),
+        "4" => (LeviathanCedar::endpoint(), DemoNetwork::Cedar),
         "5" => (
             Endpoint::new(
                 "https".to_string(),
@@ -65,8 +65,8 @@ async fn startup(editor: &mut DefaultEditor) -> Result<SessionState, String> {
             DemoNetwork::Mainnet,
         ),
         "6" => {
-            let custom_url = prompt_input(editor, "Enter Miden Node URL: ")?;
-            let endpoint = parse_miden_endpoint(&custom_url)?;
+            let custom_url = prompt_input(editor, "Enter Leviathan Node URL: ")?;
+            let endpoint = parse_leviathan_endpoint(&custom_url)?;
             let network = prompt_input(
                 editor,
                 "Network of this endpoint ([1] devnet, [2] testnet, [3] cedar, [4] mainnet) [1]: ",
@@ -132,10 +132,10 @@ async fn startup(editor: &mut DefaultEditor) -> Result<SessionState, String> {
 
     println!("\n  GUARDIAN Server: {}", guardian_endpoint);
     println!(
-        "  Miden Node: {}://{}{}",
-        miden_endpoint.protocol(),
-        miden_endpoint.host(),
-        miden_endpoint
+        "  Leviathan Node: {}://{}{}",
+        leviathan_endpoint.protocol(),
+        leviathan_endpoint.host(),
+        leviathan_endpoint
             .port()
             .map(|p| format!(":{}", p))
             .unwrap_or_default()
@@ -182,7 +182,7 @@ async fn startup(editor: &mut DefaultEditor) -> Result<SessionState, String> {
     ));
 
     let mut builder = MultisigClient::builder()
-        .miden_endpoint(miden_endpoint)
+        .leviathan_endpoint(leviathan_endpoint)
         .guardian_endpoint(&guardian_endpoint)
         .prover_config(prover_config)
         .rpc_config(rpc_config);
@@ -218,14 +218,14 @@ async fn startup(editor: &mut DefaultEditor) -> Result<SessionState, String> {
     Ok(state)
 }
 
-fn parse_miden_endpoint(input: &str) -> Result<Endpoint, String> {
+fn parse_leviathan_endpoint(input: &str) -> Result<Endpoint, String> {
     if !input.starts_with("http://") && !input.starts_with("https://") {
-        return Err("Miden endpoint must start with http:// or https://".to_string());
+        return Err("Leviathan endpoint must start with http:// or https://".to_string());
     }
 
     let url_parts: Vec<&str> = input.split("://").collect();
     if url_parts.len() != 2 {
-        return Err("Invalid Miden endpoint format".to_string());
+        return Err("Invalid Leviathan endpoint format".to_string());
     }
 
     let protocol = url_parts[0];
@@ -277,23 +277,23 @@ fn optional_env(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Reads the optional node RPC policy from `MIDEN_RPC_MAX_ATTEMPTS` and
-/// `MIDEN_RPC_TIMEOUT_MS`; unset variables keep the SDK defaults.
+/// Reads the optional node RPC policy from `LEVIATHAN_RPC_MAX_ATTEMPTS` and
+/// `LEVIATHAN_RPC_TIMEOUT_MS`; unset variables keep the SDK defaults.
 fn rpc_config_from_env() -> Result<RpcConfig, String> {
     let mut rpc_config = RpcConfig::new();
-    if let Some(value) = optional_env("MIDEN_RPC_MAX_ATTEMPTS")? {
+    if let Some(value) = optional_env("LEVIATHAN_RPC_MAX_ATTEMPTS")? {
         let max_attempts = value
             .parse::<u32>()
-            .map_err(|error| format!("Invalid MIDEN_RPC_MAX_ATTEMPTS: {error}"))?;
+            .map_err(|error| format!("Invalid LEVIATHAN_RPC_MAX_ATTEMPTS: {error}"))?;
         if max_attempts == 0 {
-            return Err("MIDEN_RPC_MAX_ATTEMPTS must be a positive integer, got 0".to_string());
+            return Err("LEVIATHAN_RPC_MAX_ATTEMPTS must be a positive integer, got 0".to_string());
         }
         rpc_config = rpc_config.with_retry_policy(RpcRetryPolicy::new(max_attempts));
     }
-    if let Some(value) = optional_env("MIDEN_RPC_TIMEOUT_MS")? {
+    if let Some(value) = optional_env("LEVIATHAN_RPC_TIMEOUT_MS")? {
         let timeout_ms = value
             .parse::<u64>()
-            .map_err(|error| format!("Invalid MIDEN_RPC_TIMEOUT_MS: {error}"))?;
+            .map_err(|error| format!("Invalid LEVIATHAN_RPC_TIMEOUT_MS: {error}"))?;
         rpc_config = rpc_config
             .with_timeout_ms(timeout_ms)
             .map_err(|error| error.to_string())?;
@@ -302,9 +302,9 @@ fn rpc_config_from_env() -> Result<RpcConfig, String> {
 }
 
 /// Reads the optional note transport endpoint override from
-/// `MIDEN_NOTE_TRANSPORT_URL`; unset keeps the SDK's preset mapping.
+/// `LEVIATHAN_NOTE_TRANSPORT_URL`; unset keeps the SDK's preset mapping.
 fn note_transport_url_from_env() -> Result<Option<String>, String> {
-    optional_env("MIDEN_NOTE_TRANSPORT_URL")
+    optional_env("LEVIATHAN_NOTE_TRANSPORT_URL")
 }
 
 #[tokio::main]

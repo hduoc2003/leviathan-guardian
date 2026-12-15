@@ -1,4 +1,4 @@
-//! A scripted in-process Miden node for wire-level retry tests.
+//! A scripted in-process Leviathan node for wire-level retry tests.
 //!
 //! Unit tests elsewhere inject typed errors at the trait boundary; this
 //! module serves a real tonic gRPC server so tests exercise the actual

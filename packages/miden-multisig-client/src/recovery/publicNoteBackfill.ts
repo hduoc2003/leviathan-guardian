@@ -15,14 +15,14 @@ import {
   type CommittedNote,
   Endpoint,
   type InputNoteRecord,
-  type MidenClient,
+  type LeviathanClient,
   type Note,
   type NoteInclusionProof,
   NoteScript,
   NoteTag,
   NoteType,
   RpcClient,
-} from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
 
 import { errorMessage } from '../connectivity.js';
 import {
@@ -33,7 +33,7 @@ import {
   type NoteImportOutcome,
   reclassifyConsumedImports,
 } from './proposalNoteImport.js';
-import { requireMidenRpcEndpoint } from '../config.js';
+import { requireLeviathanRpcEndpoint } from '../config.js';
 import { resolveRpcConfig, type RpcConfig } from '../rpc/config.js';
 import { isTransientRpcError } from '../rpc/errors.js';
 import { retryRpcRead } from '../rpc/retry.js';
@@ -175,9 +175,9 @@ export interface PublicBackfillReport {
 export interface BackfillPublicNotesOptions {
   /** Hex ID of the account whose standard note tag should be scanned. */
   accountId: string;
-  /** Miden node RPC endpoint used for the scan and body fetches. Must point
-   * at the same network as the injected Miden client. */
-  midenRpcEndpoint: string;
+  /** Leviathan node RPC endpoint used for the scan and body fetches. Must point
+   * at the same network as the injected Leviathan client. */
+  leviathanRpcEndpoint: string;
   /** First block of the scan range (default: genesis). */
   fromBlock?: number;
   /** Last block of the scan range (default: the current chain tip). */
@@ -236,12 +236,12 @@ export interface BackfillPublicNotesOptions {
  * ```
  */
 export async function backfillPublicNotesByTag(
-  midenClient: MidenClient,
+  midenClient: LeviathanClient,
   options: BackfillPublicNotesOptions,
 ): Promise<PublicBackfillReport> {
-  const midenRpcEndpoint = requireMidenRpcEndpoint(options.midenRpcEndpoint);
+  const leviathanRpcEndpoint = requireLeviathanRpcEndpoint(options.leviathanRpcEndpoint);
   const rpcConfig = resolveRpcConfig(options.rpc);
-  const rpcClient = new RpcClient(new Endpoint(midenRpcEndpoint));
+  const rpcClient = new RpcClient(new Endpoint(leviathanRpcEndpoint));
   // Parse eagerly so a malformed account ID throws before any network work.
   AccountId.fromHex(options.accountId);
 

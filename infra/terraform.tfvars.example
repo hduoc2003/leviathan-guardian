@@ -13,8 +13,8 @@ aws_region = "us-east-1"
 # After pushing to ECR, set this to the full image URI
 server_image_uri = "123456789012.dkr.ecr.us-east-1.amazonaws.com/guardian-server:latest"
 
-# Optional: Miden network for the deployed GUARDIAN server
-# server_network_type = "MidenTestnet"
+# Optional: Leviathan network for the deployed GUARDIAN server
+# server_network_type = "testnet"
 
 # Optional: Falcon public keys allowed to log in as dashboard operators.
 # When set, Terraform creates <stack_name>/server/operator-public-keys.

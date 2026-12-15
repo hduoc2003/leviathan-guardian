@@ -32,7 +32,7 @@ pub(crate) const DEFAULT_FILESYSTEM_AGGREGATE_THRESHOLD: usize = 1_000;
 /// once (in `main.rs`) and threads it here through the builder via
 /// [`DashboardConfig::from_env_for_network`], which overrides the field.
 /// Testnet matches the historical default `environment()` label.
-pub(crate) const DEFAULT_NETWORK_TYPE: NetworkType = NetworkType::MidenTestnet;
+pub(crate) const DEFAULT_NETWORK_TYPE: NetworkType = NetworkType::LeviathanTestnet;
 
 #[derive(Clone, Debug)]
 pub struct DashboardConfig {
@@ -47,9 +47,9 @@ pub struct DashboardConfig {
     /// `/dashboard/stats` aggregate
     /// (`GUARDIAN_DASHBOARD_STATS_REFRESH_INTERVAL_SECS`).
     pub(crate) stats_refresh_interval: std::time::Duration,
-    /// The Miden network this server is configured against
+    /// The Leviathan network this server is configured against
     /// (`GUARDIAN_NETWORK_TYPE`, threaded through the server builder).
-    /// A server talks to exactly one Miden network, so
+    /// A server talks to exactly one Leviathan network, so
     /// network-dependent rendering — the `/dashboard/info` environment
     /// label, bech32 address HRPs — derives from this, never from
     /// per-account metadata, which clients may omit at registration.
@@ -132,11 +132,11 @@ impl DashboardConfig {
 
 fn environment_for_network(network_type: NetworkType) -> &'static str {
     match network_type {
-        NetworkType::MidenLocal => "local",
-        NetworkType::MidenDevnet => "devnet",
-        NetworkType::MidenTestnet => "testnet",
-        NetworkType::MidenCedar => "cedar",
-        NetworkType::MidenMainnet => "mainnet",
+        NetworkType::LeviathanLocal => "local",
+        NetworkType::LeviathanDevnet => "devnet",
+        NetworkType::LeviathanTestnet => "testnet",
+        NetworkType::LeviathanCedar => "cedar",
+        NetworkType::LeviathanMainnet => "mainnet",
     }
 }
 
@@ -245,7 +245,7 @@ mod tests {
     fn commitment_rate_limit_unpartitioned_for_single_replica() {
         let _guard = EnvVarGuard::remove("GUARDIAN_MAX_REPLICAS");
         let config =
-            DashboardConfig::from_env_for_network(NetworkType::MidenTestnet).expect("config");
+            DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet).expect("config");
         assert_eq!(
             config.commitment_rate_limit.burst_per_sec,
             DEFAULT_PUBKEY_RATE_BURST_PER_SEC
@@ -260,7 +260,7 @@ mod tests {
     fn commitment_rate_limit_is_partitioned_by_max_replicas() {
         let _guard = EnvVarGuard::set("GUARDIAN_MAX_REPLICAS", "5");
         let config =
-            DashboardConfig::from_env_for_network(NetworkType::MidenTestnet).expect("config");
+            DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet).expect("config");
         assert_eq!(config.commitment_rate_limit.burst_per_sec, 1); // 6 / 5
         assert_eq!(config.commitment_rate_limit.per_min, 6); // 30 / 5
     }
@@ -269,7 +269,7 @@ mod tests {
     fn commitment_rate_limit_is_partitioned_by_six_replicas() {
         let _guard = EnvVarGuard::set("GUARDIAN_MAX_REPLICAS", "6");
         let config =
-            DashboardConfig::from_env_for_network(NetworkType::MidenTestnet).expect("config");
+            DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet).expect("config");
         assert_eq!(config.commitment_rate_limit.burst_per_sec, 1);
         assert_eq!(config.commitment_rate_limit.per_min, 5);
     }
@@ -282,7 +282,7 @@ mod tests {
             (ENV_COMMITMENT_RATE_PER_MIN, Some("60")),
         ]);
         let config =
-            DashboardConfig::from_env_for_network(NetworkType::MidenTestnet).expect("config");
+            DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet).expect("config");
         assert_eq!(config.commitment_rate_limit.burst_per_sec, 2);
         assert_eq!(config.commitment_rate_limit.per_min, 10);
     }
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn commitment_rate_limit_rejects_invalid_overrides() {
         let _guard = EnvVarGuard::set(ENV_COMMITMENT_RATE_PER_MIN, "not-a-number");
-        let error = DashboardConfig::from_env_for_network(NetworkType::MidenTestnet)
+        let error = DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet)
             .expect_err("invalid rate must fail");
         assert!(error.contains(ENV_COMMITMENT_RATE_PER_MIN));
     }
@@ -299,7 +299,7 @@ mod tests {
     fn commitment_rate_limit_partition_clamps_to_at_least_one() {
         let _guard = EnvVarGuard::set("GUARDIAN_MAX_REPLICAS", "50");
         let config =
-            DashboardConfig::from_env_for_network(NetworkType::MidenTestnet).expect("config");
+            DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet).expect("config");
         // Floor would be 0 (deny every login on this replica); the ≥1 clamp
         // keeps operator login alive at the cost of a replica-count-bounded
         // aggregate for a single commitment.
@@ -314,7 +314,7 @@ mod tests {
             "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
         );
         let mut config =
-            DashboardConfig::from_env_for_network(NetworkType::MidenTestnet).expect("parses");
+            DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet).expect("parses");
         assert!(config.take_cursor_secret().is_some());
         assert!(
             config.take_cursor_secret().is_none(),
@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn from_env_rejects_invalid_cursor_secret_hex() {
         let _guard = EnvVarGuard::set("GUARDIAN_DASHBOARD_CURSOR_SECRET", "not-hex");
-        let err = DashboardConfig::from_env_for_network(NetworkType::MidenTestnet)
+        let err = DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet)
             .expect_err("invalid hex must error");
         assert!(
             err.contains("GUARDIAN_DASHBOARD_CURSOR_SECRET"),
@@ -337,11 +337,11 @@ mod tests {
     fn environment_is_derived_from_network_type() {
         let _cursor = EnvVarGuard::remove("GUARDIAN_DASHBOARD_CURSOR_SECRET");
         for (network, environment) in [
-            (NetworkType::MidenLocal, "local"),
-            (NetworkType::MidenDevnet, "devnet"),
-            (NetworkType::MidenTestnet, "testnet"),
-            (NetworkType::MidenCedar, "cedar"),
-            (NetworkType::MidenMainnet, "mainnet"),
+            (NetworkType::LeviathanLocal, "local"),
+            (NetworkType::LeviathanDevnet, "devnet"),
+            (NetworkType::LeviathanTestnet, "testnet"),
+            (NetworkType::LeviathanCedar, "cedar"),
+            (NetworkType::LeviathanMainnet, "mainnet"),
         ] {
             assert_eq!(
                 DashboardConfig::from_env_for_network(network)
@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn blank_cursor_secret_reads_as_unset() {
         let _guard = EnvVarGuard::set("GUARDIAN_DASHBOARD_CURSOR_SECRET", "   ");
-        let config = DashboardConfig::from_env_for_network(NetworkType::MidenTestnet)
+        let config = DashboardConfig::from_env_for_network(NetworkType::LeviathanTestnet)
             .expect("a blank cursor secret must not fail startup");
         assert!(config.cursor_secret.is_none());
     }

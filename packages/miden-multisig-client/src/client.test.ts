@@ -3,8 +3,8 @@ import { MultisigClient } from './client.js';
 import { readOnChainCommitment } from './state/adopt.js';
 import type { Signer } from './types.js';
 
-// Mock the Miden SDK
-vi.mock('@miden-sdk/miden-sdk', () => ({
+// Mock the Leviathan SDK
+vi.mock('@leviathan-sdk/leviathan-sdk', () => ({
   AccountId: {
     fromHex: vi.fn((hex: string) => ({ toString: () => hex })),
   },
@@ -80,8 +80,8 @@ const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
 const GUARDIAN_URL = 'http://localhost:3000';
-const MIDEN_RPC = 'http://localhost:57291';
-const CLIENT_CONFIG = { guardianEndpoint: GUARDIAN_URL, midenRpcEndpoint: MIDEN_RPC };
+const LEVIATHAN_RPC = 'http://localhost:57291';
+const CLIENT_CONFIG = { guardianEndpoint: GUARDIAN_URL, leviathanRpcEndpoint: LEVIATHAN_RPC };
 
 describe('MultisigClient', () => {
   let webClient: any;
@@ -181,27 +181,27 @@ describe('MultisigClient', () => {
     it('should create client with custom GUARDIAN endpoint', () => {
       const client = new MultisigClient(webClient, {
         guardianEndpoint: 'http://custom:8080',
-        midenRpcEndpoint: MIDEN_RPC,
+        leviathanRpcEndpoint: LEVIATHAN_RPC,
       });
       expect(client).toBeInstanceOf(MultisigClient);
     });
 
     it('throws when the config object is omitted', () => {
       expect(() => new (MultisigClient as any)(webClient)).toThrow(
-        'missing required configuration: midenRpcEndpoint',
+        'missing required configuration: leviathanRpcEndpoint',
       );
     });
 
     it.each([undefined, null, 42, '', '   '])(
-      'throws before any network or store access when midenRpcEndpoint is %j',
+      'throws before any network or store access when leviathanRpcEndpoint is %j',
       (endpoint) => {
         expect(
           () =>
             new MultisigClient(webClient, {
               guardianEndpoint: GUARDIAN_URL,
-              midenRpcEndpoint: endpoint as any,
+              leviathanRpcEndpoint: endpoint as any,
             }),
-        ).toThrow('missing required configuration: midenRpcEndpoint');
+        ).toThrow('missing required configuration: leviathanRpcEndpoint');
         expect(mockFetch).not.toHaveBeenCalled();
         expect(webClient.accounts.get).not.toHaveBeenCalled();
         expect(webClient.accounts.insert).not.toHaveBeenCalled();
@@ -215,7 +215,7 @@ describe('MultisigClient', () => {
           () =>
             new MultisigClient(webClient, {
               guardianEndpoint: endpoint as any,
-              midenRpcEndpoint: MIDEN_RPC,
+              leviathanRpcEndpoint: LEVIATHAN_RPC,
             }),
         ).toThrow('missing required configuration: guardianEndpoint');
         expect(mockFetch).not.toHaveBeenCalled();
@@ -546,7 +546,7 @@ describe('MultisigClient', () => {
       }
 
       async function stubGuardianAccount(account: unknown) {
-        const { Account } = await import('@miden-sdk/miden-sdk');
+        const { Account } = await import('@leviathan-sdk/leviathan-sdk');
         vi.mocked(Account.deserialize).mockReturnValueOnce(account as never);
         mockFetch.mockResolvedValueOnce({
           ok: true,

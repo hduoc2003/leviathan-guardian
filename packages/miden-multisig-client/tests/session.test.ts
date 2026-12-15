@@ -7,7 +7,7 @@ import {
   sessionRequestEnvelope,
 } from '@openzeppelin/guardian-client';
 import type { GuardianHttpClient, Signer } from '@openzeppelin/guardian-client';
-import type { MidenClient } from '@miden-sdk/miden-sdk';
+import type { LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { MultisigClient } from '../src/client.js';
@@ -673,9 +673,9 @@ describe('MultisigClient sessions', () => {
   }
 
   function multisigClient(): MultisigClient {
-    return new MultisigClient({} as MidenClient, {
+    return new MultisigClient({} as LeviathanClient, {
       guardianEndpoint: 'http://guardian.test',
-      midenRpcEndpoint: 'http://rpc.test',
+      leviathanRpcEndpoint: 'http://rpc.test',
     });
   }
 

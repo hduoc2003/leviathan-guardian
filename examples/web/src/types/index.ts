@@ -1,5 +1,5 @@
-import type { AuthSecretKey } from '@miden-sdk/miden-sdk';
-import type { SignatureScheme } from '@openzeppelin/miden-multisig-client';
+import type { AuthSecretKey } from '@leviathan-sdk/leviathan-sdk';
+import type { SignatureScheme } from '@leviathan/multisig-client';
 
 export interface LocalSignerInfo {
   commitment: string;

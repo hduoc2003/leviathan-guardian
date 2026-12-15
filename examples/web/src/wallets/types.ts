@@ -1,4 +1,4 @@
-import type { SignatureScheme } from '@openzeppelin/miden-multisig-client';
+import type { SignatureScheme } from '@leviathan/multisig-client';
 
 export type WalletSource = 'local' | 'miden-wallet';
 

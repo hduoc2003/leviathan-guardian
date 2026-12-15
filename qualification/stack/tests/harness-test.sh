@@ -54,8 +54,8 @@ compose_accepts_project() {
   # without them, which is what stops a run from silently mounting whatever the
   # previous one left behind.
   QUAL_SERVER_IMAGE=test:latest \
-  QUAL_NETWORK_TYPE=MidenLocal \
-  QUAL_MIDEN_RPC_ENDPOINT=http://rpc-stub:57291 \
+  QUAL_NETWORK_TYPE=LeviathanLocal \
+  QUAL_LEVIATHAN_RPC_ENDPOINT=http://rpc-stub:57291 \
   QUAL_POSTGRES_PASSWORD=placeholder \
   QUAL_ACK_KEYS_DIR=/tmp/qual-test/ack-keys \
   QUAL_ACK_KEYS_MIGRATION_DIR=/tmp/qual-test/ack-keys-migration-target \
@@ -69,8 +69,8 @@ compose_accepts_project() {
 # share one set of acknowledgement keys again.
 compose_rejects_missing_run_dirs() {
   QUAL_SERVER_IMAGE=test:latest \
-  QUAL_NETWORK_TYPE=MidenLocal \
-  QUAL_MIDEN_RPC_ENDPOINT=http://rpc-stub:57291 \
+  QUAL_NETWORK_TYPE=LeviathanLocal \
+  QUAL_LEVIATHAN_RPC_ENDPOINT=http://rpc-stub:57291 \
   QUAL_POSTGRES_PASSWORD=placeholder \
     docker compose -p qual-test -f "${STACK_DIR}/compose.yml" config >/dev/null 2>&1
 }

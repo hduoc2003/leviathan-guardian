@@ -1,4 +1,4 @@
-import { TransactionProver } from '@miden-sdk/miden-sdk';
+import { TransactionProver } from '@leviathan-sdk/leviathan-sdk';
 
 export interface ProverRetryPolicy {
   maxAttempts?: number;

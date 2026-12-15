@@ -30,7 +30,7 @@ use miden_protocol::transaction::{
 use miden_rpc_client::{MidenRpcClient, primitives, rpc};
 use miden_standards::account::auth::AuthGuardedMultisig;
 
-/// Miden network client for fetching on-chain account data
+/// Leviathan network client for fetching on-chain account data
 pub struct MidenNetworkClient {
     client: MidenRpcClient,
     /// The chain's fee faucet and the largest fee a transaction can owe, as last read by
@@ -117,12 +117,12 @@ impl FeeCache {
 }
 
 impl MidenNetworkClient {
-    /// Create a new Miden network client from a NetworkType
+    /// Create a new Leviathan network client from a NetworkType
     pub async fn from_network(network: NetworkType) -> Result<Self, String> {
         Self::from_settings(&MidenRpcSettings::from_env(network)?).await
     }
 
-    /// Create a new Miden network client from resolved RPC settings.
+    /// Create a new Leviathan network client from resolved RPC settings.
     pub(crate) async fn from_settings(settings: &MidenRpcSettings) -> Result<Self, String> {
         let mut client = MidenRpcClient::connect_with_settings(
             settings.endpoint().expose_secret(),
@@ -132,7 +132,7 @@ impl MidenNetworkClient {
         .map_err(|e| e.to_string())?;
         client.set_retry_observer(std::sync::Arc::new(|operation| {
             metrics::counter!(
-                crate::metrics::names::MIDEN_RPC_RETRIES_TOTAL,
+                crate::metrics::names::LEVIATHAN_RPC_RETRIES_TOTAL,
                 crate::metrics::names::LABEL_OPERATION => operation
             )
             .increment(1);
@@ -158,7 +158,7 @@ impl MidenNetworkClient {
         }
     }
 
-    /// True when an on-chain commitment is the empty-word digest the Miden
+    /// True when an on-chain commitment is the empty-word digest the Leviathan
     /// node reports for an account it has never seen — i.e. the account's
     /// first transaction has not landed yet. This sentinel is a Miden
     /// protocol detail; it is translated to [`StateVerification::Absent`]
@@ -484,7 +484,7 @@ impl MidenNetworkClient {
         let mut storage_entries = Vec::new();
 
         if is_multisig {
-            // Miden multisigs include a map of executed transactions to prevent replay attacks.
+            // Leviathan multisigs include a map of executed transactions to prevent replay attacks.
             // This affects determinism on simulations as the simulation won't pass the authentication,
             // therefore, the transaction won't be added to the mapping.
             //
@@ -594,14 +594,14 @@ impl NetworkClient for MidenNetworkClient {
             .get_observed_account_commitment(&account_id, read_mode)
             .await;
         metrics::counter!(
-            crate::metrics::names::MIDEN_RPC_REQUESTS_TOTAL,
+            crate::metrics::names::LEVIATHAN_RPC_REQUESTS_TOTAL,
             crate::metrics::names::LABEL_OPERATION => "get_account_commitment",
             crate::metrics::names::LABEL_OUTCOME =>
                 crate::metrics::labels::Outcome::from_ok(rpc_result.is_ok()).as_str()
         )
         .increment(1);
         metrics::histogram!(
-            crate::metrics::names::MIDEN_RPC_DURATION_SECONDS,
+            crate::metrics::names::LEVIATHAN_RPC_DURATION_SECONDS,
             crate::metrics::names::LABEL_OPERATION => "get_account_commitment"
         )
         .record(rpc_started.elapsed().as_secs_f64());
@@ -610,10 +610,10 @@ impl NetworkClient for MidenNetworkClient {
             tracing::error!(
                 account_id = %crate::account_address::display(&account_id.to_hex()),
                 error = %e,
-                "Failed to fetch account commitment from Miden network"
+                "Failed to fetch account commitment from Leviathan network"
             );
             format!(
-                "Failed to verify account '{}' on Miden network: {e}",
+                "Failed to verify account '{}' on Leviathan network: {e}",
                 crate::account_address::display(&account_id.to_hex())
             )
         })?;
@@ -962,10 +962,10 @@ impl NetworkClient for MidenNetworkClient {
             tracing::warn!(
                 account_id = %crate::account_address::display(&account_id.to_hex()),
                 error = %e,
-                "Failed to fetch account storage details from Miden network"
+                "Failed to fetch account storage details from Leviathan network"
             );
             format!(
-                "Failed to read guardian binding for '{}' on Miden network: {e}",
+                "Failed to read guardian binding for '{}' on Leviathan network: {e}",
                 crate::account_address::display(&account_id.to_hex())
             )
         })?;
@@ -997,8 +997,8 @@ impl NetworkClient for MidenNetworkClient {
         // Sweep-only reads, deferred and retried: warnings, see
         // `fetch_on_chain_guardian_binding`.
         let tip = tip.map_err(|e| {
-            tracing::warn!(error = %e, "Failed to read the Miden chain tip");
-            format!("Failed to read the chain tip on Miden network: {e}")
+            tracing::warn!(error = %e, "Failed to read the Leviathan chain tip");
+            format!("Failed to read the chain tip on Leviathan network: {e}")
         })?;
 
         let mut from = from_block;
@@ -1013,10 +1013,10 @@ impl NetworkClient for MidenNetworkClient {
                 tracing::warn!(
                     account_id = %crate::account_address::display(&account_id.to_hex()),
                     error = %e,
-                    "Failed to sync account transactions from Miden network"
+                    "Failed to sync account transactions from Leviathan network"
                 );
                 format!(
-                    "Failed to read transactions of '{}' on Miden network: {e}",
+                    "Failed to read transactions of '{}' on Leviathan network: {e}",
                     crate::account_address::display(&account_id.to_hex())
                 )
             })?;
@@ -1180,14 +1180,14 @@ impl NetworkClient for MidenNetworkClient {
 /// RPC method name, a closed set).
 pub(crate) fn record_rpc(operation: &'static str, started: std::time::Instant, ok: bool) {
     metrics::counter!(
-        crate::metrics::names::MIDEN_RPC_REQUESTS_TOTAL,
+        crate::metrics::names::LEVIATHAN_RPC_REQUESTS_TOTAL,
         crate::metrics::names::LABEL_OPERATION => operation,
         crate::metrics::names::LABEL_OUTCOME =>
             crate::metrics::labels::Outcome::from_ok(ok).as_str()
     )
     .increment(1);
     metrics::histogram!(
-        crate::metrics::names::MIDEN_RPC_DURATION_SECONDS,
+        crate::metrics::names::LEVIATHAN_RPC_DURATION_SECONDS,
         crate::metrics::names::LABEL_OPERATION => operation
     )
     .record(started.elapsed().as_secs_f64());
@@ -1351,7 +1351,7 @@ mod tests {
 
     #[test]
     fn test_network_type_rpc_endpoint() {
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         assert_eq!(network.rpc_endpoint(), "https://rpc.testnet.miden.io");
     }
 
@@ -2040,7 +2040,7 @@ mod tests {
 
     #[tokio::test]
     async fn account_nonce_reads_the_stored_state() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
         let account_json: serde_json::Value =
             serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON)
                 .expect("Failed to parse account fixture");
@@ -2079,7 +2079,7 @@ mod tests {
         // an `Ok(Opaque)` proves the private-account branch returned
         // before touching the network.
         use miden_protocol::account::{AccountIdVersion, AccountType, AssetCallbackFlag};
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal);
         let private_id = AccountId::dummy(
             [1u8; 15],
             AccountIdVersion::Version1,
@@ -2097,14 +2097,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live network access and system TLS roots; covered by integration suites"]
     async fn test_client_from_network_type() {
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         let result = MidenNetworkClient::from_network(network).await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn test_get_state_head_invalid_state_json() {
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         let client = MidenNetworkClient::lazy_for_test(network);
 
         let account_id_hex = "0x8a8a8a8a8a8a8a010a8a8a8a8a8a8a";
@@ -2123,7 +2123,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_state_head_invalid_format() {
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         let client = MidenNetworkClient::lazy_for_test(network);
 
         let invalid_account_id = "not_a_valid_hex";
@@ -2140,7 +2140,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_verify_commitment_rejects_invalid_account_id_before_rpc() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
 
         let result = client
             .verify_commitment("not_a_valid_hex", "0xexpected", RpcReadMode::SingleAttempt)
@@ -2156,7 +2156,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_guardian_commitment_success() {
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         let client = MidenNetworkClient::lazy_for_test(network);
 
         let account_json: serde_json::Value =
@@ -2205,7 +2205,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_first_state_accepts_only_a_new_account() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let (new_account, _, _, _) = mixed_account_json();
         assert_eq!(client.validate_first_state(&new_account), Ok(()));
 
@@ -2216,7 +2216,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_update_auth_promotes_a_single_scheme_auth_of_a_mixed_state() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let (state_json, falcon, ecdsa, _) = mixed_account_json();
         let current = Auth::MidenEcdsa {
             cosigner_commitments: vec![falcon.clone(), ecdsa.clone()],
@@ -2253,7 +2253,7 @@ mod tests {
 
     #[tokio::test]
     async fn auth_binding_carries_signer_and_guardian_schemes() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let (state_json, falcon, ecdsa, guardian) = mixed_account_json();
         let binding = client
             .account_auth_binding(&state_json)
@@ -2277,7 +2277,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_guardian_commitment_checks_a_mixed_accounts_guardian_scheme() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let (state_json, _, _, guardian) = mixed_account_json();
         assert!(
             client
@@ -2346,7 +2346,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_multisig_auth_accepts_every_approver_with_a_supported_scheme() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let (mixed, _, _, _) = mixed_account_json();
         assert_eq!(client.validate_multisig_auth(&mixed), Ok(()));
         let fixture: serde_json::Value =
@@ -2366,7 +2366,7 @@ mod tests {
     /// so a multisig approver without a supported one is refused.
     #[tokio::test]
     async fn validate_multisig_auth_rejects_a_missing_or_unknown_approver_scheme() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let ecdsa = Some(SignatureScheme::Ecdsa.auth_scheme_id() as u32);
         for ids in [[ecdsa, None], [ecdsa, Some(99)]] {
             let error = client
@@ -2387,7 +2387,7 @@ mod tests {
     /// Guardian registers only guarded multisig accounts.
     #[tokio::test]
     async fn validate_multisig_auth_rejects_a_state_without_the_multisig() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let error = client
             .validate_multisig_auth(&approver_state(&[None, None], false))
             .unwrap_err();
@@ -2402,7 +2402,7 @@ mod tests {
     /// would verify this server's acknowledgements under the other scheme.
     #[tokio::test]
     async fn test_validate_guardian_commitment_rejects_scheme_mismatch() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let account_json: serde_json::Value =
             serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON)
                 .expect("Failed to parse account fixture");
@@ -2425,7 +2425,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_guardian_commitment_mismatch() {
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         let client = MidenNetworkClient::lazy_for_test(network);
 
         let account_json: serde_json::Value =
@@ -2451,7 +2451,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_apply_delta() {
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         let client = MidenNetworkClient::lazy_for_test(network);
 
         let account_json: serde_json::Value =
@@ -2488,7 +2488,7 @@ mod tests {
 
     #[tokio::test]
     async fn account_nonce_tracks_applied_deltas() {
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         let client = MidenNetworkClient::lazy_for_test(network);
 
         let account_json: serde_json::Value =
@@ -2527,7 +2527,7 @@ mod tests {
     /// `GET /state` holds.
     #[tokio::test]
     async fn stored_heads_carry_the_decoded_nonce() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let account_json: serde_json::Value =
             serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON)
                 .expect("Failed to parse account fixture");
@@ -2583,7 +2583,7 @@ mod tests {
     /// #328), so they must equal what a fresh decode of that blob reads.
     #[tokio::test]
     async fn module_views_from_the_apply_decode_match_separate_decodes() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let account_json: serde_json::Value =
             serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON).unwrap();
         let delta_fixture: serde_json::Value =
@@ -2635,7 +2635,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_and_apply_delta_matches_separate_passes() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let account_json: serde_json::Value =
             serde_json::from_str(crate::testing::fixtures::ACCOUNT_JSON)
                 .expect("Failed to parse account fixture");
@@ -2702,7 +2702,7 @@ mod tests {
         use miden_standards::account::auth::NoAuth;
         use miden_standards::account::wallets::BasicWallet;
 
-        let network = NetworkType::MidenTestnet;
+        let network = NetworkType::LeviathanTestnet;
         let client = MidenNetworkClient::lazy_for_test(network);
 
         // Create a simple account without GUARDIAN auth to test the full state delta path
@@ -2817,7 +2817,7 @@ mod tests {
     }
 
     fn assert_refused_on_every_path(stored: &Account, payload: &serde_json::Value) {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let stored_json = stored.to_json();
         let stored_commitment = format!("0x{}", hex::encode(stored.to_commitment().as_bytes()));
         for refused in [
@@ -2875,7 +2875,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_creation_delta_of_the_stored_account_is_applied() {
-        let client = MidenNetworkClient::lazy_for_test(NetworkType::MidenTestnet);
+        let client = MidenNetworkClient::lazy_for_test(NetworkType::LeviathanTestnet);
         let stored = wallet_builder(0xAB)
             .build()
             .expect("Failed to build account");

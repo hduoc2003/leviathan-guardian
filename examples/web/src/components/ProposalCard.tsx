@@ -5,7 +5,7 @@ import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { copyToClipboard } from '@/lib/helpers';
 import { getEffectiveThreshold } from '@/lib/procedures';
-import type { Proposal, ProposalType, ProcedureName } from '@openzeppelin/miden-multisig-client';
+import type { Proposal, ProposalType, ProcedureName } from '@leviathan/multisig-client';
 import type { WalletSource } from '@/wallets/types';
 
 interface ProposalCardProps {

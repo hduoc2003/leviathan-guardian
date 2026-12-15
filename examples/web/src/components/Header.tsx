@@ -10,7 +10,7 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover';
 import { copyToClipboard, truncateHex } from '@/lib/helpers';
-import type { SignatureScheme } from '@openzeppelin/miden-multisig-client';
+import type { SignatureScheme } from '@leviathan/multisig-client';
 import type { WalletSource } from '@/wallets/types';
 
 interface HeaderProps {
@@ -66,7 +66,7 @@ export function Header({
 
   return (
     <header className="flex items-center justify-between py-4 px-6 border-b">
-      <h1 className="text-xl font-bold">Miden Multisig</h1>
+      <h1 className="text-xl font-bold">Leviathan Multisig</h1>
 
       <div className="flex items-center gap-2">
         {/* Wallet Source Selector */}

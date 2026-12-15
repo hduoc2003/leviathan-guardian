@@ -94,6 +94,6 @@ cargo test -p guardian-shared --test session_request_vectors
 cargo test -p guardian-server --lib --features integration -- \
   testing::integration::session_http testing::integration::canonical_nonce_http
 ./scripts/test-postgres.sh        # when admission SQL changed
-(cd packages && npm test -w @openzeppelin/guardian-client && npm test -w @openzeppelin/miden-multisig-client)
+(cd packages && npm test -w @openzeppelin/guardian-client && npm test -w @leviathan/multisig-client)
 .agents/skills/verify-auth-replay/check.sh
 ```

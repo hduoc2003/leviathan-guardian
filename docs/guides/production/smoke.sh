@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test for the self-managed production Compose stack (docker-compose.yml,
-# Track B of README.md). Needs no AWS. It does need outbound HTTPS to the Miden
-# RPC endpoint of SMOKE_NETWORK_TYPE (default MidenTestnet, rpc.testnet.miden.io):
+# Track B of README.md). Needs no AWS. It does need outbound HTTPS to the Leviathan
+# RPC endpoint of SMOKE_NETWORK_TYPE (default testnet, rpc.testnet.miden.io):
 # the server opens that connection at startup, before the listeners bind. It
 # copies the compose file into a scratch project directory with freshly
 # generated secrets, a throwaway ACK identity, and the bundled Postgres, and runs
@@ -104,7 +104,7 @@ echo "Generating a throwaway storage-encryption key document..."
 # ports, which the sanitized `env -i` in compose() protects.
 cat > "$WORK/.env" <<EOF
 GUARDIAN_VERSION=${GUARDIAN_VERSION}
-GUARDIAN_NETWORK_TYPE=${SMOKE_NETWORK_TYPE:-MidenTestnet}
+GUARDIAN_NETWORK_TYPE=${SMOKE_NETWORK_TYPE:-testnet}
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 DATABASE_URL=postgres://guardian:${POSTGRES_PASSWORD}@postgres:5432/guardian
 GUARDIAN_DASHBOARD_CURSOR_SECRET=$(openssl rand -hex 32)
@@ -130,7 +130,7 @@ wait_for_pubkey() {
 }
 wait_for_pubkey || {
   if compose logs --no-color server 2>/dev/null | grep -q 'Failed to create network client'; then
-    fail "server could not reach the Miden RPC endpoint at startup (outbound HTTPS to the network's RPC is required)"
+    fail "server could not reach the Leviathan RPC endpoint at startup (outbound HTTPS to the network's RPC is required)"
   fi
   fail "server did not answer /pubkey after 60 attempts"
 }

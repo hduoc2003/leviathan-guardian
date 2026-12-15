@@ -538,7 +538,7 @@ mod postgres_tests {
         let lease_name = format!("block-watch-walks-{}", Utc::now().timestamp_micros());
         let a = PgLeaseElector::new(pool.clone(), &lease_name, "replica-a");
         let b = PgLeaseElector::new(pool.clone(), &lease_name, "replica-b");
-        let network = NetworkType::MidenDevnet;
+        let network = NetworkType::LeviathanDevnet;
         let now = Utc::now();
         let bogus = LeaseFence {
             lease_name: lease_name.clone(),
@@ -595,7 +595,7 @@ mod postgres_tests {
         assert!(!walks.owed());
         assert_eq!(
             store
-                .walk_requests(NetworkType::MidenTestnet)
+                .walk_requests(NetworkType::LeviathanTestnet)
                 .await
                 .unwrap(),
             None,
@@ -614,7 +614,7 @@ mod postgres_tests {
         let lease_name = format!("block-watch-test-{}", Utc::now().timestamp_micros());
         let a = PgLeaseElector::new(pool.clone(), &lease_name, "replica-a");
         let b = PgLeaseElector::new(pool.clone(), &lease_name, "replica-b");
-        let network = NetworkType::MidenDevnet;
+        let network = NetworkType::LeviathanDevnet;
 
         // Without holding the lease nothing is written.
         let bogus = LeaseFence {
@@ -658,7 +658,10 @@ mod postgres_tests {
                 genesis: Some("0xgenesis".into())
             })
         );
-        assert_eq!(store.cursor(NetworkType::MidenTestnet).await.unwrap(), None);
+        assert_eq!(
+            store.cursor(NetworkType::LeviathanTestnet).await.unwrap(),
+            None
+        );
 
         // A stops renewing; B takes over and continues from A's cursor.
         tokio::time::sleep(Duration::from_millis(1200)).await;

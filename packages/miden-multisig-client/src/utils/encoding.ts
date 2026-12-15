@@ -45,7 +45,7 @@ export function noteToBase64(note: { serialize(): Uint8Array }): string {
   return uint8ArrayToBase64(note.serialize());
 }
 
-/** Decode a base64 note. `noteCtor` is `Note` from `@miden-sdk/miden-sdk`. */
+/** Decode a base64 note. `noteCtor` is `Note` from `@leviathan-sdk/leviathan-sdk`. */
 export function noteFromBase64<TNote>(
   base64: string,
   noteCtor: { deserialize(bytes: Uint8Array): TNote },

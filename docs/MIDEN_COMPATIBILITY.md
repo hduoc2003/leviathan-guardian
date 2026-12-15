@@ -20,7 +20,7 @@ elsewhere and link here:
 
 | Guardian | Miden protocol | `miden-protocol` / `miden-standards` | `miden-client` (Rust) | `@miden-sdk/miden-sdk` (npm) |
 |---|---|---|---|---|
-| 0.21.x (Leviathan) | 0.19 | `=0.19.0` | `=0.19.0` | `0.19.0-node.dc5678a7` (exact) |
+| 0.21.x (Leviathan) | 0.19 | `=0.19.0` | `=0.19.1` | `@leviathan-sdk/leviathan-sdk` `0.19.0-node.9e8be8fc` (exact) |
 | 0.21.0 | 0.19 | `=0.19.0` | `=0.19.0` | `0.19.0` (exact) |
 | 0.20.0 | 0.18 (Rust), 0.17 (TypeScript) | `=0.18.0` | `=0.18.0` | `0.17.8` (exact) |
 | 0.19.1 | 0.18 (Rust), 0.17 (TypeScript) | `=0.18.0` | `=0.18.0` | `0.17.8` (exact) |
@@ -43,8 +43,30 @@ over, and no data reset runs; see
 [Miden 0.19 on both SDKs](#miden-019-on-both-sdks-0210).
 
 The Leviathan fork runs 0.21.0. Its
-`miden-protocol` / `miden-standards` and `miden-client` 0.19.0 come from the protocol and
+`miden-protocol` / `miden-standards` 0.19.0 and `miden-client` 0.19.1 come from the protocol and
 client forks, and the npm SDK is the Leviathan web SDK built from the same cascade.
+
+### Renamed in the Leviathan fork
+
+The fork renames what people type or read. The old names have no aliases: an old
+environment variable is ignored without an error. The rest of this document
+keeps the names each release shipped with.
+
+| Upstream name | Leviathan name |
+|---|---|
+| `GUARDIAN_MIDEN_RPC_{ENDPOINT,TIMEOUT_MS,MAX_ATTEMPTS}` | `GUARDIAN_LEVIATHAN_RPC_*` |
+| `GUARDIAN_NETWORK_TYPE=Miden{Local,Devnet,Testnet,Cedar,Mainnet}` | `Leviathan*`; `local`, `devnet`, ... do not change |
+| Metrics `guardian_miden_rpc_*` | `guardian_leviathan_rpc_*` |
+| `miden_endpoint()`, `MidenCedar` (Rust) | `leviathan_endpoint()`, `LeviathanCedar` |
+| `midenRpcEndpoint`, `MidenWalletSigner` (TypeScript) | `leviathanRpcEndpoint`, `LeviathanWalletSigner` |
+| `@openzeppelin/miden-multisig-client` | `@leviathan/multisig-client` |
+| `@miden-sdk/miden-sdk`, `MidenClient` | `@leviathan-sdk/leviathan-sdk`, `LeviathanClient` |
+
+The node must speak `leviathan.node.v1`. Before the first start on a renamed server,
+stop the old one and rename the block-watch cursor, or block watch starts again at
+the chain tip. On Postgres set `network` from `MidenTestnet` to `LeviathanTestnet` in
+`block_watch_cursor` and `block_watch_walks`; on the filesystem backend rename the
+top-level key in `block_watch/cursor.json`. Use the names of your network.
 
 0.19.1 and 0.20.0 keep the 0.19.0 pins.
 

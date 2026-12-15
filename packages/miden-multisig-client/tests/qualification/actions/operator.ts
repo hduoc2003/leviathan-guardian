@@ -1,5 +1,5 @@
 import { GuardianOperatorHttpClient, type ModuleAssignment } from '@openzeppelin/guardian-operator-client';
-import { Word } from '@miden-sdk/miden-sdk';
+import { Word } from '@leviathan-sdk/leviathan-sdk';
 
 import { fetchWithCookieJar } from '../cookieJar.js';
 import { loadServerFixtures, operatorKey } from '../fixtures.js';

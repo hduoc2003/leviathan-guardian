@@ -374,29 +374,29 @@ mod tests {
     #[test]
     fn bech32_for_miden_account_encodes_with_server_network_hrp() {
         let meta = miden_meta("0x7b7b7b7a7b7b7b017b7b7b7b7b7b7b", "2026-05-26T00:00:00Z");
-        let bech32 = bech32_for_account(&meta, NetworkType::MidenTestnet)
+        let bech32 = bech32_for_account(&meta, NetworkType::LeviathanTestnet)
             .expect("bech32 encodes for valid miden id");
         assert!(
             bech32.starts_with("mtst1"),
             "testnet HRP expected, got '{bech32}'",
         );
 
-        let bech32_cedar = bech32_for_account(&meta, NetworkType::MidenCedar)
+        let bech32_cedar = bech32_for_account(&meta, NetworkType::LeviathanCedar)
             .expect("bech32 encodes for valid miden id");
         assert!(
             bech32_cedar.starts_with("mm1"),
             "cedar shares the mainnet HRP, got '{bech32_cedar}'",
         );
 
-        let bech32_mainnet = bech32_for_account(&meta, NetworkType::MidenMainnet)
+        let bech32_mainnet = bech32_for_account(&meta, NetworkType::LeviathanMainnet)
             .expect("bech32 encodes for valid miden id");
         assert!(
             bech32_mainnet.starts_with("mm1"),
             "mainnet HRP expected, got '{bech32_mainnet}'",
         );
 
-        let bech32_local =
-            bech32_for_account(&meta, NetworkType::MidenLocal).expect("local maps to devnet HRP");
+        let bech32_local = bech32_for_account(&meta, NetworkType::LeviathanLocal)
+            .expect("local maps to devnet HRP");
         assert!(
             bech32_local.starts_with("mdev1"),
             "local folds into devnet HRP, got '{bech32_local}'",
@@ -414,7 +414,7 @@ mod tests {
         meta.network_config = NetworkConfig::Miden {
             network_type: MidenNetworkType::Local,
         };
-        let bech32 = bech32_for_account(&meta, NetworkType::MidenTestnet)
+        let bech32 = bech32_for_account(&meta, NetworkType::LeviathanTestnet)
             .expect("bech32 encodes for valid miden id");
         assert!(
             bech32.starts_with("mtst1"),
@@ -441,13 +441,13 @@ mod tests {
             paused_reason: None,
             released_at: None,
         };
-        assert!(bech32_for_account(&meta, NetworkType::MidenTestnet).is_none());
+        assert!(bech32_for_account(&meta, NetworkType::LeviathanTestnet).is_none());
     }
 
     #[test]
     fn bech32_for_unparseable_miden_account_returns_none() {
         let meta = miden_meta("not-hex", "2026-05-26T00:00:00Z");
-        assert!(bech32_for_account(&meta, NetworkType::MidenTestnet).is_none());
+        assert!(bech32_for_account(&meta, NetworkType::LeviathanTestnet).is_none());
     }
 
     /// Bug #6 regression: walk multi-page cursor traversal end-to-end
@@ -477,7 +477,7 @@ mod tests {
             &metadata,
             None,
             DashboardAccountStateStatus::Unavailable,
-            NetworkType::MidenTestnet,
+            NetworkType::LeviathanTestnet,
         );
         assert_eq!(summary.auth_scheme, "mixed");
         assert_eq!(summary.authorized_signer_count, 2);

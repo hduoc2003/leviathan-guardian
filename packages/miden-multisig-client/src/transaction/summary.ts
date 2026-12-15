@@ -1,5 +1,5 @@
-import type { MidenClient, TransactionRequest, TransactionSummary } from '@miden-sdk/miden-sdk';
-import { Word } from '@miden-sdk/miden-sdk';
+import type { LeviathanClient, TransactionRequest, TransactionSummary } from '@leviathan-sdk/leviathan-sdk';
+import { Word } from '@leviathan-sdk/leviathan-sdk';
 import {
   BoundBlockNotDeclaredError,
   TransactionSummaryLayoutError,
@@ -27,7 +27,7 @@ const BLOCK_COMMITMENT_BYTES = 32;
 const SUMMARY_TAIL_BYTES = BLOCK_NUMBER_BYTES + BLOCK_COMMITMENT_BYTES + 2 + 6 * 8;
 
 /**
- * The Miden client synced and its node still has not produced the block a
+ * The Leviathan client synced and its node still has not produced the block a
  * proposal binds, so the proposal cannot execute at this client's tip yet.
  * Worth retrying once the node catches up.
  */
@@ -38,7 +38,7 @@ export class ChainBehindBoundBlockError extends Error {
 
   constructor(details: { syncHeight: number; boundBlockNum: number }) {
     super(
-      `the Miden client synced to block ${details.syncHeight}, below block ` +
+      `the Leviathan client synced to block ${details.syncHeight}, below block ` +
         `${details.boundBlockNum} the proposal binds; its node has not reached that block yet`,
     );
     this.name = 'ChainBehindBoundBlockError';
@@ -81,7 +81,7 @@ export function isStaleChainError(error: unknown): boolean {
  *   multisig auth args without declaring it.
  */
 export async function executeForSummaryAtTip(
-  client: MidenClient,
+  client: LeviathanClient,
   accountId: string,
   txRequest: TransactionRequest,
 ): Promise<TransactionSummary> {
@@ -102,7 +102,7 @@ export async function executeForSummaryAtTip(
  *   multisig auth args without declaring it.
  */
 export async function prepareTipExecution(
-  client: MidenClient,
+  client: LeviathanClient,
   request: TransactionRequest,
   syncChain?: () => Promise<unknown>,
 ): Promise<void> {
@@ -143,7 +143,7 @@ export function requireDeclaredBoundBlock(request: TransactionRequest): number |
  * @throws ChainBehindBoundBlockError when the node has not reached the block.
  */
 export async function syncToBoundBlock(
-  client: MidenClient,
+  client: LeviathanClient,
   blockNum: number,
   syncChain: () => Promise<unknown> = () => client.syncChain(),
 ): Promise<void> {

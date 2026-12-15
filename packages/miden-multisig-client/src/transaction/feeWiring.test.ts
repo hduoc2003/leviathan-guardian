@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Note, Word } from '@miden-sdk/miden-sdk';
+import type { Note, Word } from '@leviathan-sdk/leviathan-sdk';
 
 const { mockFeeAwareBuilder, mockCompileTxScript, builderCalls } = vi.hoisted(() => ({
   mockFeeAwareBuilder: vi.fn(),
@@ -7,7 +7,7 @@ const { mockFeeAwareBuilder, mockCompileTxScript, builderCalls } = vi.hoisted(()
   builderCalls: [] as string[],
 }));
 
-vi.mock('@miden-sdk/miden-sdk', () => {
+vi.mock('@leviathan-sdk/leviathan-sdk', () => {
   class Felt {
     constructor(readonly value: bigint) {}
   }
@@ -95,7 +95,7 @@ const { buildUpdateProcedureThresholdTransactionRequest } = await import(
   './updateProcedureThreshold.js'
 );
 const { buildUpdateSignersTransactionRequest } = await import('./updateSigners.js');
-const { TransactionRequestBuilder } = await import('@miden-sdk/miden-sdk');
+const { TransactionRequestBuilder } = await import('@leviathan-sdk/leviathan-sdk');
 const FakeBuilder = TransactionRequestBuilder as unknown as new (
   authArg: unknown,
 ) => InstanceType<typeof TransactionRequestBuilder>;

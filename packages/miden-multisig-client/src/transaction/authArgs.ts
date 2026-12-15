@@ -1,11 +1,11 @@
 import type {
   Felt,
-  MidenClient,
+  LeviathanClient,
   TransactionRequest,
   TransactionRequestBuilder,
   Word,
-} from '@miden-sdk/miden-sdk';
-import { Word as WordType } from '@miden-sdk/miden-sdk';
+} from '@leviathan-sdk/leviathan-sdk';
+import { Word as WordType } from '@leviathan-sdk/leviathan-sdk';
 import { MultisigAuthArgsMissingError } from '../multisig/authArgErrors.js';
 import { normalizeHexWord } from '../utils/encoding.js';
 import { randomWord } from '../utils/random.js';
@@ -43,7 +43,7 @@ export interface MultisigRequestDraft {
  * the hex rather than taken from the caller, and nothing frees it afterwards.
  */
 export async function multisigRequestBuilder(
-  client: MidenClient,
+  client: LeviathanClient,
   options: MultisigRequestOptions,
 ): Promise<MultisigRequestDraft> {
   const { accountId, boundBlockNum, approvalExpirationDelta } = options;

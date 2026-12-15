@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
 import { MidenWalletAdapter } from '@demox-labs/miden-wallet-adapter-miden';
-import { NoteType } from '@miden-sdk/miden-sdk';
-import type { MidenClient } from '@miden-sdk/miden-sdk';
+import { NoteType } from '@leviathan-sdk/leviathan-sdk';
+import type { LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
 import {
   AccountInspector,
   describeLocalExecutionReason,
@@ -21,7 +21,7 @@ import {
   type RecoverNotesOptions,
   type SignatureScheme,
   type Signer,
-} from '@openzeppelin/miden-multisig-client';
+} from '@leviathan/multisig-client';
 import {
   classifyWalletError,
   clearIndexedDbDatabasesByPrefix,
@@ -50,7 +50,7 @@ import {
   loadMultisigAccount,
   normalizeCommitment,
   normalizeError,
-  resolveMidenRpcUrl,
+  resolveLeviathanRpcUrl,
   registerOnGuardian as registerOnlineAccount,
   registerOnGuardianWithState,
   resolveLocalSigner,
@@ -80,8 +80,8 @@ import {
   DEFAULT_APP_NAME,
   DEFAULT_BROWSER_LABEL,
   DEFAULT_GUARDIAN_ENDPOINT,
-  DEFAULT_MIDEN_DB_NAME,
-  DEFAULT_MIDEN_RPC_URL,
+  DEFAULT_LEVIATHAN_DB_NAME,
+  DEFAULT_LEVIATHAN_RPC_URL,
   DEFAULT_PROVER_MAX_ATTEMPTS,
   DEFAULT_RPC_MAX_ATTEMPTS,
   DEFAULT_PROVER_URL,
@@ -89,7 +89,7 @@ import {
 
 export interface SessionConfig {
   guardianEndpoint: string;
-  midenRpcEndpoint: string;
+  leviathanRpcEndpoint: string;
   signerSource: WalletSource;
   signatureScheme: SignatureScheme;
   /** Who proves and submits the proposals this session creates: the browser, or GUARDIAN. */
@@ -99,7 +99,7 @@ export interface SessionConfig {
 
 export interface InitSessionInput {
   guardianEndpoint?: string;
-  midenRpcEndpoint?: string;
+  leviathanRpcEndpoint?: string;
   signerSource?: WalletSource;
   signatureScheme?: SignatureScheme;
   executionMode?: ProposalExecutionMode;
@@ -211,7 +211,7 @@ export interface SmokeApi {
 
 interface SnapshotState {
   sessionConfig: SessionConfig;
-  webClient: MidenClient | null;
+  webClient: LeviathanClient | null;
   multisigClient: MultisigClient | null;
   bootStatus: SmokeBootStatus;
   bootError: string | null;
@@ -278,7 +278,7 @@ function countingSigner(
 
 const defaultSessionConfig: SessionConfig = {
   guardianEndpoint: DEFAULT_GUARDIAN_ENDPOINT,
-  midenRpcEndpoint: DEFAULT_MIDEN_RPC_URL,
+  leviathanRpcEndpoint: DEFAULT_LEVIATHAN_RPC_URL,
   signerSource: 'local',
   signatureScheme: 'falcon',
   executionMode: 'self_executed',
@@ -348,7 +348,7 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
-async function syncBrowserClientState(client: MidenClient): Promise<void> {
+async function syncBrowserClientState(client: LeviathanClient): Promise<void> {
   try {
     await client.sync();
   } catch {
@@ -403,7 +403,7 @@ function buildSnapshot(state: SnapshotState): BrowserSessionSnapshot {
     bootStatus: state.bootStatus,
     bootError: state.bootError,
     guardianEndpoint: state.sessionConfig.guardianEndpoint,
-    midenRpcEndpoint: state.sessionConfig.midenRpcEndpoint,
+    leviathanRpcEndpoint: state.sessionConfig.leviathanRpcEndpoint,
     signerSource: state.sessionConfig.signerSource,
     signatureScheme: state.sessionConfig.signatureScheme,
     executionMode: state.sessionConfig.executionMode,
@@ -454,7 +454,7 @@ function requireWalletSource(source: WalletSource | undefined): WalletSource {
 function normalizeSessionInput(input: InitSessionInput): SessionConfig {
   return {
     guardianEndpoint: input.guardianEndpoint?.trim() || DEFAULT_GUARDIAN_ENDPOINT,
-    midenRpcEndpoint: resolveMidenRpcUrl(input.midenRpcEndpoint?.trim() || DEFAULT_MIDEN_RPC_URL),
+    leviathanRpcEndpoint: resolveLeviathanRpcUrl(input.leviathanRpcEndpoint?.trim() || DEFAULT_LEVIATHAN_RPC_URL),
     signerSource: requireWalletSource(input.signerSource),
     signatureScheme: input.signatureScheme ?? 'falcon',
     executionMode: input.executionMode ?? 'self_executed',
@@ -513,7 +513,7 @@ export function useSmokeHarness(): {
 } {
   const [sessionConfig, sessionConfigRef, setSessionConfig] =
     useStateRef<SessionConfig>(defaultSessionConfig);
-  const [webClient, webClientRef, setWebClient] = useStateRef<MidenClient | null>(null);
+  const [webClient, webClientRef, setWebClient] = useStateRef<LeviathanClient | null>(null);
   const [multisigClient, multisigClientRef, setMultisigClient] =
     useStateRef<MultisigClient | null>(null);
   const [bootStatus, bootStatusRef, setBootStatus] = useStateRef<SmokeBootStatus>(
@@ -731,7 +731,7 @@ export function useSmokeHarness(): {
   const refreshMultisigState = useCallback(
     async (
       targetMultisig: Multisig,
-      targetClient?: MidenClient,
+      targetClient?: LeviathanClient,
     ): Promise<{
       state: AccountState;
       config: DetectedMultisigConfig;
@@ -740,7 +740,7 @@ export function useSmokeHarness(): {
     }> => {
       const activeClient = targetClient ?? webClientRef.current;
       if (!activeClient) {
-        throw new Error('MidenClient is not initialized');
+        throw new Error('LeviathanClient is not initialized');
       }
 
       await syncBrowserClientState(activeClient);
@@ -823,11 +823,11 @@ export function useSmokeHarness(): {
         try {
           return await withTimeout(
             (async () => {
-              await clearIndexedDbDatabasesByPrefix([DEFAULT_MIDEN_DB_NAME]);
+              await clearIndexedDbDatabasesByPrefix([DEFAULT_LEVIATHAN_DB_NAME]);
 
               const nextClient = await createMidenClient(
-                nextConfig.midenRpcEndpoint,
-                DEFAULT_MIDEN_DB_NAME,
+                nextConfig.leviathanRpcEndpoint,
+                DEFAULT_LEVIATHAN_DB_NAME,
               );
               const {
                 client: nextMultisigClient,
@@ -835,7 +835,7 @@ export function useSmokeHarness(): {
               } = await initMultisigClient(
                 nextClient,
                 nextConfig.guardianEndpoint,
-                nextConfig.midenRpcEndpoint,
+                nextConfig.leviathanRpcEndpoint,
                 {
                   url: DEFAULT_PROVER_URL,
                   retry: { maxAttempts: DEFAULT_PROVER_MAX_ATTEMPTS },
@@ -1295,7 +1295,7 @@ export function useSmokeHarness(): {
 
         const activeClient = webClientRef.current;
         if (!activeClient) {
-          throw new Error('MidenClient is not initialized');
+          throw new Error('LeviathanClient is not initialized');
         }
 
         const result = await createCustomP2idProposal(
@@ -1351,7 +1351,7 @@ export function useSmokeHarness(): {
 
         const activeClient = webClientRef.current;
         if (!activeClient) {
-          throw new Error('MidenClient is not initialized');
+          throw new Error('LeviathanClient is not initialized');
         }
 
         await prepareAndSubmitCustomProposal(activeClient, currentMultisig, recipe);
@@ -1744,7 +1744,7 @@ export function useSmokeHarness(): {
   const clearLocalState = useCallback(
     async (): Promise<BrowserSessionSnapshot> =>
       withCommand('clearLocalState', async () => {
-        await clearIndexedDbDatabasesByPrefix([DEFAULT_MIDEN_DB_NAME]);
+        await clearIndexedDbDatabasesByPrefix([DEFAULT_LEVIATHAN_DB_NAME]);
         clearSessionCore();
         setBootStatus('idle');
         setBootError(null);

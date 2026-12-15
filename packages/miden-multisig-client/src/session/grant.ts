@@ -1,5 +1,5 @@
 import type { SessionGrantFields } from '@openzeppelin/guardian-client';
-import { Felt, FeltArray, Rpo256, Word } from '@miden-sdk/miden-sdk';
+import { Felt, FeltArray, Rpo256, Word } from '@leviathan-sdk/leviathan-sdk';
 import { domainTagWord, feltFromU64Reduced } from '../utils/felt.js';
 import { hexToBytes } from '../utils/encoding.js';
 

@@ -1641,7 +1641,7 @@ mod tests {
     ) -> ObservationQueue {
         ObservationQueue {
             store,
-            network: NetworkType::MidenLocal,
+            network: NetworkType::LeviathanLocal,
             status: Arc::new(BlockWatchStatus::default()),
             signals: Arc::new(BlockWatchSignals::default()),
             clock,
@@ -1736,7 +1736,7 @@ mod tests {
         assert_eq!(store.count_pending_observations().await.unwrap(), 0);
         assert_eq!(
             store
-                .walk_requests(NetworkType::MidenLocal)
+                .walk_requests(NetworkType::LeviathanLocal)
                 .await
                 .unwrap()
                 .map(|walks| walks.requested_seq),
@@ -1780,7 +1780,10 @@ mod tests {
         }
         assert_eq!(store.count_pending_observations().await.unwrap(), 1);
         assert_eq!(
-            store.walk_requests(NetworkType::MidenLocal).await.unwrap(),
+            store
+                .walk_requests(NetworkType::LeviathanLocal)
+                .await
+                .unwrap(),
             None
         );
 
@@ -2085,7 +2088,11 @@ mod tests {
         // one (the rotation is off): only the recorded request makes it.
         let store = Arc::new(InMemoryBlockWatchStore::new());
         store
-            .request_walk(NetworkType::MidenLocal, chrono::Utc::now(), &test_fence())
+            .request_walk(
+                NetworkType::LeviathanLocal,
+                chrono::Utc::now(),
+                &test_fence(),
+            )
             .await
             .unwrap();
         let clock: Arc<dyn Clock> = Arc::new(crate::builder::clock::SystemClock);
@@ -2108,7 +2115,7 @@ mod tests {
             vec!["a", "b", "c"]
         );
         let walks = store
-            .walk_requests(NetworkType::MidenLocal)
+            .walk_requests(NetworkType::LeviathanLocal)
             .await
             .unwrap()
             .unwrap();
@@ -2120,7 +2127,11 @@ mod tests {
         let store = Arc::new(InMemoryBlockWatchStore::new());
         let clock: Arc<dyn Clock> = Arc::new(crate::builder::clock::SystemClock);
         store
-            .request_walk(NetworkType::MidenLocal, chrono::Utc::now(), &test_fence())
+            .request_walk(
+                NetworkType::LeviathanLocal,
+                chrono::Utc::now(),
+                &test_fence(),
+            )
             .await
             .unwrap();
         let (sweeper, _) = walk_rig(2);
@@ -2134,7 +2145,11 @@ mod tests {
             tokio::spawn(async move {
                 sleep(Duration::from_secs(5)).await;
                 store
-                    .request_walk(NetworkType::MidenLocal, chrono::Utc::now(), &test_fence())
+                    .request_walk(
+                        NetworkType::LeviathanLocal,
+                        chrono::Utc::now(),
+                        &test_fence(),
+                    )
                     .await
                     .unwrap();
                 signals.request_rotation();
@@ -2145,7 +2160,7 @@ mod tests {
         hold_for(&sweeper, &mut rotation, &queue, Duration::from_secs(45)).await;
         requester.await.unwrap();
         let walks = store
-            .walk_requests(NetworkType::MidenLocal)
+            .walk_requests(NetworkType::LeviathanLocal)
             .await
             .unwrap()
             .unwrap();
@@ -2162,7 +2177,7 @@ mod tests {
         hold_for(&sweeper, &mut successor, &queue, Duration::from_secs(120)).await;
         assert_eq!(metadata.get_calls.lock().unwrap().len(), 3);
         let walks = store
-            .walk_requests(NetworkType::MidenLocal)
+            .walk_requests(NetworkType::LeviathanLocal)
             .await
             .unwrap()
             .unwrap();
@@ -2214,7 +2229,11 @@ mod tests {
     ) -> (Arc<InMemoryBlockWatchStore>, ObservationQueue, Rotation) {
         let store = Arc::new(InMemoryBlockWatchStore::new());
         store
-            .request_walk(NetworkType::MidenLocal, chrono::Utc::now(), &test_fence())
+            .request_walk(
+                NetworkType::LeviathanLocal,
+                chrono::Utc::now(),
+                &test_fence(),
+            )
             .await
             .unwrap();
         let queue = observation_queue(
@@ -2229,7 +2248,7 @@ mod tests {
 
     async fn walk_seqs(store: &InMemoryBlockWatchStore) -> (i64, i64) {
         let walks = store
-            .walk_requests(NetworkType::MidenLocal)
+            .walk_requests(NetworkType::LeviathanLocal)
             .await
             .unwrap()
             .unwrap();
@@ -2324,7 +2343,11 @@ mod tests {
             tokio::spawn(async move {
                 sleep(Duration::from_secs(40)).await;
                 store
-                    .request_walk(NetworkType::MidenLocal, chrono::Utc::now(), &test_fence())
+                    .request_walk(
+                        NetworkType::LeviathanLocal,
+                        chrono::Utc::now(),
+                        &test_fence(),
+                    )
                     .await
                     .unwrap();
                 signals.request_rotation();
@@ -2501,7 +2524,11 @@ mod tests {
         // still running started under the recorded request.
         let store = Arc::new(InMemoryBlockWatchStore::new());
         store
-            .request_walk(NetworkType::MidenLocal, chrono::Utc::now(), &test_fence())
+            .request_walk(
+                NetworkType::LeviathanLocal,
+                chrono::Utc::now(),
+                &test_fence(),
+            )
             .await
             .unwrap();
         let queue = observation_queue(

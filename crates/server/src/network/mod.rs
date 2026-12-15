@@ -665,15 +665,15 @@ pub trait NetworkClient: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum NetworkType {
     #[default]
-    MidenLocal,
-    MidenDevnet,
-    MidenTestnet,
-    MidenCedar,
-    MidenMainnet,
+    LeviathanLocal,
+    LeviathanDevnet,
+    LeviathanTestnet,
+    LeviathanCedar,
+    LeviathanMainnet,
 }
 
 impl NetworkType {
-    const ACCEPTED_VALUES: &str = "MidenLocal (local), MidenDevnet (devnet), MidenTestnet (testnet), MidenCedar (cedar), MidenMainnet (mainnet); case-insensitive";
+    const ACCEPTED_VALUES: &str = "LeviathanLocal (local), LeviathanDevnet (devnet), LeviathanTestnet (testnet), LeviathanCedar (cedar), LeviathanMainnet (mainnet); case-insensitive";
 
     pub fn from_env(var_name: &str) -> Result<Self, String> {
         match std::env::var(var_name) {
@@ -696,27 +696,27 @@ impl NetworkType {
 
     pub fn from_name(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
-            "midenlocal" | "local" => Some(Self::MidenLocal),
-            "midendevnet" | "devnet" => Some(Self::MidenDevnet),
-            "midentestnet" | "testnet" => Some(Self::MidenTestnet),
-            "midencedar" | "cedar" => Some(Self::MidenCedar),
-            "midenmainnet" | "mainnet" => Some(Self::MidenMainnet),
+            "leviathanlocal" | "local" => Some(Self::LeviathanLocal),
+            "leviathandevnet" | "devnet" => Some(Self::LeviathanDevnet),
+            "leviathantestnet" | "testnet" => Some(Self::LeviathanTestnet),
+            "leviathancedar" | "cedar" => Some(Self::LeviathanCedar),
+            "leviathanmainnet" | "mainnet" => Some(Self::LeviathanMainnet),
             _ => None,
         }
     }
 
     pub fn rpc_endpoint(&self) -> &str {
         match self {
-            NetworkType::MidenLocal => "http://localhost:57291",
-            NetworkType::MidenDevnet => "https://rpc.devnet.miden.io",
-            NetworkType::MidenTestnet => "https://rpc.testnet.miden.io",
-            NetworkType::MidenCedar => "https://rpc.cedar.miden.io",
-            NetworkType::MidenMainnet => "https://rpc.mainnet.miden.io",
+            NetworkType::LeviathanLocal => "http://localhost:57291",
+            NetworkType::LeviathanDevnet => "https://rpc.devnet.miden.io",
+            NetworkType::LeviathanTestnet => "https://rpc.testnet.miden.io",
+            NetworkType::LeviathanCedar => "https://rpc.cedar.miden.io",
+            NetworkType::LeviathanMainnet => "https://rpc.mainnet.miden.io",
         }
     }
 }
 
-/// Miden node RPC settings resolved from the environment on top of the
+/// Leviathan node RPC settings resolved from the environment on top of the
 /// declared [`NetworkType`]. The endpoint override changes only the transport
 /// target — network identity (bech32 prefixes, dashboard rendering) always
 /// derives from the network type.
@@ -735,11 +735,13 @@ impl RpcSettings {
     /// settings family; a future network type extends it here.
     pub fn from_env(network: NetworkType) -> Result<Self, String> {
         match network {
-            NetworkType::MidenLocal
-            | NetworkType::MidenDevnet
-            | NetworkType::MidenTestnet
-            | NetworkType::MidenCedar
-            | NetworkType::MidenMainnet => Ok(Self::Miden(MidenRpcSettings::from_env(network)?)),
+            NetworkType::LeviathanLocal
+            | NetworkType::LeviathanDevnet
+            | NetworkType::LeviathanTestnet
+            | NetworkType::LeviathanCedar
+            | NetworkType::LeviathanMainnet => {
+                Ok(Self::Miden(MidenRpcSettings::from_env(network)?))
+            }
         }
     }
 
@@ -754,7 +756,7 @@ impl RpcSettings {
             Some(Self::Miden(settings)) => {
                 if settings.network() != network {
                     return Err(format!(
-                        "Miden RPC settings were resolved for {} but the builder network is {}; \
+                        "Leviathan RPC settings were resolved for {} but the builder network is {}; \
                          resolve the settings for the declared network",
                         settings.network(),
                         network
@@ -826,7 +828,7 @@ impl RpcSettings {
                     tracing::warn!(
                         network = %settings.network(),
                         rpc_endpoint = settings.sanitized_endpoint(),
-                        "Miden RPC endpoint override points a public network identity at a \
+                        "Leviathan RPC endpoint override points a public network identity at a \
                          custom node; legitimate for a mirror, a mistake otherwise"
                     );
                 }
@@ -849,9 +851,9 @@ pub struct MidenRpcSettings {
 }
 
 impl MidenRpcSettings {
-    pub const ENDPOINT_ENV: &str = "GUARDIAN_MIDEN_RPC_ENDPOINT";
-    pub const TIMEOUT_ENV: &str = "GUARDIAN_MIDEN_RPC_TIMEOUT_MS";
-    pub const MAX_ATTEMPTS_ENV: &str = "GUARDIAN_MIDEN_RPC_MAX_ATTEMPTS";
+    pub const ENDPOINT_ENV: &str = "GUARDIAN_LEVIATHAN_RPC_ENDPOINT";
+    pub const TIMEOUT_ENV: &str = "GUARDIAN_LEVIATHAN_RPC_TIMEOUT_MS";
+    pub const MAX_ATTEMPTS_ENV: &str = "GUARDIAN_LEVIATHAN_RPC_MAX_ATTEMPTS";
     pub const DEFAULT_TIMEOUT_MS: u32 = 10_000;
 
     pub fn from_env(network: NetworkType) -> Result<Self, String> {
@@ -927,10 +929,10 @@ impl MidenRpcSettings {
         self.endpoint_overridden
             && matches!(
                 self.network,
-                NetworkType::MidenDevnet
-                    | NetworkType::MidenTestnet
-                    | NetworkType::MidenCedar
-                    | NetworkType::MidenMainnet
+                NetworkType::LeviathanDevnet
+                    | NetworkType::LeviathanTestnet
+                    | NetworkType::LeviathanCedar
+                    | NetworkType::LeviathanMainnet
             )
     }
 }
@@ -956,11 +958,11 @@ fn validate_rpc_endpoint(value: &str) -> Result<(), String> {
 impl std::fmt::Display for NetworkType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NetworkType::MidenLocal => write!(f, "MidenLocal"),
-            NetworkType::MidenDevnet => write!(f, "MidenDevnet"),
-            NetworkType::MidenTestnet => write!(f, "MidenTestnet"),
-            NetworkType::MidenCedar => write!(f, "MidenCedar"),
-            NetworkType::MidenMainnet => write!(f, "MidenMainnet"),
+            NetworkType::LeviathanLocal => write!(f, "LeviathanLocal"),
+            NetworkType::LeviathanDevnet => write!(f, "LeviathanDevnet"),
+            NetworkType::LeviathanTestnet => write!(f, "LeviathanTestnet"),
+            NetworkType::LeviathanCedar => write!(f, "LeviathanCedar"),
+            NetworkType::LeviathanMainnet => write!(f, "LeviathanMainnet"),
         }
     }
 }
@@ -1345,31 +1347,32 @@ mod tests {
         let error = NetworkType::from_env(var_name).unwrap_err();
 
         assert!(error.contains(var_name));
-        assert!(error.contains("MidenLocal"));
-        assert!(error.contains("MidenDevnet"));
-        assert!(error.contains("MidenTestnet"));
-        assert!(error.contains("MidenCedar"));
-        assert!(error.contains("MidenMainnet"));
+        assert!(error.contains("LeviathanLocal"));
+        assert!(error.contains("LeviathanDevnet"));
+        assert!(error.contains("LeviathanTestnet"));
+        assert!(error.contains("LeviathanCedar"));
+        assert!(error.contains("LeviathanMainnet"));
     }
 
     #[test]
     fn resolve_for_rejects_settings_for_a_different_network() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        let devnet = RpcSettings::from_env(NetworkType::MidenDevnet).unwrap();
+        let devnet = RpcSettings::from_env(NetworkType::LeviathanDevnet).unwrap();
 
-        let error = RpcSettings::resolve_for(Some(devnet), NetworkType::MidenLocal).unwrap_err();
+        let error =
+            RpcSettings::resolve_for(Some(devnet), NetworkType::LeviathanLocal).unwrap_err();
 
-        assert!(error.contains("resolved for MidenDevnet"));
-        assert!(error.contains("MidenLocal"));
+        assert!(error.contains("resolved for LeviathanDevnet"));
+        assert!(error.contains("LeviathanLocal"));
     }
 
     #[test]
     fn resolve_for_accepts_matching_settings_and_falls_back_to_env() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        let local = RpcSettings::from_env(NetworkType::MidenLocal).unwrap();
+        let local = RpcSettings::from_env(NetworkType::LeviathanLocal).unwrap();
 
-        assert!(RpcSettings::resolve_for(Some(local), NetworkType::MidenLocal).is_ok());
-        assert!(RpcSettings::resolve_for(None, NetworkType::MidenLocal).is_ok());
+        assert!(RpcSettings::resolve_for(Some(local), NetworkType::LeviathanLocal).is_ok());
+        assert!(RpcSettings::resolve_for(None, NetworkType::LeviathanLocal).is_ok());
     }
 
     #[test]
@@ -1382,8 +1385,8 @@ mod tests {
 
         assert!(error.contains(var_name));
         assert!(error.contains("tesnet"));
-        assert!(error.contains("MidenTestnet"));
-        assert!(error.contains("MidenMainnet"));
+        assert!(error.contains("LeviathanTestnet"));
+        assert!(error.contains("LeviathanMainnet"));
         unsafe { std::env::remove_var(var_name) };
     }
 
@@ -1407,18 +1410,18 @@ mod tests {
     fn from_env_parses_every_accepted_spelling() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         let cases = [
-            ("MidenLocal", NetworkType::MidenLocal),
-            ("local", NetworkType::MidenLocal),
-            ("LOCAL", NetworkType::MidenLocal),
-            ("MidenDevnet", NetworkType::MidenDevnet),
-            ("devnet", NetworkType::MidenDevnet),
-            ("DEVNET", NetworkType::MidenDevnet),
-            ("MidenTestnet", NetworkType::MidenTestnet),
-            ("testnet", NetworkType::MidenTestnet),
-            ("MidenCedar", NetworkType::MidenCedar),
-            ("cedar", NetworkType::MidenCedar),
-            ("MidenMainnet", NetworkType::MidenMainnet),
-            ("mainnet", NetworkType::MidenMainnet),
+            ("LeviathanLocal", NetworkType::LeviathanLocal),
+            ("local", NetworkType::LeviathanLocal),
+            ("LOCAL", NetworkType::LeviathanLocal),
+            ("LeviathanDevnet", NetworkType::LeviathanDevnet),
+            ("devnet", NetworkType::LeviathanDevnet),
+            ("DEVNET", NetworkType::LeviathanDevnet),
+            ("LeviathanTestnet", NetworkType::LeviathanTestnet),
+            ("testnet", NetworkType::LeviathanTestnet),
+            ("LeviathanCedar", NetworkType::LeviathanCedar),
+            ("cedar", NetworkType::LeviathanCedar),
+            ("LeviathanMainnet", NetworkType::LeviathanMainnet),
+            ("mainnet", NetworkType::LeviathanMainnet),
         ];
 
         let var_name = "GUARDIAN_NETWORK_TYPE_TEST_PRESENT";
@@ -1431,7 +1434,8 @@ mod tests {
 
     #[test]
     fn rpc_settings_default_to_the_network_endpoint() {
-        let settings = MidenRpcSettings::resolve(NetworkType::MidenLocal, None, 30_000, 1).unwrap();
+        let settings =
+            MidenRpcSettings::resolve(NetworkType::LeviathanLocal, None, 30_000, 1).unwrap();
         assert_eq!(
             settings.endpoint().expose_secret(),
             "http://localhost:57291"
@@ -1442,7 +1446,7 @@ mod tests {
     #[test]
     fn rpc_settings_accept_a_valid_override() {
         let settings = MidenRpcSettings::resolve(
-            NetworkType::MidenLocal,
+            NetworkType::LeviathanLocal,
             Some(crate::secret::CredentialUrl::new(
                 " http://node-sidecar:57291 ".to_string(),
             )),
@@ -1467,13 +1471,13 @@ mod tests {
             "",
         ] {
             let error = MidenRpcSettings::resolve(
-                NetworkType::MidenLocal,
+                NetworkType::LeviathanLocal,
                 Some(crate::secret::CredentialUrl::new(value.to_string())),
                 30_000,
                 1,
             )
             .unwrap_err();
-            assert!(error.contains("GUARDIAN_MIDEN_RPC_ENDPOINT"), "{error}");
+            assert!(error.contains("GUARDIAN_LEVIATHAN_RPC_ENDPOINT"), "{error}");
             assert!(error.contains("absolute HTTP(S) URL"), "{error}");
             if !value.is_empty() {
                 assert!(
@@ -1487,10 +1491,10 @@ mod tests {
     #[test]
     fn rpc_settings_flag_public_network_overrides() {
         for network in [
-            NetworkType::MidenDevnet,
-            NetworkType::MidenTestnet,
-            NetworkType::MidenCedar,
-            NetworkType::MidenMainnet,
+            NetworkType::LeviathanDevnet,
+            NetworkType::LeviathanTestnet,
+            NetworkType::LeviathanCedar,
+            NetworkType::LeviathanMainnet,
         ] {
             let settings = MidenRpcSettings::resolve(
                 network,
@@ -1514,7 +1518,7 @@ mod tests {
             "https://mirror.internal:8443#rpc",
         ] {
             let error = MidenRpcSettings::resolve(
-                NetworkType::MidenLocal,
+                NetworkType::LeviathanLocal,
                 Some(crate::secret::CredentialUrl::new(value.to_string())),
                 30_000,
                 1,
@@ -1534,7 +1538,7 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap();
         let var = MidenRpcSettings::ENDPOINT_ENV;
         unsafe { std::env::set_var(var, "http://node-sidecar:57291") };
-        let settings = MidenRpcSettings::from_env(NetworkType::MidenLocal).unwrap();
+        let settings = MidenRpcSettings::from_env(NetworkType::LeviathanLocal).unwrap();
         unsafe { std::env::remove_var(var) };
         assert_eq!(
             settings.endpoint().expose_secret(),
@@ -1545,7 +1549,7 @@ mod tests {
     #[test]
     fn rpc_settings_parse_timeout_and_attempts_with_defaults() {
         let settings = MidenRpcSettings::resolve(
-            NetworkType::MidenLocal,
+            NetworkType::LeviathanLocal,
             None,
             MidenRpcSettings::DEFAULT_TIMEOUT_MS,
             1,
@@ -1554,7 +1558,8 @@ mod tests {
         assert_eq!(settings.timeout(), std::time::Duration::from_secs(10));
         assert_eq!(settings.read_retry_policy().max_attempts(), 1);
 
-        let tuned = MidenRpcSettings::resolve(NetworkType::MidenLocal, None, 10_000, 2).unwrap();
+        let tuned =
+            MidenRpcSettings::resolve(NetworkType::LeviathanLocal, None, 10_000, 2).unwrap();
         assert_eq!(tuned.timeout(), std::time::Duration::from_millis(10_000));
         assert_eq!(tuned.read_retry_policy().max_attempts(), 2);
     }
@@ -1564,13 +1569,13 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap();
         let var = MidenRpcSettings::TIMEOUT_ENV;
         unsafe { std::env::set_var(var, "not-a-number") };
-        let error = MidenRpcSettings::from_env(NetworkType::MidenLocal).unwrap_err();
+        let error = MidenRpcSettings::from_env(NetworkType::LeviathanLocal).unwrap_err();
         unsafe { std::env::remove_var(var) };
         assert!(error.contains(var), "{error}");
 
         let attempts_var = MidenRpcSettings::MAX_ATTEMPTS_ENV;
         unsafe { std::env::set_var(attempts_var, "0") };
-        let error = MidenRpcSettings::from_env(NetworkType::MidenLocal).unwrap_err();
+        let error = MidenRpcSettings::from_env(NetworkType::LeviathanLocal).unwrap_err();
         unsafe { std::env::remove_var(attempts_var) };
         assert!(error.contains(attempts_var), "{error}");
     }
@@ -1592,7 +1597,7 @@ mod tests {
         .expect("fixtures must parse");
         for fixture in fixtures.endpoints {
             let result = MidenRpcSettings::resolve(
-                NetworkType::MidenLocal,
+                NetworkType::LeviathanLocal,
                 Some(crate::secret::CredentialUrl::new(fixture.input.clone())),
                 30_000,
                 1,
@@ -1605,11 +1610,11 @@ mod tests {
     fn rpc_settings_from_env_map_miden_networks_to_the_miden_family() {
         let _lock = ENV_LOCK.lock().unwrap();
         for network in [
-            NetworkType::MidenLocal,
-            NetworkType::MidenDevnet,
-            NetworkType::MidenTestnet,
-            NetworkType::MidenCedar,
-            NetworkType::MidenMainnet,
+            NetworkType::LeviathanLocal,
+            NetworkType::LeviathanDevnet,
+            NetworkType::LeviathanTestnet,
+            NetworkType::LeviathanCedar,
+            NetworkType::LeviathanMainnet,
         ] {
             let settings = super::RpcSettings::from_env(network).unwrap();
             let super::RpcSettings::Miden(miden) = settings;

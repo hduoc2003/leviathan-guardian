@@ -1,6 +1,6 @@
 //! Accounts whose cosigners mix Falcon and ECDSA keys (issue #563), checked
 //! against real account states built from the upstream guarded-multisig
-//! component and decoded by the real Miden network client:
+//! component and decoded by the real Leviathan network client:
 //!
 //! 1. `/configure` accepts the per-signer `Auth::Miden` declaration of a
 //!    mixed account, refuses single-scheme or mis-scoped declarations and a
@@ -220,18 +220,20 @@ fn guarded_account(
         .expect("guarded multisig account builds")
 }
 
-/// Uses the real Miden network client, whose credential, GUARDIAN-binding
+/// Uses the real Leviathan network client, whose credential, GUARDIAN-binding
 /// and signer-set checks decode the submitted state; none of them reaches
 /// the node.
 fn with_real_network_client(state: &mut AppState) {
-    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal));
+    state.network_client = Arc::new(MidenNetworkClient::lazy_for_test(
+        NetworkType::LeviathanLocal,
+    ));
 }
 
-/// The real Miden network client over a chain that holds `account`'s state:
+/// The real Leviathan network client over a chain that holds `account`'s state:
 /// an account past nonce 0 registers only from its on-chain state.
 fn with_chain_holding(state: &mut AppState, account: &Account) {
     let mut chain = IntegrationMockNetworkClient::new(MidenNetworkClient::lazy_for_test(
-        NetworkType::MidenLocal,
+        NetworkType::LeviathanLocal,
     ));
     chain.register_account(account.id().to_hex(), account_commitment_hex(account));
     state.network_client = Arc::new(chain);
@@ -593,7 +595,7 @@ async fn adding_a_falcon_signer_on_chain_promotes_an_ecdsa_account() {
     // IntegrationMock chain for the canonicalizer. The push gate counts the
     // approval under the ECDSA scheme the state stores for its signer.
     let chain = Arc::new(IntegrationMockNetworkClient::new(
-        MidenNetworkClient::lazy_for_test(NetworkType::MidenLocal),
+        MidenNetworkClient::lazy_for_test(NetworkType::LeviathanLocal),
     ));
     state.network_client = chain.clone();
     propose(

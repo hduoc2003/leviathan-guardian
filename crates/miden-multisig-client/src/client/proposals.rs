@@ -233,7 +233,7 @@ impl MultisigClient {
         Ok(proposals)
     }
 
-    /// Brings the Miden client to the chain tip once before a listing's
+    /// Brings the Leviathan client to the chain tip once before a listing's
     /// proposals are re-executed: an execution loads foreign accounts, the
     /// fee faucet among them, at the store's sync height, which a node prunes
     /// about 50 blocks later. Best effort, so a node outage shows up on each
@@ -244,7 +244,7 @@ impl MultisigClient {
             return;
         }
         if let Err(error) = crate::transaction::sync_chain(&mut self.miden_client).await {
-            tracing::warn!(%error, "could not sync the Miden client before verifying proposals");
+            tracing::warn!(%error, "could not sync the Leviathan client before verifying proposals");
         }
     }
 
@@ -375,7 +375,7 @@ impl MultisigClient {
     /// Executes a proposal when it has enough signatures.
     ///
     /// This will:
-    /// 1. Sync with the Miden network to get latest chain state
+    /// 1. Sync with the Leviathan network to get latest chain state
     /// 2. Get the proposal and verify it has enough signatures
     /// 3. Push delta to GUARDIAN to get acknowledgment signature
     /// 4. Build the transaction with all cosigner signatures + GUARDIAN ack
@@ -634,7 +634,7 @@ impl MultisigClient {
     /// GUARDIAN acknowledgment, keyed for the transaction's advice map. The
     /// integration injects this into its own rebuilt transaction request
     /// (`request.advice_map_mut().extend(advice)`) and submits it via its own
-    /// Miden client.
+    /// Leviathan client.
     ///
     /// `transaction_request_bytes` (the serialized transaction request) is used only to verify,
     /// before the acknowledgment is requested, that it reproduces the signed

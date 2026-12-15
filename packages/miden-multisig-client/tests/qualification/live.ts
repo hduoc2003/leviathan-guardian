@@ -1,4 +1,4 @@
-import { AuthSecretKey, MidenClient } from '@miden-sdk/miden-sdk';
+import { AuthSecretKey, LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
 
 import { MultisigClient } from '../../src/client.js';
 import type { Multisig } from '../../src/multisig.js';
@@ -13,7 +13,7 @@ export type NetworkName = 'devnet' | 'testnet';
 export interface LiveConfig {
   readonly network: NetworkName;
   readonly guardianEndpoint: string;
-  readonly midenRpcEndpoint: string;
+  readonly leviathanRpcEndpoint: string;
   /** A second GUARDIAN deployment, required only by the migration scenario. */
   readonly migrationEndpoint?: string;
   /** A GUARDIAN that queues chained candidates, for the candidate-queue scenarios. */
@@ -21,7 +21,7 @@ export interface LiveConfig {
 }
 
 /**
- * One cosigner: its own signer, its own Miden client, and its own store.
+ * One cosigner: its own signer, its own Leviathan client, and its own store.
  *
  * Cosigners are separate parties. Sharing a store between them would let one
  * see another's local state, which is what a threshold exists to prevent, and
@@ -35,7 +35,7 @@ export interface Cosigner {
    * harness has a reason to move key material between processes.
    */
   readonly secretKey: AuthSecretKey;
-  readonly midenClient: MidenClient;
+  readonly midenClient: LeviathanClient;
   readonly multisigClient: MultisigClient;
   readonly executionMode: ProposalExecutionMode;
 }
@@ -58,8 +58,8 @@ export async function buildCosigners(
 ): Promise<Cosigner[]> {
   const cosigners: Cosigner[] = [];
   for (let index = 0; index < count; index += 1) {
-    const midenClient = await MidenClient.create({
-      rpcUrl: config.midenRpcEndpoint,
+    const midenClient = await LeviathanClient.create({
+      rpcUrl: config.leviathanRpcEndpoint,
       // The network's prover, matching what the browser clients use. Local
       // in-WASM proving costs roughly seventy times the CPU and is available
       // as QUAL_TS_PROVER=local when the remote one is down.
@@ -69,7 +69,7 @@ export async function buildCosigners(
     });
     const multisigClient = new MultisigClient(midenClient, {
       guardianEndpoint: config.guardianEndpoint,
-      midenRpcEndpoint: config.midenRpcEndpoint,
+      leviathanRpcEndpoint: config.leviathanRpcEndpoint,
       executionMode,
     });
     const { signer, secretKey } = makeSigner(scheme);
