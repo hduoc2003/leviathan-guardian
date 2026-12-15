@@ -28,7 +28,7 @@ type ResolvedSigner = {
   walletSource: WalletSource;
 };
 
-interface MidenWalletSignerOptions {
+interface LeviathanWalletSignerOptions {
   wallet: WalletSigningContext;
   commitment: string;
   publicKey?: string;
@@ -56,17 +56,17 @@ export function resolveLocalSigner(
   };
 }
 
-export function resolveMidenWalletSigner({
+export function resolveLeviathanWalletSigner({
   wallet,
   commitment,
   publicKey,
   scheme,
-}: MidenWalletSignerOptions): ResolvedSigner {
+}: LeviathanWalletSignerOptions): ResolvedSigner {
   return {
     commitment,
     signatureScheme: scheme,
     signerInstance: new LeviathanWalletSigner(wallet, commitment, scheme, undefined, publicKey),
-    walletSource: 'miden-wallet',
+    walletSource: 'leviathan-wallet',
   };
 }
 

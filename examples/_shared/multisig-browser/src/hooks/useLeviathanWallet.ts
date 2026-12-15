@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { MessageSignerWalletAdapter } from '@demox-labs/miden-wallet-adapter-base';
+import type { MessageSignerWalletAdapter } from '@leviathan-wallet/adapter';
 import {
   PrivateDataPermission,
   WalletAdapterNetwork,
-} from '@demox-labs/miden-wallet-adapter-base';
+} from '@leviathan-wallet/adapter';
 import { PublicKeyFormat } from '@leviathan/multisig-client';
 import type { ExternalWalletState } from '../types';
 
-export function useMidenWallet(adapter: MessageSignerWalletAdapter | null) {
+export function useLeviathanWallet(adapter: MessageSignerWalletAdapter | null) {
   const [session, setSession] = useState<ExternalWalletState>({
-    source: 'miden-wallet',
+    source: 'leviathan-wallet',
     connected: false,
     publicKey: null,
     commitment: null,
@@ -26,7 +26,7 @@ export function useMidenWallet(adapter: MessageSignerWalletAdapter | null) {
     const handleConnect = (_address: string) => {
       const publicKey = adapter.publicKey;
       if (!publicKey) {
-        setConnectError('Miden Wallet connected but did not provide a public key');
+        setConnectError('Leviathan Wallet connected but did not provide a public key');
         return;
       }
 
@@ -38,7 +38,7 @@ export function useMidenWallet(adapter: MessageSignerWalletAdapter | null) {
 
       setConnectError(null);
       setSession({
-        source: 'miden-wallet',
+        source: 'leviathan-wallet',
         connected: true,
         publicKey: publicKeyHex,
         commitment,
@@ -103,7 +103,7 @@ export function useMidenWallet(adapter: MessageSignerWalletAdapter | null) {
   const signBytes = useCallback(
     async (data: Uint8Array, kind: 'word' | 'signingInputs'): Promise<Uint8Array> => {
       if (!adapter) {
-        throw new Error('Miden Wallet not connected');
+        throw new Error('Leviathan Wallet not connected');
       }
 
       return adapter.signBytes(data, kind);

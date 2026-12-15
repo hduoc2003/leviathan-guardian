@@ -85,7 +85,7 @@ function ExecuteButton({
 }
 
 export default function App() {
-  const { api, snapshot, events, midenWalletConnectError, disconnectMidenWallet } =
+  const { api, snapshot, events, leviathanWalletConnectError, disconnectLeviathanWallet } =
     useSmokeHarness();
   const [sessionForm, setSessionForm] = useState<InitSessionInput>({
     guardianEndpoint: DEFAULT_GUARDIAN_ENDPOINT,
@@ -284,7 +284,7 @@ export default function App() {
                 }
               >
                 <option value="local">Local</option>
-                <option value="miden-wallet">Miden Wallet</option>
+                <option value="leviathan-wallet">Leviathan Wallet</option>
               </select>
             </label>
             <label>
@@ -332,11 +332,11 @@ export default function App() {
           </div>
           <div className="actions">
             <button onClick={handleInitSession}>Reinitialize session</button>
-            <button onClick={() => runAction(async () => api.connectMidenWallet())}>
-              Connect Miden Wallet
+            <button onClick={() => runAction(async () => api.connectLeviathanWallet())}>
+              Connect Leviathan Wallet
             </button>
-            <button onClick={() => runAction(async () => disconnectMidenWallet())}>
-              Disconnect Miden Wallet
+            <button onClick={() => runAction(async () => disconnectLeviathanWallet())}>
+              Disconnect Leviathan Wallet
             </button>
             <button onClick={() => runAction(async () => api.status())}>Status</button>
             <button onClick={() => runAction(async () => api.clearLocalState())}>
@@ -409,17 +409,17 @@ export default function App() {
               <strong>{snapshot.localSigners?.ecdsaCommitment ?? 'n/a'}</strong>
             </div>
             <div>
-              <span className="label">Miden Wallet</span>
+              <span className="label">Leviathan Wallet</span>
               <strong>
-                {snapshot.midenWallet.connected
-                  ? snapshot.midenWallet.commitment
+                {snapshot.leviathanWallet.connected
+                  ? snapshot.leviathanWallet.commitment
                   : 'Disconnected'}
               </strong>
             </div>
           </div>
-          {snapshot.bootError || snapshot.lastError || uiError || midenWalletConnectError ? (
+          {snapshot.bootError || snapshot.lastError || uiError || leviathanWalletConnectError ? (
             <div className="error-box">
-              {uiError ?? snapshot.bootError ?? snapshot.lastError ?? midenWalletConnectError}
+              {uiError ?? snapshot.bootError ?? snapshot.lastError ?? leviathanWalletConnectError}
             </div>
           ) : null}
         </section>

@@ -96,9 +96,8 @@ empty array, not `403`.
 ## Important Note
 
 The `Operator commitment` field is editable, but by default it is seeded from
-the generated Falcon key's real `publicKey.toCommitment()` value. This avoids
-the Miden Wallet browser-bridge issues and gives a stable local smoke path for
-the operator client.
+the generated Falcon key's real `publicKey.toCommitment()` value. This needs
+no wallet extension and gives a stable local smoke path for the operator client.
 
 ## Authorization profiles (feature `006-operator-authz`)
 

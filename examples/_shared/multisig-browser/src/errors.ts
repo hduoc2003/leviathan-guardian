@@ -34,7 +34,7 @@ export function classifyWalletError(err: unknown): string {
     lower.includes('not found') ||
     lower.includes('not installed')
   ) {
-    return 'Wallet extension not detected. Please install the Miden Wallet browser extension.';
+    return 'Wallet extension not detected. Please install the Leviathan Wallet browser extension.';
   }
 
   if (lower.includes('not connected') || lower.includes('no wallet')) {

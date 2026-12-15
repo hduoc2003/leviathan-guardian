@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
-import { MidenWalletAdapter } from '@demox-labs/miden-wallet-adapter-miden';
+import { LeviathanWalletAdapter } from '@leviathan-wallet/adapter';
 import { NoteType } from '@leviathan-sdk/leviathan-sdk';
 import type { LeviathanClient } from '@leviathan-sdk/leviathan-sdk';
 import {
@@ -54,7 +54,7 @@ import {
   registerOnGuardian as registerOnlineAccount,
   registerOnGuardianWithState,
   resolveLocalSigner,
-  resolveMidenWalletSigner,
+  resolveLeviathanWalletSigner,
   serializeConsumableNote,
   serializeDetectedMultisigConfig,
   serializeExternalWalletState,
@@ -63,7 +63,7 @@ import {
   signProposal as signOnlineProposal,
   signProposalOffline as signOfflineProposal,
   syncAll,
-  useMidenWallet,
+  useLeviathanWallet,
   verifyStateCommitment,
   emptyWalletSignatureCounts,
   type BrowserSessionSnapshot,
@@ -142,7 +142,7 @@ export interface SignProposalOfflineInput {
 
 export interface SmokeApi {
   initSession(input: InitSessionInput): Promise<BrowserSessionSnapshot>;
-  connectMidenWallet(): Promise<BrowserSessionSnapshot>;
+  connectLeviathanWallet(): Promise<BrowserSessionSnapshot>;
   status(): Promise<BrowserSessionSnapshot>;
   createAccount(input: CreateAccountInput): Promise<BrowserSessionSnapshot>;
   loadAccount(input: { accountId: string }): Promise<BrowserSessionSnapshot>;
@@ -217,7 +217,7 @@ interface SnapshotState {
   bootError: string | null;
   guardianPubkey: string | null;
   localSigners: SignerInfo | null;
-  midenWalletSession: ExternalWalletState;
+  leviathanWalletSession: ExternalWalletState;
   multisig: Multisig | null;
   guardianState: AccountState | null;
   detectedConfig: DetectedMultisigConfig | null;
@@ -409,7 +409,7 @@ function buildSnapshot(state: SnapshotState): BrowserSessionSnapshot {
     executionMode: state.sessionConfig.executionMode,
     guardianPubkey: state.guardianPubkey,
     localSigners: state.localSigners ? serializeSignerInfo(state.localSigners) : null,
-    midenWallet: serializeExternalWalletState(state.midenWalletSession),
+    leviathanWallet: serializeExternalWalletState(state.leviathanWalletSession),
     multisig: state.multisig
       ? {
           accountId: state.multisig.accountId,
@@ -435,7 +435,7 @@ function buildSnapshot(state: SnapshotState): BrowserSessionSnapshot {
   };
 }
 
-const WALLET_SOURCES = ['local', 'miden-wallet'] as const satisfies readonly WalletSource[];
+const WALLET_SOURCES = ['local', 'leviathan-wallet'] as const satisfies readonly WalletSource[];
 
 function requireWalletSource(source: WalletSource | undefined): WalletSource {
   if (source === undefined) {
@@ -508,8 +508,8 @@ export function useSmokeHarness(): {
   api: SmokeApi;
   snapshot: BrowserSessionSnapshot;
   events: SmokeEventEntry[];
-  midenWalletConnectError: string | null;
-  disconnectMidenWallet: () => Promise<void>;
+  leviathanWalletConnectError: string | null;
+  disconnectLeviathanWallet: () => Promise<void>;
 } {
   const [sessionConfig, sessionConfigRef, setSessionConfig] =
     useStateRef<SessionConfig>(defaultSessionConfig);
@@ -552,21 +552,21 @@ export function useSmokeHarness(): {
   const bootGenerationRef = useRef(0);
   const bootStartedRef = useRef(false);
   const bootTaskRef = useRef<Promise<void> | null>(null);
-  const [midenWalletAdapter] = useState(
-    () => new MidenWalletAdapter({ appName: DEFAULT_APP_NAME }),
+  const [leviathanWalletAdapter] = useState(
+    () => new LeviathanWalletAdapter({ appName: DEFAULT_APP_NAME }),
   );
   const {
-    session: midenWalletSession,
-    connect: connectMidenWallet,
-    disconnect: disconnectMidenWallet,
+    session: leviathanWalletSession,
+    connect: connectLeviathanWallet,
+    disconnect: disconnectLeviathanWallet,
     signBytes,
-    connectError: midenWalletConnectError,
-  } = useMidenWallet(midenWalletAdapter);
-  const midenWalletSessionRef = useRef(midenWalletSession);
+    connectError: leviathanWalletConnectError,
+  } = useLeviathanWallet(leviathanWalletAdapter);
+  const leviathanWalletSessionRef = useRef(leviathanWalletSession);
 
   useEffect(() => {
-    midenWalletSessionRef.current = midenWalletSession;
-  }, [midenWalletSession]);
+    leviathanWalletSessionRef.current = leviathanWalletSession;
+  }, [leviathanWalletSession]);
 
   const appendEvent = useCallback(
     (
@@ -603,7 +603,7 @@ export function useSmokeHarness(): {
         bootError: bootErrorRef.current,
         guardianPubkey: guardianPubkeyRef.current,
         localSigners: localSignersRef.current,
-        midenWalletSession: midenWalletSessionRef.current,
+        leviathanWalletSession: leviathanWalletSessionRef.current,
         multisig: multisigRef.current,
         guardianState: guardianStateRef.current,
         detectedConfig: detectedConfigRef.current,
@@ -627,7 +627,7 @@ export function useSmokeHarness(): {
       guardianStateRef,
       lastErrorRef,
       localSignersRef,
-      midenWalletSessionRef,
+      leviathanWalletSessionRef,
       multisigClientRef,
       multisigRef,
       proposalsRef,
@@ -687,22 +687,22 @@ export function useSmokeHarness(): {
       source: WalletSource = sessionConfigRef.current.signerSource,
       signatureScheme: SignatureScheme = sessionConfigRef.current.signatureScheme,
     ): ResolvedSigner => {
-      const currentMidenWalletSession = midenWalletSessionRef.current;
+      const currentLeviathanWalletSession = leviathanWalletSessionRef.current;
 
       switch (requireWalletSource(source)) {
-        case 'miden-wallet': {
-          if (!currentMidenWalletSession.commitment || !currentMidenWalletSession.publicKey) {
-            throw new Error('Miden Wallet is not connected');
+        case 'leviathan-wallet': {
+          if (!currentLeviathanWalletSession.commitment || !currentLeviathanWalletSession.publicKey) {
+            throw new Error('Leviathan Wallet is not connected');
           }
 
           return withSignatureCount(
-            resolveMidenWalletSigner({
+            resolveLeviathanWalletSigner({
               wallet: { signBytes },
-              commitment: currentMidenWalletSession.commitment,
-              publicKey: currentMidenWalletSession.scheme
-                ? currentMidenWalletSession.publicKey
+              commitment: currentLeviathanWalletSession.commitment,
+              publicKey: currentLeviathanWalletSession.scheme
+                ? currentLeviathanWalletSession.publicKey
                 : undefined,
-              scheme: currentMidenWalletSession.scheme ?? signatureScheme,
+              scheme: currentLeviathanWalletSession.scheme ?? signatureScheme,
             }),
             countWalletSignature,
           );
@@ -722,7 +722,7 @@ export function useSmokeHarness(): {
     [
       countWalletSignature,
       localSignersRef,
-      midenWalletSessionRef,
+      leviathanWalletSessionRef,
       sessionConfigRef,
       signBytes,
     ],
@@ -941,26 +941,26 @@ export function useSmokeHarness(): {
     [bootSession],
   );
 
-  const connectMidenWalletSession = useCallback(
+  const connectLeviathanWalletSession = useCallback(
     async (): Promise<BrowserSessionSnapshot> =>
-      withCommand('connectMidenWallet', async () => {
-        await connectMidenWallet();
-        await waitForCondition(() => midenWalletSessionRef.current.connected);
-        const scheme = midenWalletSessionRef.current.scheme ?? sessionConfigRef.current.signatureScheme;
+      withCommand('connectLeviathanWallet', async () => {
+        await connectLeviathanWallet();
+        await waitForCondition(() => leviathanWalletSessionRef.current.connected);
+        const scheme = leviathanWalletSessionRef.current.scheme ?? sessionConfigRef.current.signatureScheme;
         const nextConfig: SessionConfig = {
           ...sessionConfigRef.current,
-          signerSource: 'miden-wallet',
+          signerSource: 'leviathan-wallet',
           signatureScheme: scheme,
         };
         setSessionConfig(nextConfig);
 
         return buildCurrentSnapshot({
           sessionConfig: nextConfig,
-          midenWalletSession: midenWalletSessionRef.current,
+          leviathanWalletSession: leviathanWalletSessionRef.current,
           lastError: null,
         });
       }),
-    [buildCurrentSnapshot, connectMidenWallet, sessionConfigRef, withCommand],
+    [buildCurrentSnapshot, connectLeviathanWallet, sessionConfigRef, withCommand],
   );
 
   const status = useCallback(
@@ -1776,7 +1776,7 @@ export function useSmokeHarness(): {
 
   const api: SmokeApi = {
     initSession,
-    connectMidenWallet: connectMidenWalletSession,
+    connectLeviathanWallet: connectLeviathanWalletSession,
     status,
     createAccount,
     loadAccount,
@@ -1816,10 +1816,10 @@ export function useSmokeHarness(): {
   }, [api]);
 
   useEffect(() => {
-    if (midenWalletConnectError) {
-      setLastError(classifyWalletError(midenWalletConnectError));
+    if (leviathanWalletConnectError) {
+      setLastError(classifyWalletError(leviathanWalletConnectError));
     }
-  }, [midenWalletConnectError]);
+  }, [leviathanWalletConnectError]);
 
   useEffect(() => {
     if (bootStartedRef.current) {
@@ -1834,10 +1834,10 @@ export function useSmokeHarness(): {
     api,
     snapshot: buildCurrentSnapshot(),
     events,
-    midenWalletConnectError,
-    disconnectMidenWallet: async () => {
-      await disconnectMidenWallet();
-      if (sessionConfigRef.current.signerSource === 'miden-wallet') {
+    leviathanWalletConnectError,
+    disconnectLeviathanWallet: async () => {
+      await disconnectLeviathanWallet();
+      if (sessionConfigRef.current.signerSource === 'leviathan-wallet') {
         setSessionConfig((current) => ({
           ...current,
           signerSource: 'local',

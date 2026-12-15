@@ -38,7 +38,7 @@ Default startup choices:
   - Local dev or Staging: `https://rpc.devnet.miden.io`
   - Production: `https://rpc.testnet.miden.io`
 - signer source: `local`
-- signature scheme: Falcon unless the task specifically targets ECDSA or Miden Wallet
+- signature scheme: Falcon unless the task specifically targets ECDSA or Leviathan Wallet
 
 If `3002` is occupied by another local app, start `examples/smoke-web` on a free port and use that exact URL consistently in every browser and automation command.
 
@@ -54,7 +54,7 @@ await window.smoke.initSession({
 });
 ```
 
-Record commitments from `await window.smoke.status()`. For local signers, use `status.localSigners.falconCommitment` or `status.localSigners.ecdsaCommitment`. For Miden Wallet, use `status.midenWallet.commitment`.
+Record commitments from `await window.smoke.status()`. For local signers, use `status.localSigners.falconCommitment` or `status.localSigners.ecdsaCommitment`. For Leviathan Wallet, use `status.leviathanWallet.commitment`.
 
 Use `await window.smoke.events()` as the primary timing source for command durations. Record extra manual timings for wallet modal latency, faucet confirmation, and canonicalization lag.
 
@@ -353,11 +353,11 @@ Canary checks:
 - if execute is attempted before the proposal is fully signed, report that as test-sequencing failure rather than SDK failure
 - if execute succeeds but post-switch sync still depends on the dead GUARDIAN, mark the canary failed
 
-## `miden-wallet-connectivity`
+## `leviathan-wallet-connectivity`
 
 Use when:
 
-- Miden Wallet integration changed
+- Leviathan Wallet integration changed
 - wallet extension detection or external signing changed
 - ECDSA external signer resolution changed
 - the prompt explicitly asks for wallet validation
@@ -367,17 +367,17 @@ Steps:
 1. Initialize the session in a clean browser with the extension installed.
 2. Run:
    ```js
-   await window.smoke.connectMidenWallet();
+   await window.smoke.connectLeviathanWallet();
    const status = await window.smoke.status();
    ```
-3. Verify `status.signerSource === 'miden-wallet'` and `status.midenWallet.connected === true`.
-4. If the trigger was `ECDSA external signer resolution changed`, also verify `status.signatureScheme === 'ecdsa'` and that a wallet-signed register on Guardian succeeds. The wallet exposes only a key commitment, so `status.midenWallet.scheme` is `null` and the signer uses the configured scheme; a wrong choice fails in the browser with `select <scheme>`. A Falcon-only wallet run does not exercise external ECDSA resolution and does not satisfy that trigger.
+3. Verify `status.signerSource === 'leviathan-wallet'` and `status.leviathanWallet.connected === true`.
+4. If the trigger was `ECDSA external signer resolution changed`, also verify `status.signatureScheme === 'ecdsa'` and that a wallet-signed register on Guardian succeeds. The wallet exposes only a key commitment, so `status.leviathanWallet.scheme` is `null` and the signer uses the configured scheme; a wrong choice fails in the browser with `select <scheme>`. A Falcon-only wallet run does not exercise external ECDSA resolution and does not satisfy that trigger.
 5. If the changed code path affects signing, create or load a small multisig and run at least one sign operation through the wallet.
 
 Expect:
 
 - wallet connection succeeds
-- commitment and public key are visible in `status().midenWallet`; `scheme` is `null` for a commitment-only wallet
+- commitment and public key are visible in `status().leviathanWallet`; `scheme` is `null` for a commitment-only wallet
 - for an ECDSA resolution trigger, `status.signatureScheme` is `ecdsa` and the wallet-signed register succeeds
 - any requested signing path succeeds with the wallet as the active signer source
 

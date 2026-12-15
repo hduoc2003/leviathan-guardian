@@ -14,9 +14,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@demox-labs/miden-wallet-adapter-base": "^0.10.0",
-    "@demox-labs/miden-wallet-adapter-miden": "^0.10.0",
     "@leviathan-sdk/leviathan-sdk": "0.19.0-node.9e8be8fc",
+    "@leviathan-wallet/adapter": "file:../_shared/vendor/leviathan-wallet-adapter-0.15.2-a8d92c8a.tgz",
     "@openzeppelin/guardian-client": "file:../../packages/guardian-client",
     "@leviathan/multisig-client": "file:../../packages/miden-multisig-client",
     "react": "^19.0.0",

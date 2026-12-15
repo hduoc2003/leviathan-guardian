@@ -24,15 +24,15 @@ interface HeaderProps {
   onReconnect: (url: string) => void;
   walletSource: WalletSource;
   onWalletSourceChange: (source: WalletSource) => void;
-  midenWalletConnected: boolean;
-  midenWalletCommitment: string | null;
-  onConnectMidenWallet: () => void;
-  onDisconnectMidenWallet: () => void;
+  leviathanWalletConnected: boolean;
+  leviathanWalletCommitment: string | null;
+  onConnectLeviathanWallet: () => void;
+  onDisconnectLeviathanWallet: () => void;
 }
 
 const SOURCE_LABELS: Record<WalletSource, string> = {
   local: 'Local',
-  'miden-wallet': 'Miden Wallet',
+  'leviathan-wallet': 'Leviathan Wallet',
 };
 
 export function Header({
@@ -46,10 +46,10 @@ export function Header({
   onReconnect,
   walletSource,
   onWalletSourceChange,
-  midenWalletConnected,
-  midenWalletCommitment,
-  onConnectMidenWallet,
-  onDisconnectMidenWallet,
+  leviathanWalletConnected,
+  leviathanWalletCommitment,
+  onConnectLeviathanWallet,
+  onDisconnectLeviathanWallet,
 }: HeaderProps) {
   const [urlInput, setUrlInput] = useState(guardianUrl);
   const [popoverOpen, setPopoverOpen] = useState(false);
@@ -93,17 +93,17 @@ export function Header({
                 </Button>
 
                 <div className="space-y-1">
-                  {midenWalletConnected ? (
+                  {leviathanWalletConnected ? (
                     <Button
-                      variant={walletSource === 'miden-wallet' ? 'default' : 'outline'}
+                      variant={walletSource === 'leviathan-wallet' ? 'default' : 'outline'}
                       size="sm"
                       className="w-full justify-between"
-                      onClick={() => onWalletSourceChange('miden-wallet')}
+                      onClick={() => onWalletSourceChange('leviathan-wallet')}
                     >
-                      <span>Miden Wallet (connected)</span>
+                      <span>Leviathan Wallet (connected)</span>
                       <span
                         className="text-xs underline ml-2"
-                        onClick={(e) => { e.stopPropagation(); onDisconnectMidenWallet(); }}
+                        onClick={(e) => { e.stopPropagation(); onDisconnectLeviathanWallet(); }}
                       >
                         Disconnect
                       </span>
@@ -113,17 +113,17 @@ export function Header({
                       variant="outline"
                       size="sm"
                       className="w-full justify-start"
-                      onClick={onConnectMidenWallet}
+                      onClick={onConnectLeviathanWallet}
                     >
-                      Connect Miden Wallet
+                      Connect Leviathan Wallet
                     </Button>
                   )}
-                  {midenWalletConnected && midenWalletCommitment && (
+                  {leviathanWalletConnected && leviathanWalletCommitment && (
                     <code
-                      onClick={() => copyToClipboard(midenWalletCommitment, () => toast.success('Wallet commitment copied'))}
+                      onClick={() => copyToClipboard(leviathanWalletCommitment, () => toast.success('Wallet commitment copied'))}
                       className="block text-xs bg-muted px-2 py-1 rounded cursor-pointer hover:bg-muted/80 font-mono truncate"
                     >
-                      {truncateHex(midenWalletCommitment, 10, 6)}
+                      {truncateHex(leviathanWalletCommitment, 10, 6)}
                     </code>
                   )}
                 </div>

@@ -111,7 +111,7 @@ Validation:
 ## Browser Signer Or Example Integration
 
 Trigger:
-- Miden Wallet integration
+- Leviathan Wallet integration
 - browser-only workflows
 - shared example adapters
 

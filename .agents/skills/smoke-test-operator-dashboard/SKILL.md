@@ -5,7 +5,7 @@ description: Run or guide manual smoke testing of Guardian operator dashboard au
 
 # Smoke Test Operator Dashboard
 
-Use `examples/operator-smoke-web` as the primary smoke surface for operator auth and dashboard account APIs. The default path uses the browser-generated local Falcon signer, not Miden Wallet.
+Use `examples/operator-smoke-web` as the primary smoke surface for operator auth and dashboard account APIs. The default path uses the browser-generated local Falcon signer, not Leviathan Wallet.
 
 ## Targets
 

@@ -29,7 +29,7 @@ export interface SignerInfo {
   activeScheme: SignatureScheme;
 }
 
-export type WalletSource = 'local' | 'miden-wallet';
+export type WalletSource = 'local' | 'leviathan-wallet';
 
 export interface ExternalWalletState {
   source: WalletSource;
@@ -137,7 +137,7 @@ export interface BrowserSessionSnapshot {
   executionMode: ProposalExecutionMode | null;
   guardianPubkey: string | null;
   localSigners: SerializedSignerInfo | null;
-  midenWallet: SerializedExternalWalletState;
+  leviathanWallet: SerializedExternalWalletState;
   multisig: {
     accountId: string;
     signerCommitment: string;

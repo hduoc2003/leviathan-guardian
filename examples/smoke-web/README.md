@@ -13,7 +13,7 @@ This app is the browser analogue of the Rust CLI smoke surface:
 - Use one browser or browser profile per cosigner session.
 - Same-browser concurrent tabs are out of scope because the current browser client path does not expose safe per-session IndexedDB isolation.
 - The Leviathan client runs with `useWorker: false`, so its WASM work, local proving included, runs on the page's main thread and the page stops responding while it runs; a worker-mode client breaks the multisig accounts it loads or syncs (see [`MIDEN_COMPATIBILITY.md`](../../docs/MIDEN_COMPATIBILITY.md#open-upstream-items)).
-- Miden Wallet parity is reached through `window.smoke.connectMidenWallet()`; no wallet provider wraps the app, and `window.smoke` stays the primary interface.
+- Leviathan Wallet parity is reached through `window.smoke.connectLeviathanWallet()`; no wallet provider wraps the app, and `window.smoke` stays the primary interface.
 
 ## Setup
 
@@ -33,6 +33,9 @@ npm ci
 npm run typecheck
 npm run dev
 ```
+
+The wallet adapter is not on a registry, so `examples/_shared/vendor` holds its `npm pack` tarball,
+built from `packages/all` of the Leviathan `wallet-adapter` repo at the commit in the file name.
 
 Optional env vars:
 
@@ -61,7 +64,7 @@ The page follows the `examples/web` lifecycle:
 The app exposes `window.smoke` with JSON-safe methods:
 
 - `initSession({ guardianEndpoint, leviathanRpcEndpoint, signerSource, signatureScheme, executionMode, browserLabel })`
-- `connectMidenWallet()`
+- `connectLeviathanWallet()`
 - `status()`
 - `createAccount({ threshold, otherCommitments, guardianCommitment, procedureThresholds })`
 - `loadAccount({ accountId })`
@@ -181,7 +184,7 @@ explicitly to drive execution from a fresh session.
 
 Use this harness for manual smoke flows that need:
 - local Falcon and ECDSA signers
-- Miden Wallet connectivity checks
+- Leviathan Wallet connectivity checks
 - create/load/register/sync/state verification
 - proposal create/sign/execute loops, self-executed or executed by GUARDIAN
 - custom (producer-API) propose/sign/prepare/submit loops

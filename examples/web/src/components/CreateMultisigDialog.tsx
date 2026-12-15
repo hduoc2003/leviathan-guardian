@@ -187,11 +187,11 @@ export function CreateMultisigDialog({
                 <SelectItem value="ecdsa">ECDSA</SelectItem>
               </SelectContent>
             </Select>
-            {walletSource === 'miden-wallet' && (
+            {walletSource === 'leviathan-wallet' && (
               <p className="text-xs text-muted-foreground">
                 {schemeSelectable
-                  ? 'Miden Wallet shares only a key commitment: pick the scheme of the wallet account.'
-                  : `Miden Wallet scheme: ${defaultScheme}`}
+                  ? 'Leviathan Wallet shares only a key commitment: pick the scheme of the wallet account.'
+                  : `Leviathan Wallet scheme: ${defaultScheme}`}
               </p>
             )}
           </div>

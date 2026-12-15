@@ -1,6 +1,6 @@
 import type { SignatureScheme } from '@leviathan/multisig-client';
 
-export type WalletSource = 'local' | 'miden-wallet';
+export type WalletSource = 'local' | 'leviathan-wallet';
 
 export interface ExternalWalletState {
   source: WalletSource;

@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { toast } from 'sonner';
-import { MidenWalletAdapter } from '@demox-labs/miden-wallet-adapter-miden';
+import { LeviathanWalletAdapter } from '@leviathan-wallet/adapter';
 
 import {
   type Multisig,
@@ -33,7 +33,7 @@ import {
   createMultisigAccount,
   loadMultisigAccount,
   resolveLocalSigner,
-  resolveMidenWalletSigner,
+  resolveLeviathanWalletSigner,
   registerOnGuardian,
   switchMultisigGuardian,
   fetchAccountState,
@@ -59,7 +59,7 @@ import {
   RPC_MAX_ATTEMPTS,
   PROVER_URL,
 } from '@/config';
-import { useMidenWallet } from '@/hooks/useMidenWallet';
+import { useLeviathanWallet } from '@/hooks/useLeviathanWallet';
 import type { SignerInfo } from '@/types';
 import type { WalletSource } from '@/wallets/types';
 
@@ -77,8 +77,8 @@ const CREATE_PROPOSAL_PENDING_WARNING =
 const EXECUTE_PROPOSAL_PENDING_WARNING =
   'A previous transaction is still being processed on-chain. Please wait for it to be confirmed before executing proposals.';
 
-function preferredWalletSource(midenWalletConnected: boolean): WalletSource {
-  return midenWalletConnected ? 'miden-wallet' : 'local';
+function preferredWalletSource(leviathanWalletConnected: boolean): WalletSource {
+  return leviathanWalletConnected ? 'leviathan-wallet' : 'local';
 }
 
 function localCommitmentForScheme(
@@ -97,10 +97,10 @@ function localCommitmentForScheme(
 function activeWalletSchemeForSource(
   walletSource: WalletSource,
   signer: SignerInfo | null,
-  midenWalletScheme: SignatureScheme | null,
+  leviathanWalletScheme: SignatureScheme | null,
 ): SignatureScheme | null {
-  if (walletSource === 'miden-wallet') {
-    return midenWalletScheme;
+  if (walletSource === 'leviathan-wallet') {
+    return leviathanWalletScheme;
   }
 
   return signer?.activeScheme ?? null;
@@ -109,10 +109,10 @@ function activeWalletSchemeForSource(
 function activeWalletCommitmentForSource(
   walletSource: WalletSource,
   signer: SignerInfo | null,
-  midenWalletCommitment: string | null,
+  leviathanWalletCommitment: string | null,
 ): string | null {
-  if (walletSource === 'miden-wallet') {
-    return midenWalletCommitment;
+  if (walletSource === 'leviathan-wallet') {
+    return leviathanWalletCommitment;
   }
 
   return localCommitmentForScheme(signer, signer?.activeScheme ?? null);
@@ -162,31 +162,31 @@ export default function App() {
   const falconCommitment = signer?.falcon.commitment ?? null;
   const ecdsaCommitment = signer?.ecdsa.commitment ?? null;
   const activeScheme = signer?.activeScheme ?? null;
-  const [midenWalletAdapter] = useState(
-    () => new MidenWalletAdapter({ appName: 'Leviathan Multisig' }),
+  const [leviathanWalletAdapter] = useState(
+    () => new LeviathanWalletAdapter({ appName: 'Leviathan Multisig' }),
   );
   const {
-    session: midenWalletSession,
-    connect: connectMidenWallet,
-    disconnect: disconnectMidenWallet,
+    session: leviathanWalletSession,
+    connect: connectLeviathanWallet,
+    disconnect: disconnectLeviathanWallet,
     signBytes,
-    connectError: midenWalletConnectError,
-  } = useMidenWallet(midenWalletAdapter);
-  const preferredSource = preferredWalletSource(midenWalletSession.connected);
+    connectError: leviathanWalletConnectError,
+  } = useLeviathanWallet(leviathanWalletAdapter);
+  const preferredSource = preferredWalletSource(leviathanWalletSession.connected);
   const [accountScheme, setAccountScheme] = useState<SignatureScheme>('ecdsa');
-  const midenWalletScheme = midenWalletSession.scheme ?? accountScheme;
+  const leviathanWalletScheme = leviathanWalletSession.scheme ?? accountScheme;
   const schemeSelectable =
-    walletSource === 'local' || (walletSource === 'miden-wallet' && midenWalletSession.scheme === null);
+    walletSource === 'local' || (walletSource === 'leviathan-wallet' && leviathanWalletSession.scheme === null);
 
   const activeWalletCommitment = activeWalletCommitmentForSource(
     walletSource,
     signer,
-    midenWalletSession.commitment,
+    leviathanWalletSession.commitment,
   );
   const activeWalletScheme = activeWalletSchemeForSource(
     walletSource,
     signer,
-    midenWalletScheme,
+    leviathanWalletScheme,
   );
 
   const resolveSignerContext = useCallback(
@@ -195,19 +195,19 @@ export default function App() {
       signatureScheme: SignatureScheme = activeWalletSchemeForSource(
         source,
         signer,
-        midenWalletScheme,
+        leviathanWalletScheme,
       ) ?? 'falcon',
     ) => {
-      if (source === 'miden-wallet') {
-        if (!midenWalletSession.commitment || !midenWalletSession.publicKey) {
-          throw new Error('Miden Wallet is not connected');
+      if (source === 'leviathan-wallet') {
+        if (!leviathanWalletSession.commitment || !leviathanWalletSession.publicKey) {
+          throw new Error('Leviathan Wallet is not connected');
         }
 
-        return resolveMidenWalletSigner({
+        return resolveLeviathanWalletSigner({
           wallet: { signBytes },
-          commitment: midenWalletSession.commitment,
-          publicKey: midenWalletSession.scheme ? midenWalletSession.publicKey : undefined,
-          scheme: midenWalletSession.scheme ?? signatureScheme,
+          commitment: leviathanWalletSession.commitment,
+          publicKey: leviathanWalletSession.scheme ? leviathanWalletSession.publicKey : undefined,
+          scheme: leviathanWalletSession.scheme ?? signatureScheme,
         });
       }
 
@@ -218,10 +218,10 @@ export default function App() {
       return resolveLocalSigner(signer, signatureScheme);
     },
     [
-      midenWalletSession.commitment,
-      midenWalletSession.publicKey,
-      midenWalletSession.scheme,
-      midenWalletScheme,
+      leviathanWalletSession.commitment,
+      leviathanWalletSession.publicKey,
+      leviathanWalletSession.scheme,
+      leviathanWalletScheme,
       signBytes,
       signer,
     ],
@@ -382,10 +382,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (midenWalletConnectError) {
-      toast.error(classifyWalletError(midenWalletConnectError));
+    if (leviathanWalletConnectError) {
+      toast.error(classifyWalletError(leviathanWalletConnectError));
     }
-  }, [midenWalletConnectError]);
+  }, [leviathanWalletConnectError]);
 
   useEffect(() => {
     if (multisig) {
@@ -399,23 +399,23 @@ export default function App() {
       }
     }
 
-    if (!midenWalletSession.connected && walletSource === 'miden-wallet') {
+    if (!leviathanWalletSession.connected && walletSource === 'leviathan-wallet') {
       setWalletSource(preferredSource);
     }
-  }, [midenWalletSession.connected, multisig, preferredSource, walletSource]);
+  }, [leviathanWalletSession.connected, multisig, preferredSource, walletSource]);
 
-  const handleConnectMidenWallet = useCallback(async () => {
+  const handleConnectLeviathanWallet = useCallback(async () => {
     try {
-      await connectMidenWallet();
+      await connectLeviathanWallet();
     } catch (err) {
       setError(classifyWalletError(err));
     }
-  }, [connectMidenWallet]);
+  }, [connectLeviathanWallet]);
 
-  const handleDisconnectMidenWallet = useCallback(async () => {
+  const handleDisconnectLeviathanWallet = useCallback(async () => {
     try {
-      await disconnectMidenWallet();
-      if (walletSource !== 'miden-wallet') {
+      await disconnectLeviathanWallet();
+      if (walletSource !== 'leviathan-wallet') {
         return;
       }
 
@@ -429,7 +429,7 @@ export default function App() {
       setError(classifyWalletError(err));
     }
   }, [
-    disconnectMidenWallet,
+    disconnectLeviathanWallet,
     handleWalletSourceChange,
     multisig,
     preferredSource,
@@ -846,13 +846,13 @@ export default function App() {
         onReconnect={(url) => connectToGuardian(url)}
         walletSource={walletSource}
         onWalletSourceChange={handleWalletSourceChange}
-        midenWalletConnected={midenWalletSession.connected}
-        midenWalletCommitment={midenWalletSession.commitment}
-        onConnectMidenWallet={() => {
-          void handleConnectMidenWallet();
+        leviathanWalletConnected={leviathanWalletSession.connected}
+        leviathanWalletCommitment={leviathanWalletSession.commitment}
+        onConnectLeviathanWallet={() => {
+          void handleConnectLeviathanWallet();
         }}
-        onDisconnectMidenWallet={() => {
-          void handleDisconnectMidenWallet();
+        onDisconnectLeviathanWallet={() => {
+          void handleDisconnectLeviathanWallet();
         }}
       />
 
