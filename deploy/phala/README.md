@@ -109,8 +109,7 @@ Ethereum dependency stack, which no other deployment needs. A build without it
 refuses to start when `GUARDIAN_STORAGE_ENCRYPTION_DSTACK_PATH` is set, rather
 than booting with encryption silently disabled.
 
-Building from this fork needs a `GITEA_TOKEN` repository secret - the workspace
-pins its Miden crates to revisions in private `git.softly.com` repos.
+The build reads the `GITEA_TOKEN` repository secret to fetch the Leviathan crates.
 
 Then:
 
