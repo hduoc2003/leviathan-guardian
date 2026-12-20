@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@leviathan-sdk/leviathan-sdk": "0.19.0-node.9e8be8fc",
+    "@leviathan-sdk/leviathan-sdk": "0.19.2-node.482ad53a",
     "@openzeppelin/guardian-operator-client": "file:../../packages/guardian-operator-client",
     "buffer": "^6.0.3",
     "events": "^3.3.0",

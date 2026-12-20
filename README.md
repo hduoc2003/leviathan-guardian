@@ -9,9 +9,9 @@
 Warning: This is a work in progress.
 
 > **Miden version baseline**: the Rust workspace and the TypeScript multisig
-> SDK both track **Miden v0.19** with exact pins (`miden-client` 0.19.1,
+> SDK both track **Miden v0.19** with exact pins (`miden-client` 0.19.2,
 > `miden-protocol` and `miden-standards` 0.19.0, and `@leviathan-sdk/leviathan-sdk`
-> `0.19.0-node.9e8be8fc`). Run
+> `0.19.2-node.482ad53a`). Run
 > against a node on 0.18. Accounts, local stores, and networks from v0.16 do
 > not interoperate; see [Troubleshooting](docs/TROUBLESHOOTING.md) and
 > [Miden compatibility](docs/MIDEN_COMPATIBILITY.md).

@@ -107,7 +107,7 @@ describe('LeviathanWalletSigner', () => {
       const signer = new LeviathanWalletSigner(mockWallet, '0xcommitment', 'ecdsa', localSigner);
       const result = await signer.signAccountIdWithTimestamp('0x' + 'aa'.repeat(15), 1700000000);
       expect(result).toBe('0xlocalsig');
-      expect(localSigner.signAccountIdWithTimestamp).toHaveBeenCalledWith('0x' + 'aa'.repeat(15), 1700000000);
+      expect(localSigner.signAccountIdWithTimestamp).toHaveBeenCalledWith('0x' + 'aa'.repeat(15), 1700000000, undefined);
       expect(mockWallet.signBytes).not.toHaveBeenCalled();
     });
 
@@ -188,6 +188,7 @@ describe('LeviathanWalletSigner', () => {
       expect(localSigner.signLookupMessage).toHaveBeenCalledWith(
         '0x' + 'cc'.repeat(32),
         1700000000,
+        undefined,
       );
       expect(mockWallet.signBytes).not.toHaveBeenCalled();
     });

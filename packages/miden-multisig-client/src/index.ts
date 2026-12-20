@@ -150,6 +150,7 @@ export {
   type ExecutionWaitOptions,
   type LocalExecutionReason,
 } from './multisig/guardianExecution.js';
+export { GuardianExecutionInDoubtError } from './multisig/executionDoubt.js';
 export type {
   ExecutionFailure,
   ExecutionFailureCode,
@@ -208,6 +209,10 @@ export {
   LeviathanWalletSigner,
   type ParaSigningContext,
   type Eip1193SignerProvider,
+  type LeviathanWalletSignerOptions,
+  type WalletCosignature,
+  type WalletGuardianAuthRequest,
+  type WalletProposalApprovalRequest,
   type WalletSigningContext,
 } from './signer.js';
 export { PublicKeyFormat } from './utils/key.js';

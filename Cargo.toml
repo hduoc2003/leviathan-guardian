@@ -30,7 +30,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.100.1"
 authors = ["OpenZeppelin"]
@@ -95,8 +95,8 @@ miden-tx = "=0.19.0"
 miden-tx-batch = "=0.19.0"
 miden-node-proto-build = { version = "=0.18.4", default-features = false }
 miden-testing = "=0.19.0"
-miden-client = "=0.19.1"
-miden-client-sqlite-store = "=0.19.1"
+miden-client = "=0.19.2"
+miden-client-sqlite-store = "=0.19.2"
 miden-processor = "=0.36.7"
 
 [patch.crates-io]
@@ -150,5 +150,5 @@ miden-usdcx                = { git = "https://git.softly.com/leviathan/protocol"
 
 miden-node-proto-build = { git = "https://git.softly.com/leviathan/node", rev = "133cf42453d22f49fc5e55df7c78f6a5d4866359" }
 
-miden-client              = { git = "https://git.softly.com/leviathan/miden-client", rev = "359d7a3bcff635a3d921a89406830244d255be5b" }
-miden-client-sqlite-store = { git = "https://git.softly.com/leviathan/miden-client", rev = "359d7a3bcff635a3d921a89406830244d255be5b" }
+miden-client              = { git = "https://git.softly.com/leviathan/miden-client", rev = "c898a5cae1f10a77a570d35f85fe468026d17254" }
+miden-client-sqlite-store = { git = "https://git.softly.com/leviathan/miden-client", rev = "c898a5cae1f10a77a570d35f85fe468026d17254" }

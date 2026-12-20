@@ -28,14 +28,14 @@ The multisig sdk has as peer dependency on the leviathan-sdk, you will need to i
 **TypeScript (npm)**
 ```bash
 echo '@leviathan-sdk:registry=https://git.softly.com/api/packages/leviathan/npm/' >> .npmrc
-npm install /path/to/guardian/packages/miden-multisig-client @leviathan-sdk/leviathan-sdk@0.19.0-node.9e8be8fc
+npm install /path/to/guardian/packages/miden-multisig-client @leviathan-sdk/leviathan-sdk@0.19.2-node.482ad53a
 ```
 
 **Rust (Cargo.toml)**
 ```toml
 [dependencies]
-miden-multisig-client = "=0.21.0"
-miden-client = "=0.19.1"
+miden-multisig-client = "=0.22.0"
+miden-client = "=0.19.2"
 ```
 
 ### 5-Minute Example
@@ -586,12 +586,19 @@ const execution = await multisig.waitForGuardianExecution(proposal.id);
 if (execution.state === 'failed') {
   throw new Error(`${execution.error?.code}: ${execution.error?.message}`);
 }
+await midenClient.syncChain();
 await multisig.syncState();
 ```
 
-Guardian commits the transaction and pushes its delta, so the local account is behind until the
-client syncs: sync once the execution is `committed`, as the snippets do, before reading the
-account or proposing again.
+Guardian commits the transaction and pushes its delta: sync once the execution is `committed`, as
+the snippets do, before reading the account or proposing again. The TypeScript snippet syncs the
+chain first, which commits the recorded transaction: `syncState` skips the chain when the account
+already matches Guardian, as it does after a recorded execution. Before the request, the client
+records the proposal's transaction as pending in its Miden store, so the account and its notes
+show it before it lands, and rolls it back once the attempt it requested fails. Each SDK's
+README describes the recording, the failure handling, `pending_execution_transaction_id` /
+`pendingExecutionTransactionId`, `discard_failed_execution` / `discardFailedExecution` and
+`discard_pending_execution` / `discardPendingExecution`.
 
 Guardian executes a proposal only once its stored copy carries a threshold of approvals, so
 approvals collected off channel are relayed to it before the request, as local execution relays
@@ -2708,7 +2715,7 @@ Update the version in these files:
 
 | File | Field | Inherits |
 |------|-------|----------|
-| `Cargo.toml` (workspace root) | `[workspace.package] version` | `shared`, `client`, `contracts`, `miden-multisig-client` |
+| `Cargo.toml` (workspace root) | `[workspace.package] version` | `shared`, `client`, `contracts`, `miden-multisig-client`, `guardian-module-sdk`, `server`, `miden-rpc-client` |
 | `crates/contracts/Cargo.toml` | `guardian-shared` dep version | - |
 | `crates/client/Cargo.toml` | `guardian-shared` dep version | - |
 | `crates/miden-multisig-client/Cargo.toml` | `guardian-client`, `guardian-shared`, `miden-confidential-contracts` dep versions | - |
@@ -2718,7 +2725,7 @@ Update the version in these files:
 | `packages/miden-multisig-client/package.json` | `version` + `@openzeppelin/guardian-client` dep version | - |
 | `packages/package-lock.json` | workspace lockfile | refresh with `npm install` in `packages/` |
 
-The `server`, `miden-rpc-client`, `miden-keystore`, and example crates have their own independent versions and are not published.
+`server` and `miden-rpc-client` take the workspace version but are not published. `miden-keystore` and the example crates have their own versions and are not published either.
 
 After bumping TypeScript versions, refresh the workspace lockfile:
 
@@ -2733,7 +2740,7 @@ The lockfile records a workspace link for `@openzeppelin/guardian-client`, not a
 
 Rust crates are published by the
 [`Publish Rust Crates`](../.github/workflows/publish-crates.yml) workflow.
-Publishing a GitHub Release automatically selects all four crates, validates
+Publishing a GitHub Release automatically selects all five crates, validates
 that the tag is `v` followed by their coordinated version, requests one
 `release` environment approval, and uses crates.io trusted publishing. Cargo
 receives all selected packages in one command and handles dependency-safe

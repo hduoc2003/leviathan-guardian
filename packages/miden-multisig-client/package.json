@@ -1,6 +1,6 @@
 {
   "name": "@leviathan/multisig-client",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "TypeScript SDK for Leviathan multisig accounts with GUARDIAN integration",
   "repository": {
     "type": "git",
@@ -42,13 +42,13 @@
     "test:qualification": "vitest run --config vitest.qualification.config.ts"
   },
   "dependencies": {
-    "@leviathan-sdk/leviathan-sdk": "0.19.0-node.9e8be8fc",
+    "@leviathan-sdk/leviathan-sdk": "0.19.2-node.482ad53a",
     "@noble/curves": "^1.9.7",
     "@noble/hashes": "^2.0.1",
     "@openzeppelin/guardian-client": "file:../guardian-client"
   },
   "devDependencies": {
-    "@openzeppelin/guardian-operator-client": "^0.21.0",
+    "@openzeppelin/guardian-operator-client": "^0.22.0",
     "@playwright/test": "^1.60.0",
     "@types/node": "^24.13.5",
     "fake-indexeddb": "^6.2.5",
